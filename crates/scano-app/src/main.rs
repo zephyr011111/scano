@@ -122,6 +122,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     iced::daemon(move || boot(rx.clone()), App::update, App::view)
+        .default_font(system_ui_font())
+        .antialiasing(true)
         .title(|app: &App, id: window::Id| match app.windows.get(&id) {
             Some(WindowKind::Settings(_)) => "Scano Settings".into(),
             Some(WindowKind::Popup(_)) => "Scano Translate".into(),
@@ -217,6 +219,26 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, [u32; 4])>, Stri
     } else {
         Ok(None)
     }
+}
+
+fn system_ui_font() -> iced::Font {
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = std::process::Command::new("fc-match")
+        .args(["-f", "%{family[0]}", ":lang=zh-cn"])
+        .output()
+        && out.status.success()
+    {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !name.is_empty() {
+            return iced::Font::with_name(Box::leak(name.into_boxed_str()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        return iced::Font::with_name("Microsoft YaHei UI");
+    }
+    #[cfg(not(windows))]
+    iced::Font::DEFAULT
 }
 
 fn events() -> Subscription<Msg> {
