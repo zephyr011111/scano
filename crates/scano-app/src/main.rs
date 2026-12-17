@@ -283,6 +283,11 @@ impl App {
                     return window::minimize(id,false).chain(window::gain_focus(id))
                 }
                 let (id,open) = window::open(window::Settings {
+                    #[cfg(target_os="linux")]
+                    platform_specific: window::settings::PlatformSpecific {
+                        application_id: "scano".into(),
+                        ..Default::default()
+                    },
                     size: iced::Size::new(780.,560.),
                     position: window::Position::Centered,
                     ..Default::default()

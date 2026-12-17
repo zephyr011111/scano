@@ -31,6 +31,7 @@ pub enum Event {
     Import,
     CopyCommand(String),
     Portal,
+    AuthorizeScreenshot,
     Search(String),
     Clear,
     Action(usize, Op),
@@ -312,6 +313,15 @@ impl SettingsState {
                     }
                 }, Status));
             }
+            AuthorizeScreenshot => {
+                self.status = "正在请求 Wayland 截屏权限（请在系统弹窗点击允许）…".into();
+                return Ok(Task::perform(async {
+                    match scano_platform::capture::capture_screen().await {
+                        Ok(_) => "Wayland 截屏权限已就绪（后续快捷键可静默截图）".into(),
+                        Err(e) => format!("截屏授权失败：{e}"),
+                    }
+                }, Status));
+            }
             RefreshOffline => {
                 self.refresh_offline();
                 self.status = "离线模型状态已刷新".into();
@@ -531,8 +541,12 @@ impl SettingsState {
                         body.push(row![text(label).width(96),text(if
                                     key.is_empty(){"未设置"}else{key}).width(Fill),text(cmd).width(155),button("复制").on_press(CopyCommand(cmd.into()))].spacing(6))
                 }
-                body =
-                    body.push(button("尝试注册 Portal 快捷键").on_press(Portal))
+                body = body
+                    .push(row![
+                        button("授权 Wayland 截屏权限").on_press(AuthorizeScreenshot),
+                        button("尝试注册 Portal 快捷键").on_press(Portal),
+                    ].spacing(8))
+                    .push(text("提示：从应用菜单打开 Scano 并点击「授权 Wayland 截屏权限」一次后，未开终端时直接按快捷键也可静默截图。").size(14))
             }
             2 | 3 => {
                 let ocr = self.page == 3;
