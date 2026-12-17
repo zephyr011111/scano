@@ -1,11 +1,22 @@
 use crate::{Action, Action::*, Msg, pipeline::Document, theme};
 use iced::{
     *,
-    widget::{button, canvas, container, image::Handle, pin, responsive, row, stack, text},
+    advanced::{
+        Clipboard, Layout, Renderer as _, Shell, Widget,
+        graphics::geometry::Renderer as _,
+        image::{self as core_image, Renderer as _},
+        layout, renderer,
+        widget::{Tree, tree},
+    },
+    widget::{
+        button, canvas, container,
+        image::{FilterMethod, Handle, Image as WidgetImage},
+        pin, responsive, row, rule, stack, text,
+    },
 };
 use image::RgbaImage;
 use scano_core::{layout::{hit_test, slice_selected_text}, model::*};
-use std::sync::Arc;
+use std::{sync::Arc, time::{Duration, Instant}};
 
 const FLOAT_ERROR_TEXT: Color = Color {
     r: 0xFC as f32 / 255.0,
@@ -15,18 +26,30 @@ const FLOAT_ERROR_TEXT: Color = Color {
 };
 
 fn toolbar_sep<'a>() -> Element<'a, Msg> {
-    container(text(""))
-        .width(1)
-        .height(16)
-        .style(|_| container::Style {
-            background: Some(Background::Color(theme::FLOAT_BORDER)),
-            ..Default::default()
-        })
-        .into()
+    container(rule::vertical(1).style(|_| rule::Style {
+        color: theme::FLOAT_BORDER,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    }))
+    .height(16)
+    .into()
 }
 
 fn handle(i: &RgbaImage) -> Handle {
     Handle::from_rgba(i.width(), i.height(), i.as_raw().clone())
+}
+
+fn dim_handle(i: &RgbaImage) -> Handle {
+    let raw = i.as_raw();
+    let mut buf = vec![0u8; raw.len()];
+    for (dst, src) in buf.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+        dst[0] = ((src[0] as u16 * 133) >> 8) as u8;
+        dst[1] = ((src[1] as u16 * 133) >> 8) as u8;
+        dst[2] = ((src[2] as u16 * 133) >> 8) as u8;
+        dst[3] = 255;
+    }
+    Handle::from_rgba(i.width(), i.height(), buf)
 }
 
 fn crop(a: Point, b: Point, size: Size) -> Option<[u32; 4]> {
@@ -106,9 +129,17 @@ impl Sheet {
     }
 }
 
+#[derive(Default)]
+pub struct DragState {
+    anchor: Option<Point>,
+    current: Option<Point>,
+    last_redraw: Option<Instant>,
+}
+
 pub struct Pane {
     pub id: window::Id,
     pub screen: Option<(Arc<RgbaImage>, Handle)>,
+    pub dimmed: Option<Handle>,
     pub size: Size,
     pub region: Option<[u32; 4]>,
     anchor: Option<Point>,
@@ -122,10 +153,12 @@ pub struct Pane {
 impl Pane {
     pub fn new(id: window::Id, img: Arc<RgbaImage>, ocr: bool, index: usize)
         -> Self {
+        let dimmed = dim_handle(&img);
         Self {
             id,
             size: Size::new(img.width() as _, img.height() as _),
             screen: Some((img.clone(), handle(&img))),
+            dimmed: Some(dimmed),
             region: None,
             anchor: None,
             sheet: None,
@@ -158,8 +191,8 @@ impl Pane {
             end && self.region.is_some()
         }
     }
-    fn rect(&self, size: Size) -> Rectangle {
-        let [x, y, w, h] = self.region.unwrap_or_default();
+    fn rect_of(&self, region: Option<[u32; 4]>, size: Size) -> Rectangle {
+        let [x, y, w, h] = region.unwrap_or_default();
         let (sx, sy) =
             (size.width / self.size.width, size.height / self.size.height);
         Rectangle {
@@ -169,9 +202,28 @@ impl Pane {
             height: h as f32 * sy,
         }
     }
-    // tiny-skia paints all images after primitives within a renderer layer.
+    fn rect(&self, size: Size) -> Rectangle {
+        self.rect_of(self.region, size)
+    }
+    fn active_region(&self, state: &DragState) -> Option<[u32; 4]> {
+        if let (Some(a), Some(b)) = (state.anchor, state.current) {
+            crop(a, b, self.size)
+        } else {
+            self.region
+        }
+    }
     pub fn canvas(&self) -> widget::Stack<'_, Msg> {
-        stack![canvas(Images(self)).width(Fill).height(Fill),canvas(self).width(Fill).height(Fill)]
+        let mut layers = stack![];
+        if let Some(dimmed) = &self.dimmed {
+            layers = layers.push(
+                WidgetImage::new(dimmed.clone())
+                    .width(Fill)
+                    .height(Fill)
+                    .content_fit(ContentFit::Fill)
+                    .filter_method(FilterMethod::Nearest),
+            );
+        }
+        layers.push(Element::new(OverlayCanvas(self)))
     }
     pub fn view<'a>(&'a self, profile: &'a str) -> Element<'a, Msg> {
         responsive(move |size| {
@@ -265,34 +317,146 @@ impl Pane {
     }
 }
 
-struct Images<'a>(&'a Pane);
-impl canvas::Program<Msg> for Images<'_> {
-    type State = ();
-    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, b: Rectangle,
-        _: mouse::Cursor) -> Vec<canvas::Geometry> {
-        let size = b.size();
-        let r = self.0.rect(size);
-        let mut layers = vec![];
-        if let Some((_, image)) = &self.0.screen {
-            let mut bg = canvas::Frame::new(renderer, size);
-            bg.draw_image(Rectangle::with_size(size), image);
-            layers.push(bg.into_geometry());
+struct OverlayCanvas<'a>(&'a Pane);
+
+impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<DragState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(DragState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, Fill, Fill)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Msg>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<DragState>();
+        if let Some(action) =
+            canvas::Program::update(self.0, state, event, layout.bounds(), cursor)
+        {
+            let (message, redraw_request, event_status) = action.into_inner();
+            shell.request_redraw_at(redraw_request);
+            if let Some(message) = message {
+                shell.publish(message);
+            }
+            if event_status == event::Status::Captured {
+                shell.capture_event();
+            }
         }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        let state = tree.state.downcast_ref::<DragState>();
+        let region = self.0.active_region(state);
+        let r = self.0.rect_of(region, bounds.size());
+
+        // tiny-skia 0.14 ignores per-image clip_bounds from Frame::with_clip and paints
+        // images after primitives within a single layer, so isolate clipped images and
+        // vector overlays into dedicated renderer layers.
         if let Some(sheet) = &self.0.sheet {
-            let mut img = canvas::Frame::new(renderer, size);
-            img.draw_image(r,
-                if sheet.original() {
-                    &sheet.original
-                } else { &sheet.rendered });
-            layers.push(img.into_geometry());
+            let handle = if sheet.original() {
+                &sheet.original
+            } else {
+                &sheet.rendered
+            };
+            let filter = if self.0.screen.is_some() {
+                FilterMethod::Nearest
+            } else {
+                FilterMethod::Linear
+            };
+            let dst = Rectangle {
+                x: bounds.x + r.x,
+                y: bounds.y + r.y,
+                width: r.width,
+                height: r.height,
+            };
+            renderer.with_layer(bounds, |renderer| {
+                renderer.draw_image(
+                    core_image::Image::new(handle.clone())
+                        .filter_method(filter)
+                        .snap(true),
+                    dst,
+                    bounds,
+                );
+            });
+        } else if r.width > 0.0
+            && r.height > 0.0
+            && let Some((_, orig)) = &self.0.screen
+        {
+            let clip = Rectangle {
+                x: bounds.x + r.x,
+                y: bounds.y + r.y,
+                width: r.width,
+                height: r.height,
+            };
+            if let Some(clip) = clip.intersection(&bounds)
+                && clip.width > 0.0
+                && clip.height > 0.0
+            {
+                renderer.with_layer(clip, |renderer| {
+                    renderer.draw_image(
+                        core_image::Image::new(orig.clone())
+                            .filter_method(FilterMethod::Nearest)
+                            .snap(true),
+                        bounds,
+                        clip,
+                    );
+                });
+            }
         }
-        layers
+
+        let geometries =
+            canvas::Program::draw(self.0, state, renderer, theme, bounds, cursor);
+        if !geometries.is_empty() {
+            renderer.with_layer(bounds, |renderer| {
+                renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+                    for geometry in geometries {
+                        renderer.draw_geometry(geometry);
+                    }
+                });
+            });
+        }
     }
 }
 
 impl canvas::Program<Msg> for Pane {
-    type State = ();
-    fn update(&self, _: &mut (), event: &Event, b: Rectangle,
+    type State = DragState;
+    fn update(&self, state: &mut DragState, event: &Event, b: Rectangle,
         c: mouse::Cursor) -> Option<canvas::Action<Msg>> {
         let Event::Mouse(e) = event else { return None };
         use mouse::{Event::*, Button::Left};
@@ -300,6 +464,39 @@ impl canvas::Program<Msg> for Pane {
         let p =
             Point::new(p.x * self.size.width / b.width,
                 p.y * self.size.height / b.height);
+        if self.sheet.is_none() && !self.loading {
+            return match e {
+                ButtonPressed(Left) if c.is_over(b) => {
+                    state.anchor = Some(p);
+                    state.current = Some(p);
+                    state.last_redraw = Some(Instant::now());
+                    Some(canvas::Action::request_redraw())
+                }
+                CursorMoved { .. } if state.anchor.is_some() => {
+                    state.current = Some(p);
+                    let now = Instant::now();
+                    if state
+                        .last_redraw
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(16))
+                    {
+                        None
+                    } else {
+                        state.last_redraw = Some(now);
+                        Some(canvas::Action::request_redraw())
+                    }
+                }
+                ButtonReleased(Left) if state.anchor.is_some() => {
+                    let a = state.anchor.take().unwrap();
+                    state.current = None;
+                    if let Some(region) = crop(a, p, self.size) {
+                        Some(canvas::Action::publish(Msg::Do(self.id, Select(region))))
+                    } else {
+                        Some(canvas::Action::request_redraw())
+                    }
+                }
+                _ => None,
+            };
+        }
         let a =
             match e {
                 ButtonPressed(Left) if c.is_over(b) => Down(p),
@@ -309,65 +506,57 @@ impl canvas::Program<Msg> for Pane {
             };
         Some(canvas::Action::publish(Msg::Do(self.id, a)))
     }
-    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, b: Rectangle,
+    fn draw(&self, state: &DragState, renderer: &Renderer, _: &Theme, b: Rectangle,
         _: mouse::Cursor) -> Vec<canvas::Geometry> {
         let mut layers = vec![];
         let size = b.size();
-        let r = self.rect(size);
-        if self.screen.is_some() {
+        let region = self.active_region(state);
+        let r = self.rect_of(region, size);
+        if self.screen.is_some() && r.area() > 0. {
             let mut mask = canvas::Frame::new(renderer, size);
-            let (w, h) = (size.width, size.height);
-            let (x, y, u, v) = (r.x, r.y, r.x + r.width, r.y + r.height);
-            for (a, b, c, d) in
-                [(0., 0., w, y), (0., v, w, h - v), (0., y, x, r.height),
-                        (u, y, w - u, r.height)] {
-                if c > 0. && d > 0. {
-                    mask.fill_rectangle(Point::new(a, b), Size::new(c, d),
-                        Color::from_rgba(0., 0., 0., 0.48))
-                }
-            }
-            if r.area() > 0. {
-                mask.stroke_rectangle(
-                    r.position(),
-                    r.size(),
-                    canvas::Stroke::default()
-                        .with_color(theme::ACCENT)
-                        .with_width(1.5),
+            mask.stroke_rectangle(
+                r.position(),
+                r.size(),
+                canvas::Stroke::default()
+                    .with_color(theme::ACCENT)
+                    .with_width(1.5),
+            );
+            if state.anchor.is_some()
+                && self.sheet.is_none()
+                && let Some([_, _, rw, rh]) = region
+            {
+                let label = format!("{rw} × {rh}");
+                let badge_w = (label.chars().count() as f32 * 7.2 + 16.).max(64.);
+                let badge_h = 22.;
+                let (bx, by) = if r.y >= badge_h + 8. {
+                    (r.x, r.y - badge_h - 6.)
+                } else if r.y + r.height + badge_h + 8. <= size.height {
+                    ((r.x + r.width - badge_w).max(4.), r.y + r.height + 6.)
+                } else {
+                    (r.x + 8., r.y + 8.)
+                };
+                let bx = bx.clamp(4., (size.width - badge_w - 4.).max(4.));
+                let pill = canvas::Path::rounded_rectangle(
+                    Point::new(bx, by),
+                    Size::new(badge_w, badge_h),
+                    6.0.into(),
                 );
-                if self.anchor.is_some() && self.sheet.is_none() && let Some([_, _, rw, rh]) = self.region {
-                    let label = format!("{rw} × {rh}");
-                    let badge_w = (label.chars().count() as f32 * 7.2 + 16.).max(64.);
-                    let badge_h = 22.;
-                    let (bx, by) = if r.y >= badge_h + 8. {
-                        (r.x, r.y - badge_h - 6.)
-                    } else if r.y + r.height + badge_h + 8. <= size.height {
-                        ((r.x + r.width - badge_w).max(4.), r.y + r.height + 6.)
-                    } else {
-                        (r.x + 8., r.y + 8.)
-                    };
-                    let bx = bx.clamp(4., (size.width - badge_w - 4.).max(4.));
-                    let pill = canvas::Path::rounded_rectangle(
-                        Point::new(bx, by),
-                        Size::new(badge_w, badge_h),
-                        6.0.into(),
-                    );
-                    mask.fill(&pill, theme::FLOAT_BG);
-                    mask.stroke(
-                        &pill,
-                        canvas::Stroke::default()
-                            .with_color(theme::FLOAT_BORDER)
-                            .with_width(1.0),
-                    );
-                    mask.fill_text(canvas::Text {
-                        content: label,
-                        position: Point::new(bx + badge_w * 0.5, by + badge_h * 0.5),
-                        color: theme::FLOAT_TEXT,
-                        size: 12.0.into(),
-                        align_x: text::Alignment::Center,
-                        align_y: alignment::Vertical::Center,
-                        ..Default::default()
-                    });
-                }
+                mask.fill(&pill, theme::FLOAT_BG);
+                mask.stroke(
+                    &pill,
+                    canvas::Stroke::default()
+                        .with_color(theme::FLOAT_BORDER)
+                        .with_width(1.0),
+                );
+                mask.fill_text(canvas::Text {
+                    content: label,
+                    position: Point::new(bx + badge_w * 0.5, by + badge_h * 0.5),
+                    color: theme::FLOAT_TEXT,
+                    size: 12.0.into(),
+                    align_x: text::Alignment::Center,
+                    align_y: alignment::Vertical::Center,
+                    ..Default::default()
+                });
             }
             layers.push(mask.into_geometry());
         }

@@ -47,6 +47,7 @@ impl Pane {
     pub fn pin(&mut self) -> Task<Msg> {
         let [x, y, w, h] = self.region.unwrap();
         self.screen = None;
+        self.dimmed = None;
         self.size = Size::new(w as _, h as _);
         self.region = Some([0, 0, w, h]);
         let (id, open) =

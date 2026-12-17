@@ -110,8 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     iced::daemon(move || boot(rx.clone()), App::update, App::view)
         .title(|app: &App, id: window::Id| match app.windows.get(&id) {
-            Some(WindowKind::Settings(_)) => "Scano 设置".into(),
-            Some(WindowKind::Popup(_)) => "Scano 翻译".into(),
+            Some(WindowKind::Settings(_)) => "Scano Settings".into(),
+            Some(WindowKind::Popup(_)) => "Scano Translate".into(),
             _ => "Scano".into(),
         })
         .theme(|_: &App, _: window::Id| theme::app_theme())
@@ -135,6 +135,7 @@ enum Action {
     Pin,
     Drag,
     Zoom(f32),
+    Select([u32; 4]),
     Down(Point),
     Move(Point),
     Up(Point),
@@ -388,6 +389,16 @@ impl App {
                     }
                     Drag if pinned => return window::drag(id),
                     Zoom(d) if pinned => return p.zoom(d),
+                    Select(region) if !p.loading && p.sheet.is_none() => {
+                        if let Some((screen, _)) = &p.screen {
+                            p.region = Some(region);
+                            p.error = None;
+                            p.loading = true;
+                            return Task::perform(pipeline::process(screen.clone(),
+                                        region, p.ocr, self.cfg.clone(), p.index),
+                                    move |r| Msg::Done(id, r.map_err(|e| e.to_string())))
+                        }
+                    }
                     Down(_) | Move(_) | Up(_) => {
                         if p.pointer(a) && let Some((screen, _)) = &p.screen &&
                                 let Some(region) = p.region {
