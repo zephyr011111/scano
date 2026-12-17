@@ -99,6 +99,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if tx.send(cmd).is_err() { break }
             }
         });
+    rt.spawn(async {
+        pipeline::warmup_network().await;
+    });
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     iced::daemon(move || boot(rx.clone()), App::update,
                     App::view).subscription(|_| events()).run()?;

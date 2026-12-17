@@ -68,6 +68,10 @@ impl BingFreeTranslator {
         })
     }
 
+    pub async fn warmup(&self) {
+        let _ = self.ticket().await;
+    }
+
     async fn ticket(&self) -> Result<(String, String, String, String), TranslateError> {
         let mut cache = self.session.lock().await;
         if cache.as_ref().is_none_or(|s| s.started.elapsed() >= s.ttl) {

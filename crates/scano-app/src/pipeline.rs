@@ -10,7 +10,7 @@ use scano_platform::secrets::SystemSecretStore;
 use scano_translate::*;
 use std::{io::Cursor, sync::{Arc, Mutex, OnceLock}, time::Instant};
 
-const MAX_OCR_EDGE: u32 = 1600;
+const MAX_OCR_EDGE: u32 = 1280;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const TARGET: &str = "zh-CHS";
@@ -33,11 +33,10 @@ impl Document {
 #[derive(Clone,Debug)]
 pub enum Output { Text(String), Image(Box<Document>), }
 
-pub fn warmup() {
-    let _ = font_cache();
-    let _ = cached_youdao_ocr();
-    let _ = cached_bing();
-    let _ = cached_google();
+pub async fn warmup_network() {
+    if let Ok(bing) = cached_bing_raw() {
+        bing.warmup().await;
+    }
 }
 
 fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
@@ -61,7 +60,7 @@ fn encode_ocr_jpeg(img: &RgbaImage) -> Result<(Vec<u8>, f32, f32), image::ImageE
         (rgba_to_rgb(img), 1.0, 1.0)
     };
     let mut buf = Cursor::new(Vec::new());
-    JpegEncoder::new_with_quality(&mut buf, 85).write_image(
+    JpegEncoder::new_with_quality(&mut buf, 78).write_image(
         rgb.as_raw(),
         rgb.width(),
         rgb.height(),
@@ -281,7 +280,7 @@ fn cached_google() -> Result<Arc<dyn Translator>, Error> {
     Ok(c)
 }
 
-fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
+fn cached_bing_raw() -> Result<Arc<BingFreeTranslator>, Error> {
     static CLIENT: OnceLock<Arc<BingFreeTranslator>> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
@@ -289,6 +288,17 @@ fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
     let c = Arc::new(BingFreeTranslator::new()?);
     let _ = CLIENT.set(c.clone());
     Ok(c)
+}
+
+fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
+    Ok(cached_bing_raw()?)
+}
+
+pub fn warmup() {
+    let _ = font_cache();
+    let _ = cached_youdao_ocr();
+    let _ = cached_bing();
+    let _ = cached_google();
 }
 
 fn font_cache() -> &'static Mutex<(FontSystem, SwashCache)> {

@@ -62,10 +62,36 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
             initialized.get_or_init(||());
         }
     }
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let physical = (logical / 2).clamp(2, 4);
+    let mut ort_cfg = oar_ocr::core::config::OrtSessionConfig::new()
+        .with_intra_threads(physical)
+        .with_inter_threads(1)
+        .with_parallel_execution(false)
+        .with_optimization_level(oar_ocr::core::config::OrtGraphOptimizationLevel::All)
+        .with_memory_pattern(true);
+    if has_cuda_provider(dir) {
+        ort_cfg.arena_shrinkage = Some(true);
+    }
     OAROCRBuilder::new(dir.join(FILES[0]), dir.join(FILES[1]), dir.join(FILES[2]))
-        .region_batch_size(16)
+        .ort_session(ort_cfg)
+        .region_batch_size(32)
         .build()
         .map_err(provider)
+}
+
+fn has_cuda_provider(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let provider = dir.join("libonnxruntime_providers_cuda.so");
+        let cudnn = ["/usr/lib64/libcudnn.so", "/usr/lib64/libcudnn.so.9", "/usr/lib/libcudnn.so"];
+        size(&provider) > 0 && cudnn.iter().any(|p| size(Path::new(p)) > 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 fn rect(b: &BoundingBox) -> RectF {
@@ -99,7 +125,7 @@ pub struct LocalOarOcrEngine {
 }
 impl LocalOarOcrEngine {
     pub fn new(models_dir: PathBuf) -> Self {
-        Self::with_idle_timeout(models_dir, Duration::from_secs(60))
+        Self::with_idle_timeout(models_dir, Duration::from_secs(180))
     }
     pub fn with_idle_timeout(models_dir: PathBuf, idle_timeout: Duration) -> Self {
         Self {models_dir, idle_timeout, inner: Arc::new(Mutex::new(Inner {engine: None, generation: 0}))}
