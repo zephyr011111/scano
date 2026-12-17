@@ -22,7 +22,7 @@ fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> Buffer {
             .min(p.style.orig_font_size * 1.45)
             .max(p.style.orig_font_size)
     } else {
-        (p.style.orig_font_size * 1.18).min(p.source_bbox.h / 1.15)
+        (p.style.orig_font_size * 1.30).min(p.source_bbox.h / 1.15)
     }
     .min(p.source_bbox.w.max(p.style.orig_font_size));
     let mut low = high.min(11_f32.max(p.style.orig_font_size*0.62));
