@@ -1,0 +1,199 @@
+use cosmic_text::{FontSystem, SwashCache};
+use image::RgbaImage;
+use scano_core::{config::*, layout::*, model::*};
+use scano_ocr::{OcrEngine, OcrRouter, YoudaoFreeOcrClient};
+use scano_platform::secrets::SystemSecretStore;
+use scano_translate::*;
+use std::{io::Cursor, sync::Arc};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+const TARGET: &str = "zh-CHS";
+// T1, section on image translation. The OCR client supplies clientele=deskdict.
+const IMAGE_TRANSLATE_SECRET: &str = "VPaHE3kX_vl4BhgYiu2n";
+
+#[derive(Debug,Clone)]
+pub struct Document {
+    pub session: TranslationOverlaySession,
+    integrated: Vec<Option<String>>,
+    pub actual_source: String,
+}
+impl Document {
+    pub fn new(session: TranslationOverlaySession,
+        integrated: Vec<Option<String>>) -> Self {
+        Self { session, integrated, actual_source: String::new() }
+    }
+}
+#[derive(Clone,Debug)]
+pub enum Output { Text(String), Image(Box<Document>), }
+
+pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
+    ocr_only: bool, cfg: Arc<AppConfig>, index: usize)
+    -> Result<Output, Error> {
+    let (original, png) =
+        tokio::task::spawn_blocking(move || -> Result<_, image::ImageError>
+                            {
+                                let img =
+                                    image::imageops::crop_imm(&*screen, x, y, w, h).to_image();
+                                let mut buf = Cursor::new(Vec::new());
+                                img.write_to(&mut buf, image::ImageFormat::Png)?;
+                                Ok((Arc::new(img), buf.into_inner()))
+                            }).await??;
+    let mut router = OcrRouter::default();
+    let mut profiles = cfg.ocr_profiles.clone();
+    profiles.sort_by_key(|p| p.id != cfg.default_ocr_id);
+    for p in profiles {
+        let profile = p.clone();
+        match tokio::task::spawn_blocking(move || ocr_engine(&profile)).await? {
+            Ok(client) => router.register(p,client),
+            Err(e) => eprintln!("OCR {}: {e}",p.id),
+        }
+    }
+    let mut out = router.recognize(&png, "auto", TARGET).await?;
+    out.lines.retain(|l| !l.text.trim().is_empty());
+    if out.lines.is_empty() { return Err("未识别到文字".into()) }
+    if ocr_only {
+        out.lines.sort_by(|a, b|
+                a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+        return Ok(Output::Text(out.lines.into_iter().map(|l|
+                                    l.text).collect::<Vec<_>>().join("\n")))
+    }
+    let doc = tokio::task::spawn_blocking(move || {
+        let mut paragraphs = cluster_lines_to_paragraphs(out.lines, &original);
+        let integrated = paragraphs.iter()
+            .map(|p| region_translation(&p.source_lines, &out.regions))
+            .collect();
+        let base = Arc::new(analyze_and_inpaint(&original, &mut paragraphs));
+        Document::new(TranslationOverlaySession {
+            image_width: w,
+            image_height: h,
+            dpi_scale: 1.,
+            original_image: original,
+            inpainted_image: base.clone(),
+            rendered_image: base,
+            view_mode: OverlayViewMode::Translated,
+            paragraphs,
+            hovered_para_id: None,
+            selection: None,
+        }, integrated)
+    }).await?;
+    if doc.session.paragraphs.is_empty() {
+        return Err("未找到有效文字区域".into())
+    }
+    translate(doc, cfg, index).await
+}
+
+// Only reuse complete regions. A split region must not duplicate the
+// same translation across multiple local paragraphs.
+fn region_translation(mut lines: &[OcrLine], regions: &[scano_ocr::OcrRegionResult]) -> Option<String> {
+    let mut parts = Vec::new();
+    while !lines.is_empty() {
+        let region = regions.iter().find(|r| {
+            !r.lines.is_empty() && r.lines.len() <= lines.len()
+                && r.lines.iter().zip(lines).all(|(a,b)| a.text == b.text && a.bbox == b.bbox)
+        })?;
+        parts.push(region.translated_text.as_deref().filter(|s| !s.trim().is_empty())?);
+        lines = &lines[region.lines.len()..];
+    }
+    Some(parts.join("\n"))
+}
+
+fn ocr_engine(p: &OcrProfile) -> Result<Arc<dyn OcrEngine>, Error> {
+    use OcrProviderKind::*;
+    if p.provider == YoudaoFree {
+        return Ok(Arc::new(YoudaoFreeOcrClient::new(IMAGE_TRANSLATE_SECRET.into())?))
+    }
+    let secret = SystemSecretStore.get(&format!("ocr/{}",p.id))?.unwrap_or_default();
+    let (id,key) = secret.split_once(':').ok_or("需要 ID:Secret")?;
+    let (id,key) = (id.trim().to_owned(),key.trim().to_owned());
+    Ok(match p.provider {
+        YoudaoCloud => Arc::new(scano_ocr::YoudaoCloudOcrClient::new(id,key)?.with_image_translation(true)),
+        Baidu => Arc::new(scano_ocr::BaiduOcrClient::new(id,key)?),
+        Tencent => Arc::new(scano_ocr::TencentOcrClient::new(id,key)?),
+        _ => return Err("本地 OCR 尚未接入".into()),
+    })
+}
+
+pub fn secret(p: &TranslateProfile) -> std::io::Result<Option<String>> {
+    use TranslateProviderKind::*;
+    match p.provider {
+        GoogleFree | BingFree | YoudaoFree | LocalLlama | LocalNmt => Ok(None),
+        _ => SystemSecretStore.get(&format!("translate/{}",p.id)),
+    }
+}
+
+pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error> {
+    let secret = secret(p)?;
+    let (profile,prompt) = crate::settings::split_prompt(p);
+    let engine = scano_translate::build_translator(&profile,secret.as_deref())
+        .ok_or("翻译源不可用，请检查类型、地址、模型和凭据")?;
+    // The shared factory currently hard-codes an empty system prompt.
+    if profile.provider == TranslateProviderKind::OpenAiCompat && !prompt.is_empty() {
+        return Ok(Arc::new(OpenAiCompatTranslator::new(profile.endpoint.as_deref().ok_or("缺少地址")?,
+            secret.unwrap_or_default(),profile.model.ok_or("缺少模型")?,prompt)?))
+    }
+    Ok(engine)
+}
+
+pub async fn translate(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
+    -> Result<Output, Error> {
+    let selected =
+        cfg.translate_profiles.get(index).ok_or("没有翻译源")?;
+    doc.actual_source = selected.id.clone();
+    let s = &mut doc.session;
+    let mut pending = Vec::new();
+    for (i, p) in s.paragraphs.iter_mut().enumerate() {
+        if selected.provider == TranslateProviderKind::YoudaoFree &&
+                let Some(text) = &doc.integrated[i] {
+            p.translated_text = text.clone()
+        } else { pending.push(i) }
+    }
+    if !pending.is_empty() {
+        let mut router = TranslateRouter::default();
+        for p in std::iter::once(selected).chain(cfg.translate_profiles.iter().filter(|p| p.id != selected.id)) {
+            if p.provider == TranslateProviderKind::YoudaoFree { continue }
+            let profile = p.clone();
+            let client =
+                tokio::task::spawn_blocking(move || engine(&profile)).await?;
+            match client {
+                Ok(c) => router.register(p.clone(), c),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        let req =
+            TranslateRequest {
+                texts: pending.iter().map(|&i|
+                            s.paragraphs[i].source_text.clone()).collect(),
+                from: "auto".into(),
+                to: TARGET.into(),
+            };
+        let result = router.translate_with_fallback(&req).await?;
+        doc.actual_source = result.provider_id;
+        for (i, t) in pending.into_iter().zip(result.translations) {
+            s.paragraphs[i].translated_text = t
+        }
+    }
+    Ok(tokio::task::spawn_blocking(move || {
+        let s = &mut doc.session;
+        s.selection = None;
+        s.view_mode = OverlayViewMode::Translated;
+        s.rendered_image = Arc::new(layout_and_rasterize(
+            &s.inpainted_image, &mut s.paragraphs,
+            &mut FontSystem::new(), &mut SwashCache::new(),
+        ));
+        Output::Image(Box::new(doc))
+    }).await?)
+}
+
+#[test]
+fn complete_region_only() {
+    let line = |t: &str| OcrLine { bbox: RectF::default(), text: t.into(), confidence: 1. };
+    let regions = [scano_ocr::OcrRegionResult {
+        lines: vec![line("one"), line("two")],
+        source_text: "one two".into(),
+        translated_text: Some("一二".into()),
+        bbox: RectF::default(),
+        line_height: None,
+    }];
+    assert_eq!(region_translation(&regions[0].lines, &regions).as_deref(), Some("一二"));
+    assert_eq!(region_translation(&[line("one")], &regions), None);
+}

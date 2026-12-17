@@ -1,0 +1,439 @@
+#![forbid(unsafe_code)]
+mod settings;
+mod overlay;
+mod pin;
+mod popup;
+use popup::PopupState;
+
+enum WindowKind {
+    Settings(settings::SettingsState),
+    Pane(Pane),
+    Popup(PopupState),
+}
+mod pipeline;
+use iced::{
+    Element, Event, Point, Subscription, Task, keyboard, mouse, window,
+};
+use image::RgbaImage;
+use overlay::{Pane, Sheet};
+use pipeline::Output;
+use scano_core::{config::AppConfig, ipc::IpcCommand::{self, *}};
+use scano_platform::{
+    PlatformError, capture::capture_screen, clipboard::SystemClipboard,
+    ipc::*, tray::{spawn_tray, TrayAction},
+};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::mpsc;
+use Action::*;
+
+fn parse(args: &[String]) -> Result<Option<IpcCommand>, &'static str> {
+    let usage = "用法: scano [daemon|capture|ocr|translate|settings|quit]";
+    if args.len() > 1 { return Err(usage) }
+    Ok(match args.first().map(String::as_str) {
+            None | Some("daemon") => None,
+            Some("capture") => Some(CaptureTranslate),
+            Some("ocr") => Some(CaptureOcr),
+            Some("translate") => Some(ToggleTextPopup),
+            Some("settings") => Some(OpenSettings),
+            Some("quit") => Some(Quit),
+            _ => return Err(usage),
+        })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cmd = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let rt = tokio::runtime::Runtime::new()?;
+    #[cfg(target_os="linux")]
+    let path = default_socket_path();
+    #[cfg(not(target_os="linux"))]
+    let path = std::path::PathBuf::from("scano.sock");
+    if let Some(c) = cmd {
+        match rt.block_on(send_command(&path, &c)) {
+            Ok(()) => return Ok(()),
+            Err(PlatformError::Io(e)) if
+                matches!(c,CaptureTranslate|CaptureOcr|ToggleTextPopup|OpenSettings) &&
+                    matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::ConnectionRefused)
+                => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let server =
+        match rt.block_on(IpcServer::bind(&path)) {
+            Ok(s) => s,
+            Err(PlatformError::AlreadyRunning) => {
+                if let Some(c) = cmd { rt.block_on(send_command(path, &c))? }
+                eprintln!("Scano 已在运行");
+                return Ok(())
+            }
+            Err(e) => return Err(e.into()),
+        };
+    let (tx, rx) = mpsc::unbounded_channel();
+    if let Some(c) = cmd { tx.send(c)? }
+    let ipc = tx.clone();
+    rt.spawn(async move
+            {
+            if let Err(e) = server.accept_loop(ipc).await {
+                eprintln!("IPC: {e}")
+            }
+        });
+    rt.spawn(async move
+            {
+            let (tray, mut actions) = mpsc::unbounded_channel();
+            let _handle =
+                match spawn_tray(tray).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("警告：托盘不可用 {e}");
+                        return
+                    }
+                };
+            while let Some(a) = actions.recv().await {
+                let cmd =
+                    match a {
+                        TrayAction::CaptureTranslate => CaptureTranslate,
+                        TrayAction::CaptureOcr => CaptureOcr,
+                        TrayAction::ToggleTextPopup => ToggleTextPopup,
+                        TrayAction::OpenSettings => OpenSettings,
+                        TrayAction::Quit => Quit,
+                    };
+                if tx.send(cmd).is_err() { break }
+            }
+        });
+    let rx = Arc::new(tokio::sync::Mutex::new(rx));
+    iced::daemon(move || boot(rx.clone()), App::update,
+                    App::view).subscription(|_| events()).run()?;
+    Ok(())
+}
+
+#[derive(Debug,Clone,Copy)]
+enum Action {
+    Compare,
+    ToPopup,
+    RightClose,
+    CopyText,
+    CopySource,
+    CopySelection,
+    CopyImage,
+    Save,
+    Close,
+    Switch,
+    Pin,
+    Drag,
+    Zoom(f32),
+    Down(Point),
+    Move(Point),
+    Up(Point),
+}
+#[derive(Clone,Debug)]
+enum Msg {
+    Settings(window::Id, settings::Event),
+    Command(IpcCommand),
+    Captured(bool, Result<Arc<RgbaImage>, String>),
+    Done(window::Id, Result<Output, String>),
+    Do(window::Id, Action),
+    Popup(window::Id, popup::Event),
+    Closed(window::Id),
+}
+
+fn events() -> Subscription<Msg> {
+    use keyboard::{Key, key::Named};
+    iced::event::listen_with(|event, _, id|
+            {
+                let a =
+                    match event {
+                        Event::Window(window::Event::Unfocused) =>
+                            return Some(Msg::Popup(id, popup::Event::Blur)),
+                        Event::Window(window::Event::Resized(size)) =>
+                            return Some(Msg::Popup(id, popup::Event::Resize(size))),
+                        Event::Window(window::Event::Moved(pos)) =>
+                            return Some(Msg::Popup(id, popup::Event::Move(pos))),
+                        Event::Window(window::Event::Closed) =>
+                            return Some(Msg::Closed(id)),
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
+                            => RightClose,
+                        Event::Mouse(mouse::Event::WheelScrolled { delta }) =>
+                            match delta {
+                                mouse::ScrollDelta::Lines { y, .. } |
+                                    mouse::ScrollDelta::Pixels { y, .. } if y != 0. => Zoom(y),
+                                _ => return None,
+                            },
+                        Event::Keyboard(keyboard::Event::KeyPressed {
+                            key, modifiers, repeat: false, .. }) =>
+                            match key.as_ref() {
+                                Key::Named(Named::Escape) => Close,
+                                Key::Named(Named::Space) => Compare,
+                                Key::Character("c" | "C") if modifiers.control() =>
+                                    CopySelection,
+                                _ => return None,
+                            },
+                        _ => return None,
+                    };
+                Some(Msg::Do(id, a))
+            })
+}
+
+struct App {
+    windows: HashMap<window::Id, WindowKind>,
+    geometry: popup::Geometry,
+    clipboard: Option<SystemClipboard>,
+    cfg: Arc<AppConfig>,
+    capturing: bool,
+}
+
+fn boot(rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>)
+    -> (App, Task<Msg>) {
+    let cfg =
+        AppConfig::default_path().and_then(AppConfig::load).unwrap_or_else(|e|
+                {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("配置读取失败 {e}")
+                    }
+                    AppConfig::default()
+                });
+    let commands =
+        iced::futures::stream::unfold(rx,
+            |rx|
+                async move
+                    { let c = rx.lock().await.recv().await?; Some((c, rx)) });
+    (App {
+            windows: HashMap::new(),
+            geometry: Default::default(),
+            clipboard: SystemClipboard::new().inspect_err(|e|
+                        eprintln!("{e}")).ok(),
+            cfg: Arc::new(cfg),
+            capturing: false,
+        }, Task::run(commands, Msg::Command))
+}
+
+impl App {
+    fn view(&self, id: window::Id) -> Element<'_, Msg> {
+        let p = match self.windows.get(&id) {
+            Some(WindowKind::Settings(s)) => return s.view(&self.cfg).map(move |e| Msg::Settings(id,e)),
+            Some(WindowKind::Popup(state)) => return state.view().map(move |e| Msg::Popup(id,e)),
+            Some(WindowKind::Pane(p)) => p,
+            None => return iced::widget::text("").into(),
+        };
+        if p.screen.is_none() {
+            p.pin_view()
+        } else {
+            p.view(p.sheet.as_ref().map(|sheet| sheet.doc.actual_source.as_str())
+                .filter(|id| !id.is_empty())
+                .or_else(|| self.cfg.translate_profiles.get(p.index).map(|v| v.id.as_str()))
+                .unwrap_or("无"))
+        }
+    }
+    fn popup(&mut self, source: Option<String>) -> Task<Msg> {
+        let existing = self.windows.iter().find_map(|(&id,w)|
+            matches!(w, WindowKind::Popup(_)).then_some(id));
+        let (id, open) = match existing {
+            Some(id) if source.is_none() => {
+                self.windows.remove(&id);
+                return window::close(id)
+            }
+            Some(id) => (id, window::gain_focus(id)),
+            None => {
+                let (id, task) = window::open(self.geometry.settings());
+                self.windows.insert(id, WindowKind::Popup(PopupState::new()));
+                (id, task.discard())
+            }
+        };
+        let query = source.map_or_else(Task::none, |s|
+            self.update(Msg::Popup(id, popup::Event::Prefill(s))));
+        Task::batch([open.chain(iced::widget::operation::focus("popup-input")), query])
+    }
+
+    fn update(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::Command(ToggleTextPopup) => return self.popup(None),
+            Msg::Popup(id, event) => {
+                if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id) {
+                    match event {
+                        popup::Event::Resize(size) => self.geometry.size = Some(size),
+                        popup::Event::Move(pos) => self.geometry.position = Some(pos),
+                        popup::Event::Blur if state.pinned => (),
+                        popup::Event::Blur | popup::Event::Close =>
+                            return self.update(Msg::Do(id, Close)),
+                        _ => return state.update(event, &self.cfg, &mut self.clipboard)
+                            .map(move |e| Msg::Popup(id,e)),
+                    }
+                }
+            }
+            Msg::Command(Quit) => return iced::exit(),
+            Msg::Command(c @ (CaptureTranslate | CaptureOcr)) => {
+                if !self.capturing &&
+                        !self.windows.values().any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some())) {
+                    self.capturing = true;
+                    return Task::perform(async {
+                                capture_screen().await.map(|s|
+                                            Arc::new(s.image)).map_err(|e| e.to_string())
+                            }, move |r| Msg::Captured(c == CaptureOcr, r))
+                }
+            }
+            Msg::Command(OpenSettings) => {
+                if let Some((&id,_)) = self.windows.iter().find(|(_,w)| matches!(w, WindowKind::Settings(_))) {
+                    return window::minimize(id,false).chain(window::gain_focus(id))
+                }
+                let (id,open) = window::open(window::Settings {
+                    size: iced::Size::new(780.,560.),
+                    position: window::Position::Centered,
+                    ..Default::default()
+                });
+                self.windows.insert(id,WindowKind::Settings(settings::SettingsState::new(&self.cfg)));
+                return open.discard()
+            }
+            Msg::Settings(id,event) => {
+                if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
+                    let task = s.update(event,&mut self.cfg,AppConfig::default_path());
+                    if std::mem::take(&mut s.cleared) {
+                        for w in self.windows.values_mut() {
+                            if let WindowKind::Popup(p) = w { p.clear_history() }
+                        }
+                    }
+                    return task.map(move |e| Msg::Settings(id,e))
+                }
+            }
+            Msg::Captured(ocr, result) => {
+                self.capturing = false;
+                match result {
+                    Err(e) => eprintln!("截图失败 {e}"),
+                    Ok(img) => {
+                        let (id, open) =
+                            window::open(window::Settings {
+                                    #[cfg(target_os="linux")]
+                                    platform_specific: window::settings::PlatformSpecific {
+                                        application_id: "scano".into(),
+                                        ..Default::default()
+                                    },
+                                    fullscreen: true,
+                                    decorations: false,
+                                    level: window::Level::AlwaysOnTop,
+                                    ..Default::default()
+                                });
+                        let index =
+                            self.cfg.translate_profiles.iter().position(|p|
+                                        p.id == self.cfg.screenshot_default_id).unwrap_or(0);
+                        self.windows.insert(id, WindowKind::Pane(Pane::new(id, img, ocr, index)));
+                        return open.discard()
+                    }
+                }
+            }
+            Msg::Closed(id) => { self.windows.remove(&id); }
+            Msg::Done(id, result) => {
+                let Some(WindowKind::Pane(p)) =
+                    self.windows.get_mut(&id) else { return Task::none() };
+                p.loading = false;
+                match result {
+                    Ok(Output::Text(t)) => {
+                        match self.clipboard.as_mut().ok_or("剪贴板不可用".to_string()).and_then(|c|
+                                    c.set_text(t).map_err(|e| e.to_string())) {
+                            Ok(()) => return window::close(id),
+                            Err(e) => p.error = Some(e),
+                        }
+                    }
+                    Ok(Output::Image(doc)) => {
+                        p.sheet = Some(Sheet::new(doc));
+                    }
+                    Err(e) => { eprintln!("{e}"); p.error = Some(e) }
+                }
+            }
+            Msg::Do(id, Close) => {
+                self.windows.remove(&id);
+                return window::close(id)
+            }
+            Msg::Do(id, a) => {
+                let Some(WindowKind::Pane(p)) =
+                    self.windows.get_mut(&id) else { return Task::none() };
+                let pinned = p.screen.is_none();
+                match a {
+                    RightClose => {
+                        self.windows.remove(&id);
+                        return window::close(id)
+                    }
+                    Drag if pinned => return window::drag(id),
+                    Zoom(d) if pinned => return p.zoom(d),
+                    Down(_) | Move(_) | Up(_) => {
+                        if p.pointer(a) && let Some((screen, _)) = &p.screen &&
+                                let Some(region) = p.region {
+                            p.loading = true;
+                            return Task::perform(pipeline::process(screen.clone(),
+                                        region, p.ocr, self.cfg.clone(), p.index),
+                                    move |r| Msg::Done(id, r.map_err(|e| e.to_string())))
+                        }
+                    }
+                    _ if p.loading => (),
+                    _ => {
+                        let Some(sheet) = &mut p.sheet else { return Task::none() };
+                        match a {
+                            Compare => sheet.toggle(),
+                            ToPopup if !pinned => {
+                                let source = sheet.copy(CopySource);
+                                self.windows.remove(&id);
+                                return Task::batch([window::close(id), self.popup(source)])
+                            }
+                            Pin if !pinned => {
+                                let WindowKind::Pane(mut pane) = self.windows.remove(&id).unwrap() else { unreachable!() };
+                                let open = pane.pin();
+                                self.windows.insert(pane.id, WindowKind::Pane(pane));
+                                return Task::batch([open, window::close(id)])
+                            }
+                            Switch if !pinned && !self.cfg.translate_profiles.is_empty()
+                                => {
+                                p.index = (p.index + 1) % self.cfg.translate_profiles.len();
+                                p.loading = true;
+                                p.error = None;
+                                return Task::perform(pipeline::translate((*sheet.doc).clone(),
+                                            self.cfg.clone(), p.index),
+                                        move |r| Msg::Done(id, r.map_err(|e| e.to_string())))
+                            }
+                            CopyImage | CopySelection | CopySource | CopyText => {
+                                if let Some(c) = &mut self.clipboard {
+                                    let result =
+                                        if matches!(a,CopyImage) {
+                                            c.set_image(&sheet.image())
+                                        } else if let Some(text) = sheet.copy(a) {
+                                            c.set_text(text)
+                                        } else { return Task::none() };
+                                    if let Err(e) = result { eprintln!("{e}") }
+                                } else { eprintln!("剪贴板不可用") }
+                            }
+                            Save => {
+                                let image = sheet.image();
+                                return Task::future(async move
+                                                {
+                                                match tokio::task::spawn_blocking(move ||
+                                                                pin::save(&image)).await {
+                                                    Ok(Ok(path)) => eprintln!("已保存 {}",path.display()),
+                                                    result => eprintln!("保存失败 {result:?}"),
+                                                }
+                                            }).discard()
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn commands() {
+        assert_eq!(parse(&[]),Ok(None));
+        assert_eq!(parse(&["daemon".into()]),Ok(None));
+        for (s, c) in
+            [("capture", CaptureTranslate), ("ocr", CaptureOcr),
+                    ("translate", ToggleTextPopup), ("settings", OpenSettings),
+                    ("quit", Quit)] {
+            assert_eq!(parse(&[s.into()]),Ok(Some(c)))
+        }
+    }
+    #[test]
+    fn invalid() {
+        assert!(parse(&["bad".into()]).is_err());
+        assert!(parse(&["capture".into(),"quit".into()]).is_err())
+    }
+}

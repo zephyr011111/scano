@@ -1,0 +1,237 @@
+#![forbid(unsafe_code)]
+mod cloud;
+pub use cloud::*;
+use async_trait::async_trait;
+use reqwest::Client;
+use scano_core::config::TranslateProfile;
+use serde_json::{Value, json};
+use std::{sync::Arc,time::Duration};
+
+mod bing;
+mod dict;
+pub use bing::BingFreeTranslator;
+pub use dict::{DictEntry, YoudaoDictClient};
+
+#[derive(Debug,thiserror::Error)]
+pub enum TranslateError {
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error("Invalid response from {0}")]
+    Invalid(&'static str),
+    #[error("Profile unavailable: {0}")]
+    Unavailable(String),
+    #[error("Bing requires captcha verification")]
+    Captcha,
+    #[error(transparent)]
+    Task(#[from] tokio::task::JoinError),
+}
+
+#[derive(Clone,Debug)]
+pub struct TranslateRequest {
+    pub texts: Vec<String>,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug,Default)]
+pub struct TranslateResponse {
+    pub translations: Vec<String>,
+    pub detected_source_lang: Option<String>,
+    pub provider_id: String,
+    pub provider_name: String,
+}
+
+type Response = Result<TranslateResponse, TranslateError>;
+
+#[async_trait]
+pub trait Translator: Send + Sync {
+    async fn translate(&self, request: &TranslateRequest) -> Response;
+}
+
+fn client() -> reqwest::ClientBuilder {
+    Client::builder().timeout(Duration::from_secs(30)).user_agent("Scano/0.1")
+}
+
+fn response(id: &str, name: &str) -> TranslateResponse {
+    TranslateResponse {
+        provider_id: id.into(), provider_name: name.into(), ..Default::default()
+    }
+}
+
+pub struct GoogleFreeTranslator(Client);
+
+fn google_lang(code: &str) -> &str {
+    match code {
+        "zh-CHS" | "zh-Hans" => "zh-CN",
+        "zh-CHT" | "zh-Hant" => "zh-TW",
+        other => other,
+    }
+}
+
+fn google_result(v: &Value) -> Result<(String, Option<String>), TranslateError> {
+    let mut text = String::new();
+    for segment in v[0].as_array().ok_or(TranslateError::Invalid("Google"))? {
+        if let Some(s) = segment[0].as_str() { text.push_str(s); }
+    }
+    if text.trim().is_empty() { return Err(TranslateError::Invalid("Google")); }
+    Ok((text, v[2].as_str().map(String::from)))
+}
+
+impl GoogleFreeTranslator {
+    pub fn new() -> Result<Self, TranslateError> { Ok(Self(client().build()?)) }
+
+    async fn fetch(&self, r: &TranslateRequest, text: &str)
+        -> Result<(String, Option<String>), TranslateError> {
+        let data = self.0.get("https://translate.googleapis.com/translate_a/single")
+            .query(&[("client","gtx"),("dt","t"),("sl",google_lang(&r.from)),
+                ("tl",google_lang(&r.to)),("q",text)])
+            .send().await?.error_for_status()?.json().await?;
+        google_result(&data)
+    }
+}
+
+#[async_trait]
+impl Translator for GoogleFreeTranslator {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = response("google","Google");
+        const SEP: &str = "|||987654321|||";
+        if r.texts.len() > 1 && r.texts.iter().all(|s| !s.contains(SEP) && !s.trim().is_empty()) {
+            let batch = r.texts.join(&format!("\n{SEP}\n"));
+            if batch.len() < 4500 {
+                let (text, lang) = self.fetch(r,&batch).await?;
+                let parts: Vec<_> = text.split(SEP).map(|s| s.trim().to_owned()).collect();
+                if parts.len() == r.texts.len() && parts.iter().all(|s| !s.is_empty()) {
+                    out.translations = parts;
+                    out.detected_source_lang = lang;
+                    return Ok(out);
+                }
+            }
+        }
+        for s in &r.texts {
+            if s.trim().is_empty() { out.translations.push(s.clone()); continue; }
+            let (text,lang) = self.fetch(r,s).await?;
+            out.translations.push(text);
+            out.detected_source_lang = out.detected_source_lang.or(lang);
+        }
+        Ok(out)
+    }
+}
+
+pub struct OpenAiCompatTranslator {
+    http: Client,
+    endpoint: String,
+    api_key: String,
+    model: String,
+    system_prompt: String,
+}
+
+fn content(v: &Value) -> Result<&str,TranslateError> {
+    v.pointer("/choices/0/message/content").and_then(Value::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).ok_or(TranslateError::Invalid("OpenAI"))
+}
+
+fn array(text: &str, count: usize) -> Option<Vec<String>> {
+    let raw = text.strip_prefix("```json").or_else(||text.strip_prefix("```"))
+        .and_then(|s|s.trim().strip_suffix("```")).unwrap_or(text);
+    serde_json::from_str::<Vec<String>>(raw).ok()
+        .filter(|a|a.len()==count && a.iter().all(|s|!s.trim().is_empty()))
+}
+
+impl OpenAiCompatTranslator {
+    pub fn new(base_url: &str, api_key: String, model: String, system_prompt: String)
+        -> Result<Self, TranslateError> {
+        Ok(Self { http: client().build()?,
+            endpoint: format!("{}/chat/completions",base_url.trim_end_matches('/')),
+            api_key, model, system_prompt })
+    }
+
+    async fn complete(&self, r: &TranslateRequest, input: Value, format: &str)
+        -> Result<String,TranslateError> {
+        let prompt = format!("{}\nTranslate from {} to {}. {}",self.system_prompt,r.from,r.to,format);
+        let mut req = self.http.post(&self.endpoint);
+        if !self.api_key.is_empty() { req = req.bearer_auth(&self.api_key); }
+        let v = req.json(&json!({"model":self.model,"messages":[
+            {"role":"system","content":prompt},{"role":"user","content":input}
+        ]})).send().await?.error_for_status()?.json().await?;
+        Ok(content(&v)?.to_owned())
+    }
+}
+
+#[async_trait]
+impl Translator for OpenAiCompatTranslator {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = response("openai","OpenAI Compatible");
+        if r.texts.is_empty() { return Ok(out); }
+        let batch = self.complete(r,Value::String(json!(r.texts).to_string()),
+            "Return only a JSON array of translated strings, one per input, in order.").await;
+        match batch {
+            Ok(text) => if let Some(parts) = array(&text,r.texts.len()) {
+                out.translations = parts;
+                return Ok(out);
+            },
+            Err(TranslateError::Invalid(_)) => (),
+            Err(e) => return Err(e),
+        }
+        for text in &r.texts {
+            let translated = if text.trim().is_empty() { text.clone() } else {
+                self.complete(r,json!(text),"Return only the translation.").await?
+            };
+            out.translations.push(translated);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Default)]
+pub struct TranslateRouter(Vec<(TranslateProfile, Arc<dyn Translator>)>);
+
+async fn run(id: &str, engine: &dyn Translator, r: &TranslateRequest) -> Response {
+    let mut out = engine.translate(r).await?;
+    if out.translations.len() != r.texts.len() {
+        return Err(TranslateError::Invalid("translation count"));
+    }
+    out.provider_id = id.into();
+    Ok(out)
+}
+
+impl TranslateRouter {
+    pub fn register(&mut self, profile: TranslateProfile, translator: Arc<dyn Translator>) {
+        self.0.push((profile,translator));
+    }
+
+    pub async fn translate_with_fallback(&self, r: &TranslateRequest) -> Response {
+        let mut last = TranslateError::Unavailable("no profiles".into());
+        for (p,t) in &self.0 {
+            match run(&p.id,t.as_ref(),r).await {
+                Ok(out) => return Ok(out),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Results follow the requested ID order, including missing profiles.
+    pub async fn translate_parallel(&self,r: &TranslateRequest,ids: &[String]) -> Vec<Response> {
+        let r = Arc::new(r.clone());
+        let mut tasks = Vec::new();
+        for id in ids {
+            let engine = self.0.iter().find(|(p,_)| &p.id == id).map(|(_,t)|t.clone());
+            let id = id.clone();
+            let request = r.clone();
+            tasks.push(tokio::spawn(async move {
+                match engine {
+                    Some(t) => run(&id,t.as_ref(),&request).await,
+                    None => Err(TranslateError::Unavailable(id)),
+                }
+            }));
+        }
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap_or_else(|e|Err(e.into())));
+        }
+        results
+    }
+}
+
+#[cfg(test)]
+mod tests;
