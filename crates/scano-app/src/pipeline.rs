@@ -4,7 +4,7 @@ use scano_core::{config::*, layout::*, model::*};
 use scano_ocr::{OcrEngine, OcrRouter, YoudaoFreeOcrClient};
 use scano_platform::secrets::SystemSecretStore;
 use scano_translate::*;
-use std::{io::Cursor, sync::Arc};
+use std::{io::Cursor, sync::{Arc, OnceLock}};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const TARGET: &str = "zh-CHS";
@@ -16,11 +16,12 @@ pub struct Document {
     pub session: TranslationOverlaySession,
     integrated: Vec<Option<String>>,
     pub actual_source: String,
+    pub ocr_offline: bool,
 }
 impl Document {
     pub fn new(session: TranslationOverlaySession,
         integrated: Vec<Option<String>>) -> Self {
-        Self { session, integrated, actual_source: String::new() }
+        Self { session, integrated, actual_source: String::new(), ocr_offline: false }
     }
 }
 #[derive(Clone,Debug)]
@@ -41,6 +42,7 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     let mut router = OcrRouter::default();
     let mut profiles = cfg.ocr_profiles.clone();
     profiles.sort_by_key(|p| p.id != cfg.default_ocr_id);
+    let has_local_oar = profiles.iter().any(|p| p.provider == OcrProviderKind::LocalOar);
     for p in profiles {
         let profile = p.clone();
         match tokio::task::spawn_blocking(move || ocr_engine(&profile)).await? {
@@ -48,7 +50,20 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
             Err(e) => eprintln!("OCR {}: {e}",p.id),
         }
     }
+    if !has_local_oar {
+        let ready = tokio::task::spawn_blocking(|| {
+            scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()).ready
+        }).await?;
+        if ready {
+            router.register(
+                OcrProfile::new("local-oar", OcrProviderKind::LocalOar),
+                local_ocr_engine(),
+            );
+        }
+    }
     let mut out = router.recognize(&png, "auto", TARGET).await?;
+    let ocr_offline = out.provider_id == "local-oar"
+        || cfg.ocr_profiles.iter().any(|p| p.id == out.provider_id && p.provider == OcrProviderKind::LocalOar);
     out.lines.retain(|l| !l.text.trim().is_empty());
     if out.lines.is_empty() { return Err("未识别到文字".into()) }
     if ocr_only {
@@ -63,7 +78,7 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
             .map(|p| region_translation(&p.source_lines, &out.regions))
             .collect();
         let base = Arc::new(analyze_and_inpaint(&original, &mut paragraphs));
-        Document::new(TranslationOverlaySession {
+        let mut doc = Document::new(TranslationOverlaySession {
             image_width: w,
             image_height: h,
             dpi_scale: 1.,
@@ -74,7 +89,9 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
             paragraphs,
             hovered_para_id: None,
             selection: None,
-        }, integrated)
+        }, integrated);
+        doc.ocr_offline = ocr_offline;
+        doc
     }).await?;
     if doc.session.paragraphs.is_empty() {
         return Err("未找到有效文字区域".into())
@@ -97,10 +114,20 @@ fn region_translation(mut lines: &[OcrLine], regions: &[scano_ocr::OcrRegionResu
     Some(parts.join("\n"))
 }
 
+fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
+    static ENGINE: OnceLock<Arc<scano_ocr::LocalOarOcrEngine>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| Arc::new(scano_ocr::LocalOarOcrEngine::new(scano_ocr::default_ocr_models_dir())))
+        .clone()
+}
+
 fn ocr_engine(p: &OcrProfile) -> Result<Arc<dyn OcrEngine>, Error> {
     use OcrProviderKind::*;
     if p.provider == YoudaoFree {
         return Ok(Arc::new(YoudaoFreeOcrClient::new(IMAGE_TRANSLATE_SECRET.into())?))
+    }
+    if p.provider == LocalOar {
+        return Ok(local_ocr_engine())
     }
     let secret = SystemSecretStore.get(&format!("ocr/{}",p.id))?.unwrap_or_default();
     let (id,key) = secret.split_once(':').ok_or("需要 ID:Secret")?;
@@ -109,7 +136,7 @@ fn ocr_engine(p: &OcrProfile) -> Result<Arc<dyn OcrEngine>, Error> {
         YoudaoCloud => Arc::new(scano_ocr::YoudaoCloudOcrClient::new(id,key)?.with_image_translation(true)),
         Baidu => Arc::new(scano_ocr::BaiduOcrClient::new(id,key)?),
         Tencent => Arc::new(scano_ocr::TencentOcrClient::new(id,key)?),
-        _ => return Err("本地 OCR 尚未接入".into()),
+        YoudaoFree | LocalOar => unreachable!(),
     })
 }
 
@@ -196,4 +223,13 @@ fn complete_region_only() {
     }];
     assert_eq!(region_translation(&regions[0].lines, &regions).as_deref(), Some("一二"));
     assert_eq!(region_translation(&[line("one")], &regions), None);
+}
+
+#[test]
+fn local_ocr_engine_reused_singleton() {
+    let a = local_ocr_engine();
+    let b = local_ocr_engine();
+    assert!(Arc::ptr_eq(&a, &b));
+    let profile = OcrProfile::new("local-oar", OcrProviderKind::LocalOar);
+    assert!(ocr_engine(&profile).is_ok());
 }

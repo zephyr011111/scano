@@ -161,11 +161,16 @@ impl Pane {
             let bar: Element<Msg> = if self.loading {
                 let status = if self.ocr { "识别中…" } else { "识别翻译中…" };
                 widget::container(text(status)).padding(5).style(widget::container::dark).into()
-            } else if self.sheet.is_some() {
+            } else if let Some(sheet) = &self.sheet {
                 let b = |label, action| button(text(label).size(14)).on_press(Msg::Do(self.id, action));
+                let source = if sheet.doc.ocr_offline {
+                    format!("离线 OCR · {profile}")
+                } else {
+                    profile.to_string()
+                };
                 row![
                     b("对比原文 (Space)", Compare),
-                    button(text(format!("切换翻译源 · {profile}")).size(14))
+                    button(text(format!("切换翻译源 · {source}")).size(14))
                         .on_press(Msg::Do(self.id, Switch)),
                     b("复制译文", CopyText),
                     b("复制原文", CopySource),

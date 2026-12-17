@@ -39,6 +39,13 @@ pub enum Event {
     Input(Field, String),
     Save,
     Status(String),
+    RefreshOffline,
+    DownloadOcr,
+    OcrDownloaded(std::result::Result<scano_ocr::LocalOcrStatus, String>),
+    ClearOcr,
+    AddLocalOcr,
+    AddLocalOllama,
+    AddManagedLlama,
 }
 #[derive(Clone,Copy,Debug)]
 pub enum Op { Up, Down, Default, Popup, Delete, Edit, Probe, }
@@ -65,6 +72,9 @@ pub struct SettingsState {
     history: HistoryStore,
     query: String,
     pub cleared: bool,
+    local_ocr: scano_ocr::LocalOcrStatus,
+    local_llm: scano_translate::LocalLlmEnv,
+    downloading_ocr: bool,
 }
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -184,7 +194,14 @@ impl SettingsState {
             history: HistoryStore::default(),
             query: String::new(),
             cleared: false,
+            local_ocr: scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()),
+            local_llm: scano_translate::inspect_local_llm(&scano_translate::default_llm_models_dir()),
+            downloading_ocr: false,
         }
+    }
+    fn refresh_offline(&mut self) {
+        self.local_ocr = scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir());
+        self.local_llm = scano_translate::inspect_local_llm(&scano_translate::default_llm_models_dir());
     }
     fn reset(&mut self) {
         self.form =
@@ -219,7 +236,9 @@ impl SettingsState {
                 self.page = i;
                 self.reset();
                 self.status.clear();
-                if i == 5 {
+                if i == 4 {
+                    self.refresh_offline();
+                } else if i == 5 {
                     self.history =
                         HistoryStore::load(HistoryStore::default_history_path()?)?
                 }
@@ -266,9 +285,92 @@ impl SettingsState {
                 self.status = "已复制命令".into();
                 return Ok(iced::clipboard::write(s))
             }
-            Portal =>
-                self.status =
-                    "当前构建无法创建 Portal 会话，请使用 GNOME 自定义快捷键".into(),
+            Portal => {
+                self.status = "正在请求 Portal 全局快捷键…".into();
+                return Ok(Task::perform(async {
+                    match hotkeys::try_register_default_portal_shortcuts().await {
+                        Ok(list) => format!("Portal 快捷键已注册：{}", list.join("、")),
+                        Err(e) => format!("Portal 快捷键注册失败：{e}（建议使用 GNOME 自定义快捷键）"),
+                    }
+                }, Status));
+            }
+            RefreshOffline => {
+                self.refresh_offline();
+                self.status = "离线模型状态已刷新".into();
+            }
+            DownloadOcr => {
+                if !self.downloading_ocr {
+                    self.downloading_ocr = true;
+                    self.status = "正在下载离线 OCR 模型与 ONNX Runtime…".into();
+                    let dir = scano_ocr::default_ocr_models_dir();
+                    return Ok(Task::perform(
+                        async move {
+                            scano_ocr::download_local_ocr_assets(&dir)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        OcrDownloaded,
+                    ));
+                }
+            }
+            OcrDownloaded(result) => {
+                self.downloading_ocr = false;
+                match result {
+                    Ok(status) => {
+                        self.local_ocr = status;
+                        self.local_llm = scano_translate::inspect_local_llm(
+                            &scano_translate::default_llm_models_dir(),
+                        );
+                        self.status = "离线 OCR 模型下载完成".into();
+                    }
+                    Err(e) => {
+                        self.refresh_offline();
+                        self.status = format!("离线 OCR 模型下载失败：{e}");
+                    }
+                }
+            }
+            ClearOcr => {
+                if !self.downloading_ocr {
+                    scano_ocr::clear_local_ocr_assets(&scano_ocr::default_ocr_models_dir())?;
+                    self.refresh_offline();
+                    self.status = "离线 OCR 模型已清理".into();
+                }
+            }
+            AddLocalOcr => {
+                if c.ocr_profiles.iter().any(|p| p.id == "local-oar" || p.provider == O::LocalOar) {
+                    self.status = "本地 OCR 源已存在".into();
+                } else {
+                    c.ocr_profiles.push(Profile::new("local-oar", O::LocalOar));
+                    save = true;
+                }
+            }
+            AddLocalOllama => {
+                if c.translate_profiles.iter().any(|p| p.id == "ollama") {
+                    self.status = "本地 Ollama 源已存在".into();
+                } else {
+                    let mut p = Profile::new("ollama", T::LocalLlama);
+                    p.endpoint = Some("http://127.0.0.1:11434".into());
+                    p.model = Some("qwen2.5:3b".into());
+                    c.translate_profiles.push(p);
+                    save = true;
+                }
+            }
+            AddManagedLlama => {
+                if c.translate_profiles.iter().any(|p| p.id == "llama-managed") {
+                    self.status = "托管 llama-server 源已存在".into();
+                } else {
+                    let mut p = Profile::new("llama-managed", T::LocalLlama);
+                    p.endpoint = Some("managed".into());
+                    p.model = self
+                        .local_llm
+                        .gguf_models
+                        .first()
+                        .and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy().into_owned());
+                    c.translate_profiles.push(p);
+                    save = true;
+                }
+            }
             Search(s) => self.query = s,
             Clear => {
                 HistoryStore::default().save(HistoryStore::default_history_path()?)?;
@@ -470,8 +572,103 @@ impl SettingsState {
             }
             4 => {
                 let dir = data().join("models");
-                body =
-                    body.push(text("本地 OCR · oar-ocr / PP-OCR ONNX")).push(text("本地翻译 · llama-server / Ollama / 轻量 NMT")).push(text("尚未接入，模型下载与推理将在 Phase 4 提供。")).push(text(dir.display().to_string())).push(button("打开模型目录").on_press(Open(dir)))
+                let ocr_summary = if self.local_ocr.ready {
+                    format!(
+                        "状态：已就绪 · 已占 {:.1} MB",
+                        self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    let mut missing = Vec::new();
+                    if !self.local_ocr.has_det {
+                        missing.push("det.onnx");
+                    }
+                    if !self.local_ocr.has_rec {
+                        missing.push("rec.onnx");
+                    }
+                    if !self.local_ocr.has_dict {
+                        missing.push("dict.txt");
+                    }
+                    if self.local_ocr.dylib_path.is_none() {
+                        missing.push(if cfg!(windows) {
+                            "onnxruntime.dll"
+                        } else {
+                            "libonnxruntime.so"
+                        });
+                    }
+                    format!("状态：未就绪 · 缺失：{}", missing.join("、"))
+                };
+                let dylib = self
+                    .local_ocr
+                    .dylib_path
+                    .as_ref()
+                    .map_or_else(|| "未找到".into(), |p| p.display().to_string());
+                let llama_bin = self
+                    .local_llm
+                    .llama_server
+                    .as_ref()
+                    .map_or_else(|| "未检测到".into(), |p| p.display().to_string());
+                let ollama_bin = self
+                    .local_llm
+                    .ollama
+                    .as_ref()
+                    .map_or_else(|| "未检测到".into(), |p| p.display().to_string());
+                let vulkan_icd = self
+                    .local_llm
+                    .vulkan_icd
+                    .as_ref()
+                    .map_or_else(|| "未检测到".into(), |p| p.display().to_string());
+                body = body
+                    .push(text("本地 OCR · oar-ocr / PP-OCRv5 ONNX").size(18))
+                    .push(text(ocr_summary).size(14))
+                    .push(text(format!("ONNX Runtime：{dylib}")).size(14))
+                    .push(text(format!("OCR 目录：{}", self.local_ocr.models_dir.display())).size(14))
+                    .push(
+                        row![
+                            button(if self.downloading_ocr {
+                                "下载中…"
+                            } else {
+                                "下载离线 OCR 模型"
+                            })
+                            .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
+                            button("清理 OCR 模型")
+                                .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
+                            button("添加本地 OCR 源").on_press(AddLocalOcr)
+                        ]
+                        .spacing(6)
+                        .wrap(),
+                    )
+                    .push(text("本地翻译 · llama-server / Ollama / 轻量 NMT").size(18))
+                    .push(text(format!("llama-server：{llama_bin}")).size(14))
+                    .push(text(format!("ollama：{ollama_bin}")).size(14))
+                    .push(text(format!("独显 Vulkan ICD：{vulkan_icd}")).size(14))
+                    .push(text(format!("LLM 目录：{}", self.local_llm.models_dir.display())).size(14));
+                if self.local_llm.gguf_models.is_empty() {
+                    body = body.push(text("已扫描 GGUF：无（可将 .gguf 放入 LLM 目录）").size(14));
+                } else {
+                    let names: Vec<String> = self
+                        .local_llm
+                        .gguf_models
+                        .iter()
+                        .map(|p| {
+                            p.file_name()
+                                .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+                        })
+                        .collect();
+                    body = body.push(
+                        text(format!("已扫描 GGUF（{} 个）：{}", names.len(), names.join("、")))
+                            .size(14),
+                    );
+                }
+                body = body.push(
+                    row![
+                        button("添加本地 Ollama 源").on_press(AddLocalOllama),
+                        button("添加托管 llama-server 源").on_press(AddManagedLlama),
+                        button("刷新状态").on_press(RefreshOffline),
+                        button("打开模型目录").on_press(Open(dir))
+                    ]
+                    .spacing(6)
+                    .wrap(),
+                );
             }
             5 => {
                 body =
@@ -619,5 +816,34 @@ mod tests {
                 Err(io::Error::other("unwritable")));
         assert!(Arc::ptr_eq(&before,&cfg));
         assert!(s.status.contains("unwritable"));
+    }
+
+    #[test]
+    fn offline_model_quick_add_profiles() {
+        let mut cfg = Arc::new(AppConfig::default());
+        let mut s = SettingsState::new(&cfg);
+        let mut keys = Keys::default();
+        let path = std::env::temp_dir().join(format!("scano-offline-{}.toml", std::process::id()));
+        s.local_llm.gguf_models = vec![PathBuf::from("/tmp/qwen2.5-3b-q4.gguf")];
+
+        let _ = s.apply(AddLocalOcr, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert!(cfg.ocr_profiles.iter().any(|p| p.id == "local-oar" && p.provider == O::LocalOar));
+        let count_ocr = cfg.ocr_profiles.len();
+        let _ = s.apply(AddLocalOcr, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert_eq!(cfg.ocr_profiles.len(), count_ocr);
+
+        let _ = s.apply(AddLocalOllama, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        let ollama = cfg.translate_profiles.iter().find(|p| p.id == "ollama").unwrap();
+        assert_eq!(ollama.provider, T::LocalLlama);
+        assert_eq!(ollama.endpoint.as_deref(), Some("http://127.0.0.1:11434"));
+        assert_eq!(ollama.model.as_deref(), Some("qwen2.5:3b"));
+
+        let _ = s.apply(AddManagedLlama, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        let managed = cfg.translate_profiles.iter().find(|p| p.id == "llama-managed").unwrap();
+        assert_eq!(managed.provider, T::LocalLlama);
+        assert_eq!(managed.endpoint.as_deref(), Some("managed"));
+        assert_eq!(managed.model.as_deref(), Some("qwen2.5-3b-q4.gguf"));
+
+        let _ = fs::remove_file(path);
     }
 }

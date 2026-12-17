@@ -10,17 +10,17 @@
 
 ---
 
-## 2. 已完成的工作（Phase 1 – Phase 3 全部验收通过）
+## 2. 已完成的工作（Phase 1 – Phase 4 + 本机部署验收通过）
 
-全量验证已通过：`cargo test --offline --workspace` **60 / 60 全绿、零警告**，`cargo build --offline --bin scano` 已生成 `target/debug/scano`。
+全量验证已通过：`cargo test --offline --workspace` **72 / 72 全绿、零警告**，`cargo build --offline --release --bin scano` 已构建并部署至 `~/Applications/Scano/scano`（strip 后 32MB）及 `~/.local/share/applications/scano.desktop`。
 
 | Crate | 核心文件 | 已实现能力 | 测试 |
 | :--- | :--- | :--- | :--- |
 | **`scano-core`** | `src/config.rs`, `src/ipc.rs`, `src/model.rs`, `src/history.rs`, `src/lang.rs`, `src/layout.rs`, `src/layout/{paint,render,tests}.rs` | TOML 多配置读写/脱敏与含 Key 导入导出、`SecretStore` 抽象；5 种 IPC 帧；浮窗历史持久化（去重/截断/搜索/清空）；智能中英互译（中文→英，其余→中）与英文单词/短语词典判定；**纯 Rust 原位排版管线**（段落聚类+防多栏/列表/分割线误合并、纯色中位数/渐变双线性/复杂扩散背景擦除、Otsu 前景色 + WCAG 4.5 对比度兜底、`cosmic-text` 二分字号**按原文字块尺寸填满+垂直居中**、`swash` 光栅化与 `CharHitBox` UTF-8 划选切片）。 | 15/15 ✅ |
-| **`scano-ocr`** | `src/lib.rs`, `src/cloud.rs` | 有道免 Key 图片翻译/OCR（`ocrtran.youdao.com/ocr/imgtranocr`，MD5 签名 + `resRegions` 坐标与可选成品图）、有道智云（SHA-256 v3）、百度（OAuth2 缓存）、腾讯云（TC3-HMAC-SHA256）、顺序回落 `OcrRouter`。 | 10/10 ✅ |
-| **`scano-translate`** | `src/lib.rs`, `src/bing.rs`, `src/dict.rs`, `src/cloud.rs`, `auth/src/lib.rs` | Google `gtx`、必应网页 `ttranslatev3`（IG/IID/token 缓存与刷新）、OpenAI 兼容 LLM、DeepL（Free/Pro `:fx` 自动分流）、有道智云、百度、腾讯、阿里云（RPC HMAC-SHA1）；有道词典 `jsonapi`；顺序回落与 Scatter-Gather 并发路由；统一构造 `build_translator()` 与连通性测速 `probe_profile()`。 | 15/15 ✅ |
-| **`scano-platform`** | `src/{capture,ipc,clipboard,tray,secrets,tts,autostart,desktop,hotkeys}.rs` | Wayland `ashpd` 截屏 + X11 纯 Rust `x11rb` 截屏 + Win `xcap`；Linux UDS 单实例 IPC（`$XDG_RUNTIME_DIR/scano.sock` + stale socket 原子清理）；`arboard` (`wayland-data-control`) 常驻剪贴板；`ksni` 托盘（无扩展静默降级不 panic）；`keyring` 系统密钥环；轻量系统 TTS + MP3 播放；开机自启（默认关、关闭无残留）；`xdg-open` 打开配置目录；Portal 快捷键封装。 | 6/6 ✅ |
-| **`scano-app`** | `src/{main,pipeline,overlay,pin,popup,settings}.rs` | `iced 0.14` (`tiny-skia`) 无窗口常驻 Daemon + CLI 入口（`daemon`/`capture`/`ocr`/`translate`/`settings`/`quit`）；全屏冻结框选→原位译文覆盖→`Space` 对比原文→基于 `CharHitBox` 划选复制→热切源重翻→「浮窗对比」联动；多张独立钉屏贴图窗（保留对比原文/划选复制/滚轮缩放/复制图片/存 PNG）；截图取字；轻量文本浮窗（失焦自动隐藏/点钉常开/350ms 防抖/有道词典视图/多源并排卡片/历史搜索/朗读）；独立 7 分页设置窗（常规/快捷键/翻译源/OCR/离线模型/历史/关于，多配置排序/测速/密钥环热更新）。 | 14/14 ✅ |
+| **`scano-ocr`** | `src/lib.rs`, `src/cloud.rs`, `src/local.rs` | 有道免 Key 图片翻译/OCR、有道智云、百度、腾讯云、顺序回落 `OcrRouter`；**本地离线 OCR (`LocalOarOcrEngine`)**：`oar-ocr 0.11.2` + `ort 2.0.0-rc.15` (`load-dynamic`) 动态加载 `libonnxruntime.so`，首次按需加载 + 空闲 60s 自动卸载释放内存，含 PP-OCR Mobile 模型与运行库按需下载/清理。 | 15/15 ✅ |
+| **`scano-translate`** | `src/lib.rs`, `src/bing.rs`, `src/dict.rs`, `src/cloud.rs`, `src/local.rs`, `auth/src/lib.rs` | Google `gtx`、必应 `ttranslatev3`、OpenAI 兼容 LLM、DeepL、有道智云、百度、腾讯、阿里云、有道词典；**本地离线翻译 (`LocalLlamaTranslator`, `LocalNmtTranslator`)**：Ollama/外部服务直连 + 按需托管 `llama-server` 子进程（Linux 自动探测 `/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json` 仅对子进程注入 `VK_DRIVER_FILES`、空闲 180s 自动退出）+ LibreTranslate 兼容 NMT。 | 20/20 ✅ |
+| **`scano-platform`** | `src/{capture,ipc,clipboard,tray,secrets,tts,autostart,desktop,hotkeys}.rs` | Wayland `ashpd` 截屏 + X11 `x11rb` + Win `xcap`；Linux UDS 单实例 IPC；`arboard` (`wayland-data-control`) 常驻剪贴板；`ksni` 托盘；`keyring` 密钥环；系统 TTS + MP3 播放；开机自启（默认关）；`xdg-open`；Portal 快捷键注册入口 `try_register_default_portal_shortcuts`。 | 6/6 ✅ |
+| **`scano-app`** | `src/{main,pipeline,overlay,pin,popup,settings}.rs` | `iced 0.14` (`tiny-skia`) 无窗口常驻 Daemon + CLI；全屏原位译文覆盖 + 离线 OCR 静默回落与工具栏提示；多张独立钉屏贴图窗；截图取字；轻量文本浮窗（纯 Rust `reqwest` 发音下载）；完整 7 分页设置窗（含离线模型状态检测、OCR 模型一键下载/清理、本地 Ollama/llama-server 快捷添加与 Portal 快捷键注册）。 | 16/16 ✅ |
 
 ---
 
@@ -44,14 +44,13 @@
 
 ---
 
-## 4. 当前状态与已知限制
+## 4. 当前状态与待实机验证项
 
-- **Git 尚未初始化**：全局 `git` 与 `gh` CLI 已在另一会话配好，但 `/home/air/项目/原位截图翻译` 尚未 `git init` 和首次提交。
-- **Phase 4（离线 OCR + 离线翻译）尚未开发**：设置页「离线模型」目前为状态展示占位；`OcrProviderKind::LocalOar` 与 `TranslateProviderKind::{LocalLlama, LocalNmt}` 尚未接入实际推理。
-- **已知小限制（待后续顺手补齐）**：
-  1. 设置页「尝试注册 Portal 快捷键」按钮因 `scano-platform/src/hotkeys.rs` 未暴露无参构造入口，目前为提示态（GNOME 下推荐使用 CLI `scano capture/ocr/translate` 绑定自定义快捷键）。
-  2. `crates/scano-app/src/popup.rs` 下载有道单词发音 MP3 暂用系统 `curl`（后续可改用 `reqwest`）；尚未进行 Fedora Wayland 实机交互与在线接口端到端手测。
-  3. `crates/scano-app/src/settings.rs` 自定义 Prompt 暂复用 `model` 字段换行拆分保存（可在 `TranslateProfile` 加独立字段清理）。
+- **Git 已初始化并提交**：`main` 分支已包含 Phase 1–3 基线与 Phase 4 离线双引擎提交（本地仓库，按需可用 `gh repo create` 推送远端）。
+- **已部署至本机**：`/home/air/Applications/Scano/scano` 与 `~/.local/share/applications/scano.desktop` 已就绪。
+- **待实机手测**：
+  1. Fedora 45 GNOME 51 Wayland 实机交互手测：`scano capture`（Portal 首次授权、全屏原位排版、对比原文、划选复制、钉出多张贴图）、`scano translate`（浮窗多源卡片/词典）、`scano settings`（离线 OCR 模型联网下载 + 实机离线推理 + 常驻 RSS 核验）。
+  2. Windows 11 交叉/本地构建与 DXGI 截屏/置顶贴图验证。
 
 ---
 

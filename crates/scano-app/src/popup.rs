@@ -75,13 +75,30 @@ fn source_lang(input: &str) -> &'static str {
     else { "en" }
 }
 
+async fn fetch_audio(url: &str) -> Option<Vec<u8>> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let mut resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    if resp.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len() + chunk.len() > MAX_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    (!buf.is_empty()).then_some(buf)
+}
+
 async fn speak(value: String, lang: String, url: Option<String>) {
     if let Some(url) = url
-        && let Ok(out) = tokio::process::Command::new("curl")
-            .args(["-q","-fsS","--max-time","6","--max-filesize","2097152","--",&url])
-            .output().await
-        && out.status.success() && !out.stdout.is_empty()
-        && tts::play_audio_bytes(&out.stdout).await.is_ok()
+        && let Some(bytes) = fetch_audio(&url).await
+        && tts::play_audio_bytes(&bytes).await.is_ok()
     { return }
     if let Err(e) = tts::speak_text(&value,&lang).await { eprintln!("{e}") }
 }

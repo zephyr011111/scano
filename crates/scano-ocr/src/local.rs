@@ -1,0 +1,321 @@
+use super::{OcrEngine, OcrError, OcrLine, OcrOutput, OcrRegionResult, RectF};
+use async_trait::async_trait;
+use oar_ocr::{oarocr::{OAROCR, OAROCRBuilder}, processors::BoundingBox};
+use std::{fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
+
+const LIB: &str = if cfg!(windows) {"onnxruntime.dll"} else {"libonnxruntime.so"};
+const FILES: [&str;4] = ["det.onnx", "rec.onnx", "dict.txt", LIB];
+
+pub fn default_ocr_models_dir() -> PathBuf {
+    let home = std::env::home_dir().unwrap_or_default();
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(||home.join("AppData/Local")).join("Scano/models/ocr")
+    } else {home.join(".local/share/scano/models/ocr")}
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalOcrStatus {
+    pub models_dir: PathBuf,
+    pub has_det: bool,
+    pub has_rec: bool,
+    pub has_dict: bool,
+    pub dylib_path: Option<PathBuf>,
+    pub total_bytes: u64,
+    pub ready: bool,
+}
+
+fn size(path: &Path) -> u64 {
+    path.metadata().ok().filter(|m|m.is_file()).map_or(0, |m|m.len())
+}
+
+fn system_lib() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let dirs = std::env::var_os("SystemRoot").map(|p|PathBuf::from(p).join("System32")).into_iter();
+    #[cfg(not(windows))]
+    let dirs = ["/usr/lib64", "/usr/lib", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"].into_iter().map(PathBuf::from);
+    dirs.map(|p|p.join(LIB)).find(|p|size(p) > 0)
+}
+
+pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
+    let sizes = FILES.map(|name|size(&dir.join(name)));
+    let [has_det, has_rec, has_dict, local] = sizes.map(|n|n > 0);
+    let dylib_path = local.then(||dir.join(LIB)).or_else(system_lib);
+    LocalOcrStatus {models_dir: dir.into(), has_det, has_rec, has_dict, total_bytes: sizes.iter().sum(), ready: has_det && has_rec && has_dict && dylib_path.is_some(), dylib_path}
+}
+
+fn provider(e: impl std::fmt::Display) -> OcrError {
+    OcrError::Provider(e.to_string())
+}
+
+fn load(dir: &Path) -> Result<OAROCR, OcrError> {
+    let status = inspect_local_ocr(dir);
+    let Some(dylib) = status.dylib_path.filter(|_|status.ready) else {
+        return Err(provider(format!("本地 OCR 资源缺失或为空，请下载 det.onnx、rec.onnx、dict.txt 和 {LIB} 到 {}", dir.display())))
+    };
+    // Serialize first initialization, allowing a retry after a failed library load.
+    static INIT: Mutex<OnceLock<()>>=Mutex::new(OnceLock::new());
+    {
+        let initialized = INIT.lock().map_err(provider)?;
+        if initialized.get().is_none() {
+            let env = ort::init_from(&dylib).map_err(provider)?.build().map_err(provider)?;
+            oar_ocr::core::inference::set_ort_environment(env).map_err(provider)?;
+            initialized.get_or_init(||());
+        }
+    }
+    OAROCRBuilder::new(dir.join(FILES[0]), dir.join(FILES[1]), dir.join(FILES[2])).build().map_err(provider)
+}
+
+fn rect(b: &BoundingBox) -> RectF {
+    let (x, y, right, bottom) = b.aabb();
+    RectF {x, y, w: right - x, h: bottom - y}
+}
+
+struct Inner<T = OAROCR> {
+    engine: Option<Arc<T>>, generation: u64
+}
+
+fn schedule_unload<T: Send+Sync+'static>(inner: &Arc<Mutex<Inner<T>>>, generation: u64, timeout: Duration) -> tokio::task::JoinHandle<()> {
+    let weak = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        tokio::task::spawn_blocking(move|| {
+            if let Some(inner) = weak.upgrade() {
+                let mut state = inner.lock().unwrap_or_else(|e|e.into_inner());
+                if state.generation == generation {
+                    state.engine = None;
+                }
+            }
+        }).await.ok();
+    })
+}
+
+pub struct LocalOarOcrEngine {
+    models_dir: PathBuf,
+    idle_timeout: Duration,
+    inner: Arc<Mutex<Inner>>,
+}
+impl LocalOarOcrEngine {
+    pub fn new(models_dir: PathBuf) -> Self {
+        Self::with_idle_timeout(models_dir, Duration::from_secs(60))
+    }
+    pub fn with_idle_timeout(models_dir: PathBuf, idle_timeout: Duration) -> Self {
+        Self {models_dir, idle_timeout, inner: Arc::new(Mutex::new(Inner {engine: None, generation: 0}))}
+    }
+    pub fn is_loaded(&self) -> bool {
+        self.inner.lock().is_ok_and(|s|s.engine.is_some())
+    }
+}
+
+fn predict(ocr: &OAROCR, png: &[u8]) -> Result<OcrOutput, OcrError> {
+    let rgb = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(provider)?.into_rgb8();
+    let mut out = OcrOutput {provider_id: "local-oar".into(), ..Default::default()};
+    for page in ocr.predict(vec![rgb]).map_err(provider)?{
+        for region in page.text_regions {
+            let Some(text) = region.text.filter(|s|!s.trim().is_empty()) else {
+                continue
+            };
+            let bbox = rect(&region.bounding_box);
+            let line = OcrLine {bbox, text: text.to_string(), confidence: region.confidence.unwrap_or_default()};
+            out.lines.push(line.clone());
+            out.regions.push(OcrRegionResult {bbox, source_text: line.text.clone(), translated_text: None, lines: vec![line], line_height: Some(bbox.h)});
+        }
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl OcrEngine for LocalOarOcrEngine {
+    async fn recognize(&self, png: &[u8], _from: &str, _to: &str) -> Result<OcrOutput, OcrError> {
+        let inner = self.inner.clone();
+        let dir = self.models_dir.clone();
+        let timeout = self.idle_timeout;
+        let png = png.to_vec();
+        tokio::task::spawn_blocking(move|| {
+            let mut state = inner.lock().map_err(provider)?;
+            if state.engine.is_none() {
+                state.engine = Some(Arc::new(load(&dir)?));
+            }
+            let result = predict(state.engine.as_ref().unwrap(), &png);
+            state.generation = state.generation.wrapping_add(1);
+            schedule_unload(&inner, state.generation, timeout);
+            result
+        }).await.map_err(provider)?
+    }
+}
+
+const MODELS: &str = "https://github.com/GreatV/oar-ocr/releases/download/v0.3.0";
+const ORT_VERSION: &str = "1.22.0";
+
+fn runtime_package() -> Result<String, OcrError> {
+    let platform = match(std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-aarch64",
+        ("windows", "x86_64") => "win-x64",
+        ("windows", "aarch64") => "win-arm64",
+        ("windows", "x86") => "win-x86",
+        _ => return Err(provider("当前平台不支持自动下载 ONNX Runtime")),
+    };
+    Ok(format!("onnxruntime-{platform}-{ORT_VERSION}"))
+}
+
+#[cfg(not(windows))]
+fn extract_runtime(data: &[u8], _package: &str, out: &mut fs::File) -> io::Result<()> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    for entry in archive.entries()?{
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue
+        }
+        let path = entry.path()?;
+        let name = path.file_name().and_then(|s|s.to_str()).unwrap_or_default();
+        if name == LIB || name.starts_with("libonnxruntime.so.") {
+            io::copy(&mut entry, out)?;
+            return Ok(())
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "missing libonnxruntime.so"))
+}
+
+#[cfg(windows)]
+fn extract_runtime(data: &[u8], package: &str, out: &mut fs::File) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    use std::io::Write;
+    // Windows ships bsdtar, which also reads ZIP archives.
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(||io::Error::other("missing SystemRoot"))?).join("System32/tar.exe");
+    let mut child = Command::new(tar).args(["-xOf", "-", &format!("{package}/lib/{LIB}")])
+    .stdin(Stdio::piped()).stdout(out.try_clone()?).spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let written = input.write_all(data);
+    drop(input);
+    if !child.wait()?.success() {
+        return Err(io::Error::other("failed to extract onnxruntime.dll"))
+    }
+    // bsdtar may stop reading once the selected member has been extracted.
+    written.or_else(|e|if e.kind() == io::ErrorKind::BrokenPipe {Ok(())} else {Err(e)})
+}
+
+fn install(dir: &Path, name: &str, data: &[u8], package: Option<&str>) -> io::Result<()> {
+    use std::io::Write;
+    let part = dir.join(format!("{name}.part"));
+    let mut file = fs::File::create_new(&part)?;
+    let result = (move|| {
+        if let Some(package) = package {
+            extract_runtime(data, package, &mut file)?
+        } else {
+            file.write_all(data)?
+        }
+        if file.metadata()?.len() == 0 {
+            return Err(io::Error::other("empty OCR asset"))
+        }
+        file.sync_all()?;
+        drop(file);
+        Ok(())
+    })().and_then(|()|fs::rename(&part, dir.join(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(part);
+    }
+    result
+}
+
+pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, OcrError> {
+    let package = runtime_package()?;
+    let ext = if cfg!(windows) {"zip"} else {"tgz"};
+    let runtime = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{package}.{ext}");
+    tokio::fs::create_dir_all(dir).await.map_err(provider)?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build()?;
+    for (name, url) in FILES.into_iter().zip([
+    format!("{MODELS}/pp-ocrv5_mobile_det.onnx"),
+    format!("{MODELS}/pp-ocrv5_mobile_rec.onnx"),
+    format!("{MODELS}/ppocrv5_dict.txt"), runtime]) {
+        let data = client.get(url).send().await?.error_for_status()?.bytes().await?;
+        let dest = dir.to_owned();
+        let archive = (name == LIB).then(||package.clone());
+        tokio::task::spawn_blocking(move||install(&dest, name, &data, archive.as_deref())).await.map_err(provider)?.map_err(provider)?;
+    }
+    Ok(inspect_local_ocr(dir))
+}
+
+pub fn clear_local_ocr_assets(dir: &Path) -> io::Result<()> {
+    for name in FILES {
+        for path in [dir.join(name), dir.join(format!("{name}.part"))]{
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp() -> PathBuf {
+        std::env::temp_dir().join(uuid::Uuid::new_v4().to_string())
+    }
+    #[test]
+    fn inspect_and_clear() {
+        let dir = temp();
+        fs::create_dir(&dir).unwrap();
+        assert!(!inspect_local_ocr(&dir).ready);
+        for name in FILES {
+            install(&dir, name, b"abc", None).unwrap();
+        }
+        let s = inspect_local_ocr(&dir);
+        assert!(s.ready && s.has_det && s.has_rec && s.has_dict);
+        assert_eq!(s.total_bytes, 12);
+        assert_eq!(s.dylib_path, Some(dir.join(LIB)));
+        fs::write(dir.join("keep"), b"other").unwrap();
+        clear_local_ocr_assets(&dir).unwrap();
+        assert_eq!(inspect_local_ocr(&dir).total_bytes, 0);
+        assert!(dir.join("keep").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn missing_models() {
+        let engine = LocalOarOcrEngine::new(temp());
+        assert!(!engine.is_loaded());
+        assert!(matches!(engine.recognize(&[], "", "").await, Err(OcrError::Provider(msg)) if msg.contains("det.onnx")));
+        assert!(!engine.is_loaded());
+    }
+    #[test]
+    fn rotated_bounds() {
+        use oar_ocr::processors::Point;
+        let b = BoundingBox::new(vec![Point::new(2., 1.), Point::new(7., 3.), Point::new(5., 8.), Point::new(0., 6.)]);
+        let r = rect(&b);
+        assert_eq!((r.x, r.y, r.w, r.h), (0., 1., 7., 7.));
+    }
+    #[tokio::test]
+    async fn idle_generation() {
+        let inner = Arc::new(Mutex::new(Inner {engine: Some(Arc::new(())), generation: 1}));
+        let timeout = Duration::from_millis(5);
+        let old = schedule_unload(&inner, 1, timeout);
+        inner.lock().unwrap().generation += 1;
+        old.await.unwrap();
+        assert!(inner.lock().unwrap().engine.is_some());
+        schedule_unload(&inner, 2, timeout).await.unwrap();
+        assert!(inner.lock().unwrap().engine.is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn runtime_archive() {
+        use flate2::{Compression, write::GzEncoder};
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        tar.append_link(&mut link, "lib/libonnxruntime.so", "libonnxruntime.so.1").unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        tar.append_data(&mut header, "lib/libonnxruntime.so.1", &b"abc"[..]).unwrap();
+        let data = tar.into_inner().unwrap().finish().unwrap();
+        let dir = temp();
+        fs::create_dir(&dir).unwrap();
+        install(&dir, LIB, &data, Some("test")).unwrap();
+        assert!(install(&dir, LIB, b"bad", Some("test")).is_err());
+        assert_eq!(fs::read(dir.join(LIB)).unwrap(), b"abc");
+        assert!(!dir.join(format!("{LIB}.part")).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
