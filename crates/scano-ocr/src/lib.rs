@@ -169,8 +169,12 @@ impl OcrEngine for YoudaoFreeOcrClient {
         let salt =
             format!("0.{:018}",uuid::Uuid::new_v4().as_u128()%1_000_000_000_000_000_000);
         let signature = sign(&STANDARD.encode(png), &salt, &self.secret);
-        let file =
-            Part::bytes(png.to_vec()).file_name("capture.png").mime_str("image/png")?;
+        let (file_name, mime) = if png.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            ("capture.jpg", "image/jpeg")
+        } else {
+            ("capture.png", "image/png")
+        };
+        let file = Part::bytes(png.to_vec()).file_name(file_name).mime_str(mime)?;
         let form = Form::new()
             .part("multipartFile", file)
             .text("clientele", CLIENTELE)

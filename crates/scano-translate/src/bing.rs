@@ -3,7 +3,8 @@ use regex::Regex;
 use std::time::Instant;
 use tokio::sync::Mutex;
 
-const HOME: &str = "https://www.bing.com/translator";
+const HOME: &str = "https://cn.bing.com/translator";
+const ENDPOINT: &str = "https://cn.bing.com/ttranslatev3";
 const INVALID: TranslateError = TranslateError::Invalid("Bing");
 
 pub struct BingFreeTranslator {
@@ -69,7 +70,7 @@ impl BingFreeTranslator {
             let s = cache.as_mut().ok_or(INVALID)?;
             s.counter += 1;
             let iid = format!("{}.{}",s.iid,s.counter);
-            let reply = self.http.post("https://www.bing.com/ttranslatev3")
+            let reply = self.http.post(ENDPOINT)
                 .header("Referer",HOME)
                 .query(&[("isVertical","1"),("IG",s.ig.as_str()),("IID",iid.as_str())])
                 .form(&[("fromLang",lang(&r.from)),("to",lang(&r.to)),("text",text),

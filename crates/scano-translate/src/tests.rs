@@ -85,3 +85,43 @@ async fn parallel() {
     assert_eq!(results[0].as_ref().unwrap().provider_id,"second");
     assert!(results[1].is_err() && results[2].is_err());
 }
+
+struct DelayedMock {
+    delay: Duration,
+    prefix: &'static str,
+}
+
+#[async_trait]
+impl Translator for DelayedMock {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        tokio::time::sleep(self.delay).await;
+        Ok(TranslateResponse {
+            translations: r.texts.iter().map(|t| format!("{}:{t}", self.prefix)).collect(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn translate_race() {
+    let mut router = TranslateRouter::default();
+    router.register(
+        TranslateProfile::new("slow", TranslateProviderKind::GoogleFree),
+        Arc::new(DelayedMock { delay: Duration::from_secs(5), prefix: "slow" }),
+    );
+    router.register(
+        TranslateProfile::new("fast", TranslateProviderKind::BingFree),
+        Arc::new(DelayedMock { delay: Duration::from_millis(5), prefix: "fast" }),
+    );
+    let req = TranslateRequest {
+        texts: vec!["hello".into()],
+        from: "auto".into(),
+        to: "zh-CN".into(),
+    };
+    let started = std::time::Instant::now();
+    let res = router.translate_race(&req).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(200), "elapsed {elapsed:?}");
+    assert_eq!(res.provider_id, "fast");
+    assert_eq!(res.translations, vec!["fast:hello"]);
+}

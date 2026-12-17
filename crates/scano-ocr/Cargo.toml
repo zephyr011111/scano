@@ -14,7 +14,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 md-5 = "0.10"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 scano-cloud-auth = { path = "../scano-translate/auth" }
 time = "0.3"
 oar-ocr = { version = "0.11.2", default-features = false, features = ["simd"] }

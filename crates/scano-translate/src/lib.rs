@@ -51,7 +51,7 @@ pub trait Translator: Send + Sync {
 }
 
 fn client() -> reqwest::ClientBuilder {
-    Client::builder().timeout(Duration::from_secs(30)).user_agent("Scano/0.1")
+    Client::builder().timeout(Duration::from_secs(8)).user_agent("Scano/0.1")
 }
 
 fn response(id: &str, name: &str) -> TranslateResponse {
@@ -207,6 +207,32 @@ impl TranslateRouter {
             match run(&p.id,t.as_ref(),r).await {
                 Ok(out) => return Ok(out),
                 Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    pub async fn translate_race(&self, r: &TranslateRequest) -> Response {
+        if self.0.is_empty() {
+            return Err(TranslateError::Unavailable("no profiles".into()));
+        }
+        let req = Arc::new(r.clone());
+        let mut set = tokio::task::JoinSet::new();
+        for (p, t) in &self.0 {
+            let id = p.id.clone();
+            let engine = t.clone();
+            let req = req.clone();
+            set.spawn(async move { run(&id, engine.as_ref(), &req).await });
+        }
+        let mut last = TranslateError::Unavailable("no profiles".into());
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(out)) => {
+                    set.abort_all();
+                    return Ok(out);
+                }
+                Ok(Err(e)) => last = e,
+                Err(e) => last = e.into(),
             }
         }
         Err(last)

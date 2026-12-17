@@ -104,10 +104,26 @@ impl LocalOarOcrEngine {
     pub fn is_loaded(&self) -> bool {
         self.inner.lock().is_ok_and(|s|s.engine.is_some())
     }
+    pub async fn recognize_rgb(&self, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
+        let inner = self.inner.clone();
+        let dir = self.models_dir.clone();
+        let timeout = self.idle_timeout;
+        tokio::task::spawn_blocking(move || {
+            let mut state = inner.lock().map_err(provider)?;
+            if state.engine.is_none() {
+                state.engine = Some(Arc::new(load(&dir)?));
+            }
+            let result = predict_rgb(state.engine.as_ref().unwrap(), rgb);
+            state.generation = state.generation.wrapping_add(1);
+            schedule_unload(&inner, state.generation, timeout);
+            result
+        })
+        .await
+        .map_err(provider)?
+    }
 }
 
-fn predict(ocr: &OAROCR, png: &[u8]) -> Result<OcrOutput, OcrError> {
-    let rgb = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(provider)?.into_rgb8();
+fn predict_rgb(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
     let mut out = OcrOutput {provider_id: "local-oar".into(), ..Default::default()};
     for page in ocr.predict(vec![rgb]).map_err(provider)?{
         for region in page.text_regions {
@@ -125,21 +141,20 @@ fn predict(ocr: &OAROCR, png: &[u8]) -> Result<OcrOutput, OcrError> {
 
 #[async_trait]
 impl OcrEngine for LocalOarOcrEngine {
-    async fn recognize(&self, png: &[u8], _from: &str, _to: &str) -> Result<OcrOutput, OcrError> {
-        let inner = self.inner.clone();
-        let dir = self.models_dir.clone();
-        let timeout = self.idle_timeout;
-        let png = png.to_vec();
-        tokio::task::spawn_blocking(move|| {
-            let mut state = inner.lock().map_err(provider)?;
-            if state.engine.is_none() {
-                state.engine = Some(Arc::new(load(&dir)?));
-            }
-            let result = predict(state.engine.as_ref().unwrap(), &png);
-            state.generation = state.generation.wrapping_add(1);
-            schedule_unload(&inner, state.generation, timeout);
-            result
-        }).await.map_err(provider)?
+    async fn recognize(&self, image_bytes: &[u8], _from: &str, _to: &str) -> Result<OcrOutput, OcrError> {
+        if !self.is_loaded() && !inspect_local_ocr(&self.models_dir).ready {
+            return Err(provider(format!(
+                "本地 OCR 资源缺失或为空，请下载 det.onnx、rec.onnx、dict.txt 和 {LIB} 到 {}",
+                self.models_dir.display()
+            )));
+        }
+        let data = image_bytes.to_vec();
+        let rgb = tokio::task::spawn_blocking(move || {
+            image::load_from_memory(&data).map_err(provider).map(|img| img.into_rgb8())
+        })
+        .await
+        .map_err(provider)??;
+        self.recognize_rgb(rgb).await
     }
 }
 

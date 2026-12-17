@@ -182,6 +182,7 @@ struct App {
 
 fn boot(rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>)
     -> (App, Task<Msg>) {
+    std::thread::spawn(pipeline::warmup);
     let cfg =
         AppConfig::default_path().and_then(AppConfig::load).unwrap_or_else(|e|
                 {

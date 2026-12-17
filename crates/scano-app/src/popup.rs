@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(app.windows.len(),1);
         let (&popup_id,WindowKind::Popup(p)) = app.windows.iter().next().unwrap() else { panic!() };
         assert_eq!(p.editor.text(),"first\nsecond");
-        assert_eq!(p.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),["google","bing"]);
+        assert_eq!(p.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),["bing","google"]);
         assert!(p.cards.iter().all(|c| matches!(c.status,Status::Loading)));
         let _ = app.update(Msg::Popup(popup_id,Event::Pin));
         let _ = app.update(Msg::Popup(popup_id,Event::Blur));

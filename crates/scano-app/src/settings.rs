@@ -747,18 +747,18 @@ mod tests {
             }
             send(Save)
         }
-        send(Action(3, Op::Up));
-        send(Action(2, Op::Default));
-        send(Action(2, Op::Popup));
-        send(Action(2, Op::Edit));
+        send(Action(4, Op::Up));
+        send(Action(3, Op::Default));
+        send(Action(3, Op::Popup));
+        send(Action(3, Op::Edit));
         send(Input(Field::Name, "renamed".into()));
         send(Save);
-        send(Action(2, Op::Down));
-        send(Action(2, Op::Delete));
+        send(Action(3, Op::Down));
+        send(Action(3, Op::Delete));
         assert_eq!(app.cfg.screenshot_default_id,"renamed");
         assert_eq!(app.cfg.popup_enabled_ids.last().unwrap(),"renamed");
-        assert_eq!(app.cfg.translate_profiles.len(),3);
-        assert_eq!(split_prompt(&app.cfg.translate_profiles[2]).1,"custom");
+        assert_eq!(app.cfg.translate_profiles.len(),4);
+        assert_eq!(split_prompt(&app.cfg.translate_profiles[3]).1,"custom");
         assert_eq!(keys.0["translate/renamed"],"private-two");
         assert_eq!(keys.0["translate/one"],"private-one");
         assert!(!fs::read_to_string(&path).unwrap().contains("private-"));

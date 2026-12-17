@@ -1,13 +1,16 @@
 use cosmic_text::{FontSystem, SwashCache};
 use image::{
-    ColorType, ImageEncoder, RgbaImage,
-    codecs::png::{CompressionType, FilterType, PngEncoder},
+    ColorType, ImageEncoder, RgbImage, RgbaImage,
+    codecs::jpeg::JpegEncoder,
+    imageops,
 };
 use scano_core::{config::*, layout::*, model::*};
 use scano_ocr::{OcrEngine, OcrRouter, YoudaoFreeOcrClient};
 use scano_platform::secrets::SystemSecretStore;
 use scano_translate::*;
-use std::{io::Cursor, sync::{Arc, Mutex, OnceLock}};
+use std::{io::Cursor, sync::{Arc, Mutex, OnceLock}, time::Instant};
+
+const MAX_OCR_EDGE: u32 = 1600;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const TARGET: &str = "zh-CHS";
@@ -30,46 +33,136 @@ impl Document {
 #[derive(Clone,Debug)]
 pub enum Output { Text(String), Image(Box<Document>), }
 
+pub fn warmup() {
+    let _ = font_cache();
+    let _ = cached_youdao_ocr();
+    let _ = cached_bing();
+    let _ = cached_google();
+}
+
+fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
+    let mut rgb = Vec::with_capacity((img.width() as usize) * (img.height() as usize) * 3);
+    for p in img.pixels() {
+        rgb.extend_from_slice(&[p[0], p[1], p[2]]);
+    }
+    RgbImage::from_raw(img.width(), img.height(), rgb).expect("rgb buffer size matches")
+}
+
+fn encode_ocr_jpeg(img: &RgbaImage) -> Result<(Vec<u8>, f32, f32), image::ImageError> {
+    let (w, h) = img.dimensions();
+    let max_edge = w.max(h);
+    let (rgb, sx, sy) = if max_edge > MAX_OCR_EDGE {
+        let scale = max_edge as f32 / MAX_OCR_EDGE as f32;
+        let nw = ((w as f32 / scale).round() as u32).max(1);
+        let nh = ((h as f32 / scale).round() as u32).max(1);
+        let resized = imageops::resize(img, nw, nh, imageops::FilterType::Triangle);
+        (rgba_to_rgb(&resized), w as f32 / nw as f32, h as f32 / nh as f32)
+    } else {
+        (rgba_to_rgb(img), 1.0, 1.0)
+    };
+    let mut buf = Cursor::new(Vec::new());
+    JpegEncoder::new_with_quality(&mut buf, 85).write_image(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        ColorType::Rgb8.into(),
+    )?;
+    Ok((buf.into_inner(), sx, sy))
+}
+
+fn rescale_bbox(b: &mut RectF, sx: f32, sy: f32) {
+    b.x *= sx;
+    b.y *= sy;
+    b.w *= sx;
+    b.h *= sy;
+}
+
+fn rescale_ocr_output(out: &mut scano_ocr::OcrOutput, sx: f32, sy: f32) {
+    if (sx - 1.0).abs() < f32::EPSILON && (sy - 1.0).abs() < f32::EPSILON {
+        return;
+    }
+    for l in &mut out.lines {
+        rescale_bbox(&mut l.bbox, sx, sy);
+    }
+    for r in &mut out.regions {
+        rescale_bbox(&mut r.bbox, sx, sy);
+        if let Some(lh) = &mut r.line_height {
+            *lh *= sy;
+        }
+        for l in &mut r.lines {
+            rescale_bbox(&mut l.bbox, sx, sy);
+        }
+    }
+}
+
 pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     ocr_only: bool, cfg: Arc<AppConfig>, index: usize)
     -> Result<Output, Error> {
-    let (original, png) =
-        tokio::task::spawn_blocking(move || -> Result<_, image::ImageError>
-                            {
-                                let img =
-                                    image::imageops::crop_imm(&*screen, x, y, w, h).to_image();
-                                let mut buf = Cursor::new(Vec::new());
-                                PngEncoder::new_with_quality(
-                                    &mut buf,
-                                    CompressionType::Fast,
-                                    FilterType::NoFilter,
-                                )
-                                .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())?;
-                                Ok((Arc::new(img), buf.into_inner()))
-                            }).await??;
-    let mut router = OcrRouter::default();
-    let mut profiles = cfg.ocr_profiles.clone();
-    profiles.sort_by_key(|p| p.id != cfg.default_ocr_id);
-    let has_local_oar = profiles.iter().any(|p| p.provider == OcrProviderKind::LocalOar);
-    for p in profiles {
-        let profile = p.clone();
-        match tokio::task::spawn_blocking(move || ocr_engine(&profile)).await? {
-            Ok(client) => router.register(p,client),
-            Err(e) => eprintln!("OCR {}: {e}",p.id),
-        }
-    }
-    if !has_local_oar {
-        let ready = tokio::task::spawn_blocking(|| {
+    let t0 = Instant::now();
+    let original = tokio::task::spawn_blocking(move || {
+        Arc::new(imageops::crop_imm(&*screen, x, y, w, h).to_image())
+    })
+    .await?;
+
+    let ocr_start = Instant::now();
+    let prefer_local = if cfg.default_ocr_id == "local-oar" {
+        true
+    } else if cfg.default_ocr_id == "youdao" {
+        tokio::task::spawn_blocking(|| {
             scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()).ready
-        }).await?;
-        if ready {
-            router.register(
-                OcrProfile::new("local-oar", OcrProviderKind::LocalOar),
-                local_ocr_engine(),
-            );
+        })
+        .await?
+    } else {
+        false
+    };
+
+    let mut local_out = None;
+    if prefer_local {
+        let src = original.clone();
+        let rgb = tokio::task::spawn_blocking(move || rgba_to_rgb(&src)).await?;
+        match local_ocr_engine().recognize_rgb(rgb).await {
+            Ok(out) => local_out = Some(out),
+            Err(e) => eprintln!("OCR local-oar: {e}"),
         }
     }
-    let mut out = router.recognize(&png, "auto", TARGET).await?;
+
+    let mut out = if let Some(out) = local_out {
+        out
+    } else {
+        let src = original.clone();
+        let (jpeg, sx, sy) = tokio::task::spawn_blocking(move || encode_ocr_jpeg(&src)).await??;
+        let mut router = OcrRouter::default();
+        let mut profiles = cfg.ocr_profiles.clone();
+        profiles.sort_by_key(|p| p.id != cfg.default_ocr_id);
+        let has_local_oar = profiles.iter().any(|p| p.provider == OcrProviderKind::LocalOar);
+        for p in profiles {
+            if prefer_local && p.provider == OcrProviderKind::LocalOar {
+                continue;
+            }
+            let profile = p.clone();
+            match tokio::task::spawn_blocking(move || ocr_engine(&profile)).await? {
+                Ok(client) => router.register(p, client),
+                Err(e) => eprintln!("OCR {}: {e}", p.id),
+            }
+        }
+        if !prefer_local && !has_local_oar {
+            let ready = tokio::task::spawn_blocking(|| {
+                scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()).ready
+            })
+            .await?;
+            if ready {
+                router.register(
+                    OcrProfile::new("local-oar", OcrProviderKind::LocalOar),
+                    local_ocr_engine(),
+                );
+            }
+        }
+        let mut out = router.recognize(&jpeg, "auto", TARGET).await?;
+        rescale_ocr_output(&mut out, sx, sy);
+        out
+    };
+    let ocr_ms = ocr_start.elapsed().as_millis();
+    let ocr_id = out.provider_id.clone();
     let ocr_offline = out.provider_id == "local-oar"
         || cfg.ocr_profiles.iter().any(|p| p.id == out.provider_id && p.provider == OcrProviderKind::LocalOar);
     out.lines.retain(|l| !l.text.trim().is_empty());
@@ -77,9 +170,11 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     if ocr_only {
         out.lines.sort_by(|a, b|
                 a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+        eprintln!("[scano] ocr({ocr_id})={ocr_ms}ms total={}ms", t0.elapsed().as_millis());
         return Ok(Output::Text(out.lines.into_iter().map(|l|
                                     l.text).collect::<Vec<_>>().join("\n")))
     }
+    let inpaint_start = Instant::now();
     let doc = tokio::task::spawn_blocking(move || {
         let has_region_lines = out
             .regions
@@ -133,10 +228,17 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
         doc.ocr_offline = ocr_offline;
         doc
     }).await?;
+    let inpaint_ms = inpaint_start.elapsed().as_millis();
     if doc.session.paragraphs.is_empty() {
         return Err("未找到有效文字区域".into())
     }
-    translate(doc, cfg, index).await
+    let (output, tr_id, translate_ms, raster_ms) = translate_timed(doc, cfg, index).await?;
+    let render_ms = inpaint_ms + raster_ms;
+    eprintln!(
+        "[scano] ocr({ocr_id})={ocr_ms}ms translate({tr_id})={translate_ms}ms render={render_ms}ms total={}ms",
+        t0.elapsed().as_millis()
+    );
+    Ok(output)
 }
 
 // Only reuse complete regions. A split region must not duplicate the
@@ -241,8 +343,14 @@ pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error>
     Ok(engine)
 }
 
-pub async fn translate(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
+pub async fn translate(doc: Document, cfg: Arc<AppConfig>, index: usize)
     -> Result<Output, Error> {
+    let (output, _, _, _) = translate_timed(doc, cfg, index).await?;
+    Ok(output)
+}
+
+async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
+    -> Result<(Output, String, u128, u128), Error> {
     let selected =
         cfg.translate_profiles.get(index).ok_or("没有翻译源")?;
     doc.actual_source = selected.id.clone();
@@ -254,32 +362,85 @@ pub async fn translate(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
             p.translated_text = text.clone()
         } else { pending.push(i) }
     }
+    let tr_start = Instant::now();
     if !pending.is_empty() {
-        let mut router = TranslateRouter::default();
-        for p in std::iter::once(selected).chain(cfg.translate_profiles.iter().filter(|p| p.id != selected.id)) {
-            if p.provider == TranslateProviderKind::YoudaoFree { continue }
-            let profile = p.clone();
-            let client =
-                tokio::task::spawn_blocking(move || engine(&profile)).await?;
-            match client {
-                Ok(c) => router.register(p.clone(), c),
-                Err(e) => eprintln!("{e}"),
+        let req = TranslateRequest {
+            texts: pending.iter().map(|&i| s.paragraphs[i].source_text.clone()).collect(),
+            from: "auto".into(),
+            to: TARGET.into(),
+        };
+        let is_free_race = matches!(
+            selected.provider,
+            TranslateProviderKind::BingFree | TranslateProviderKind::GoogleFree
+        );
+        let result = if is_free_race {
+            let mut race_router = TranslateRouter::default();
+            let bing_profile = cfg
+                .translate_profiles
+                .iter()
+                .find(|p| p.provider == TranslateProviderKind::BingFree)
+                .cloned()
+                .unwrap_or_else(|| TranslateProfile::new("bing", TranslateProviderKind::BingFree));
+            let google_profile = cfg
+                .translate_profiles
+                .iter()
+                .find(|p| p.provider == TranslateProviderKind::GoogleFree)
+                .cloned()
+                .unwrap_or_else(|| TranslateProfile::new("google", TranslateProviderKind::GoogleFree));
+            for p in [bing_profile, google_profile] {
+                let profile = p.clone();
+                match tokio::task::spawn_blocking(move || engine(&profile)).await? {
+                    Ok(c) => race_router.register(p, c),
+                    Err(e) => eprintln!("{e}"),
+                }
             }
-        }
-        let req =
-            TranslateRequest {
-                texts: pending.iter().map(|&i|
-                            s.paragraphs[i].source_text.clone()).collect(),
-                from: "auto".into(),
-                to: TARGET.into(),
-            };
-        let result = router.translate_with_fallback(&req).await?;
+            match race_router.translate_race(&req).await {
+                Ok(res) => res,
+                Err(race_err) => {
+                    let mut fallback = TranslateRouter::default();
+                    for p in cfg.translate_profiles.iter().filter(|p| {
+                        !matches!(
+                            p.provider,
+                            TranslateProviderKind::BingFree
+                                | TranslateProviderKind::GoogleFree
+                                | TranslateProviderKind::YoudaoFree
+                        )
+                    }) {
+                        let profile = p.clone();
+                        match tokio::task::spawn_blocking(move || engine(&profile)).await? {
+                            Ok(c) => fallback.register(p.clone(), c),
+                            Err(e) => eprintln!("{e}"),
+                        }
+                    }
+                    fallback.translate_with_fallback(&req).await.map_err(|_| race_err)?
+                }
+            }
+        } else {
+            let mut router = TranslateRouter::default();
+            for p in std::iter::once(selected)
+                .chain(cfg.translate_profiles.iter().filter(|p| p.id != selected.id))
+            {
+                if p.provider == TranslateProviderKind::YoudaoFree {
+                    continue;
+                }
+                let profile = p.clone();
+                let client = tokio::task::spawn_blocking(move || engine(&profile)).await?;
+                match client {
+                    Ok(c) => router.register(p.clone(), c),
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
+            router.translate_with_fallback(&req).await?
+        };
         doc.actual_source = result.provider_id;
         for (i, t) in pending.into_iter().zip(result.translations) {
             s.paragraphs[i].translated_text = t
         }
     }
-    Ok(tokio::task::spawn_blocking(move || {
+    let translate_ms = tr_start.elapsed().as_millis();
+    let tr_id = doc.actual_source.clone();
+    let raster_start = Instant::now();
+    let output = tokio::task::spawn_blocking(move || {
         let s = &mut doc.session;
         s.selection = None;
         s.view_mode = OverlayViewMode::Translated;
@@ -289,7 +450,9 @@ pub async fn translate(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
             &s.inpainted_image, &mut s.paragraphs, fonts, cache,
         ));
         Output::Image(Box::new(doc))
-    }).await?)
+    }).await?;
+    let raster_ms = raster_start.elapsed().as_millis();
+    Ok((output, tr_id, translate_ms, raster_ms))
 }
 
 #[test]
