@@ -14,8 +14,9 @@
 请先 `read_file` 查看 `/home/air/项目/原位截图翻译/docs/issues/pin-zoom-padding.png`，主要现象：
 1. **滚轮缩小（如 `60%`）后外层窗口未同步收缩**：中间图片确实缩小了，但四周留出大片浅灰（`CANVAS`）空白区域（排查 `crates/scano-app/src/pin.rs` 的 `window::resize` 在 GNOME Wayland / `wgpu` 下是否未生效、`min_size` 限制，或 `pin_view()` 外层用了 `Fill` + 居中）。
 2. **顶栏工具条与贴图宽度脱节**：深色顶栏横向拉满整个大窗口，和中间缩小后的贴图不贴合（应让窗口紧贴贴图缩放后的尺寸，或用 `Shrink` + `transparent: true` / 限制窗口与贴图严格 1:1 尺寸同步；当贴图比顶栏按钮还窄时保持紧凑不溢出）。
-3. **缩放清晰度**：`60%` 缩小时图片略模糊，核查 `overlay.rs` / `pin.rs` 的 `FilterMethod` 与 HiDPI `scale_factor` 映射，必要时在 `pin` 内使用 `FilterMethod::Linear` 并确保不发生二次缩放。
-4. 修复完运行 `cargo test --offline --workspace`、编译 Release、原子替换 `/home/air/Applications/Scano/scano`（注意运行中直接 `cp` 会报 `ETXTBSY`，需先写 `.new` 再 `mv -f`）。
+3. **只能缩小不能放大**：滚轮可以往小缩（如 `60%`），但无法往大放（排查 `pin.rs` 中 `Pane::zoom(d)` 的缩放上限/步进、`window::resize` 方向或 `ScrollDelta` 符号判定）。
+4. **缩放清晰度**：`60%` 缩小时图片略模糊，核查 `overlay.rs` / `pin.rs` 的 `FilterMethod` 与 HiDPI `scale_factor` 映射，必要时在 `pin` 内使用 `FilterMethod::Linear` 并确保不发生二次缩放。
+5. 修复完运行 `cargo test --offline --workspace`、编译 Release、原子替换 `/home/air/Applications/Scano/scano`（注意运行中直接 `cp` 会报 `ETXTBSY`，需先写 `.new` 再 `mv -f`）。
 
 ---
 
