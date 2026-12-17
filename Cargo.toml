@@ -5,3 +5,8 @@ members = ["crates/scano-core", "crates/scano-platform", "crates/scano-ocr", "cr
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

@@ -295,15 +295,40 @@ fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
 }
 
 pub fn warmup() {
-    let _ = font_cache();
     let _ = cached_youdao_ocr();
     let _ = cached_bing();
     let _ = cached_google();
 }
 
-fn font_cache() -> &'static Mutex<(FontSystem, SwashCache)> {
-    static FONTS: OnceLock<Mutex<(FontSystem, SwashCache)>> = OnceLock::new();
-    FONTS.get_or_init(|| Mutex::new((FontSystem::new(), SwashCache::new())))
+struct FontSlot {
+    inner: Option<(FontSystem, SwashCache)>,
+    generation: u64,
+}
+
+fn font_slot() -> &'static Mutex<FontSlot> {
+    static FONTS: OnceLock<Mutex<FontSlot>> = OnceLock::new();
+    FONTS.get_or_init(|| Mutex::new(FontSlot { inner: None, generation: 0 }))
+}
+
+fn with_fonts<R>(f: impl FnOnce(&mut FontSystem, &mut SwashCache) -> R) -> (R, u64) {
+    let slot = font_slot();
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let (fonts, cache) = guard
+        .inner
+        .get_or_insert_with(|| (FontSystem::new(), SwashCache::new()));
+    let out = f(fonts, cache);
+    guard.generation = guard.generation.wrapping_add(1);
+    (out, guard.generation)
+}
+
+fn schedule_font_unload(generation: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut guard = font_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == generation {
+            guard.inner = None;
+        }
+    });
 }
 
 fn ocr_engine(p: &OcrProfile) -> Result<Arc<dyn OcrEngine>, Error> {
@@ -450,17 +475,17 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
     let translate_ms = tr_start.elapsed().as_millis();
     let tr_id = doc.actual_source.clone();
     let raster_start = Instant::now();
-    let output = tokio::task::spawn_blocking(move || {
+    let (output, font_gen) = tokio::task::spawn_blocking(move || {
         let s = &mut doc.session;
         s.selection = None;
         s.view_mode = OverlayViewMode::Translated;
-        let mut guard = font_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let (ref mut fonts, ref mut cache) = *guard;
-        s.rendered_image = Arc::new(layout_and_rasterize(
-            &s.inpainted_image, &mut s.paragraphs, fonts, cache,
-        ));
-        Output::Image(Box::new(doc))
+        let (img, generation) = with_fonts(|fonts, cache| {
+            layout_and_rasterize(&s.inpainted_image, &mut s.paragraphs, fonts, cache)
+        });
+        s.rendered_image = Arc::new(img);
+        (Output::Image(Box::new(doc)), generation)
     }).await?;
+    schedule_font_unload(font_gen);
     let raster_ms = raster_start.elapsed().as_millis();
     Ok((output, tr_id, translate_ms, raster_ms))
 }

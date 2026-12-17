@@ -42,7 +42,10 @@ fn parse(args: &[String]) -> Result<Option<IpcCommand>, &'static str> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cmd = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
     #[cfg(target_os="linux")]
     let path = default_socket_path();
     #[cfg(not(target_os="linux"))]
