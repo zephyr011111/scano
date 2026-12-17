@@ -17,9 +17,13 @@ pub struct ScanoTray {
 
 #[cfg(target_os = "linux")]
 impl ksni::Tray for ScanoTray {
+    const MENU_ON_ACTIVATE: bool = true;
     fn id(&self) -> String { "scano".into() }
     fn title(&self) -> String { "Scano".into() }
     fn icon_name(&self) -> String { "camera-photo".into() }
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.tx.send(TrayAction::OpenSettings);
+    }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use TrayAction::*;
