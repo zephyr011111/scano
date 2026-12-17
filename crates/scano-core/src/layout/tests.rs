@@ -9,9 +9,9 @@ fn white() -> RgbaImage { RgbaImage::from_pixel(320,120,Rgba([255;4])) }
 
 #[test]
 fn reading_order_and_alignment() {
-    for (x,w,align) in [(10.,100.,TextAlign::Left),(20.,80.,TextAlign::Center),
-        (30.,80.,TextAlign::Right),(50.,80.,TextAlign::Left)] {
-        let p = cluster_lines_to_paragraphs(vec![line(10.,35.,100.,"second"),
+    for (x,w,align) in [(10.,140.,TextAlign::Left),(25.,110.,TextAlign::Center),
+        (30.,120.,TextAlign::Right),(50.,120.,TextAlign::Left)] {
+        let p = cluster_lines_to_paragraphs(vec![line(10.,35.,140.,"second"),
             line(x,10.,w,"first")],&white());
         assert_eq!(p.len(),1);
         assert_eq!(p[0].source_text,"first second");
@@ -26,7 +26,8 @@ fn separate_blocks() {
     large.bbox.h=26.;
     for other in [large,line(140.,34.,100.,"column"),line(10.,48.,100.,"gap"),
         line(10.,26.,100.,"overlap"),line(10.,34.,180.,"body"),line(10.,34.,100.,"1. item"),
-        line(10.,34.,100.,"• item"),line(10.,34.,100.,"[X] done")] {
+        line(10.,34.,100.,"• item"),line(10.,34.,100.,"[X] done"),
+        line(10.,34.,100.,"【条目】item")] {
         assert_eq!(cluster_lines_to_paragraphs(vec![first.clone(),other],&white()).len(),2);
     }
     let mut img=white();
@@ -118,6 +119,68 @@ fn short_translation_enlarges_and_stays_inside_block() {
         assert!(b.x >= r.x && b.y >= r.y && b.right() <= r.right() && b.bottom() <= r.bottom());
     }
     let top = p.glyph_hitboxes.first().unwrap().rect.y;
-    let bottom = p.glyph_hitboxes.last().unwrap().rect.bottom();
-    assert!(((top-r.y)-(r.bottom()-bottom)).abs() < 0.01);
+    assert!((top - r.y).abs() < 0.01);
+}
+
+#[test]
+fn five_bullet_list_items_stay_separate_left_aligned_and_normalized() {
+    let mut img = RgbaImage::from_pixel(480, 420, Rgba([255; 4]));
+    let mut lines = Vec::new();
+    let starts = [
+        "【核心架构】First item full line text here",
+        "【排版引擎】Second item full line text here",
+        "Plain bullet item without bracket prefix",
+        "【渲染管线】Fourth item full line text here",
+        "Another plain bullet item with dot on left",
+    ];
+    for (i, head) in starts.iter().enumerate() {
+        let y1 = 20. + i as f32 * 64.;
+        let y2 = y1 + 24.;
+        // Draw a high-contrast bullet dot to the left of the first line of each item.
+        for dy in 7..13 {
+            for dx in 24..30 {
+                img[(dx, y1 as u32 + dy)] = Rgba([20, 20, 20, 255]);
+            }
+        }
+        lines.push(line(44., y1, 360., head));
+        lines.push(line(44., y2, 180., "short tail line."));
+    }
+
+    let mut blocks = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(blocks.len(), 5);
+    for p in &blocks {
+        assert_eq!(p.source_lines.len(), 2);
+        assert_eq!(p.style.align, TextAlign::Left);
+    }
+
+    let translations = [
+        "第一条简短译文",
+        "第二条译文稍微长一点点，用于测试多行排版效果",
+        "第三条译文非常非常长，需要触发字号自动缩小才能完整放进两行区域内，以此验证同级段落字号归一化逻辑是否能把所有同级列表项统一到一致的字号",
+        "第四条简短译文",
+        "第五条中等长度的译文内容示例",
+    ];
+    for (p, tr) in blocks.iter_mut().zip(translations) {
+        p.translated_text = tr.into();
+    }
+
+    layout_and_rasterize(&img, &mut blocks, &mut FontSystem::new(), &mut SwashCache::new());
+    let first_size = blocks[0].style.fitted_font_size;
+    for p in &blocks {
+        assert!((p.style.fitted_font_size - first_size).abs() < 0.01);
+    }
+}
+
+#[test]
+fn two_full_lines_and_short_tail_stays_left_aligned() {
+    let img = RgbaImage::from_pixel(400, 140, Rgba([255; 4]));
+    let lines = vec![
+        line(10., 10., 300., "First full width line of a normal paragraph"),
+        line(11., 34., 299., "Second full width line with slight OCR jitter"),
+        line(10., 58., 120., "Short tail line."),
+    ];
+    let blocks = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].source_lines.len(), 3);
+    assert_eq!(blocks[0].style.align, TextAlign::Left);
 }

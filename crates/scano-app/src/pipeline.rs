@@ -73,10 +73,42 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                                     l.text).collect::<Vec<_>>().join("\n")))
     }
     let doc = tokio::task::spawn_blocking(move || {
-        let mut paragraphs = cluster_lines_to_paragraphs(out.lines, &original);
-        let integrated = paragraphs.iter()
-            .map(|p| region_translation(&p.source_lines, &out.regions))
-            .collect();
+        let has_region_lines = out
+            .regions
+            .iter()
+            .any(|r| r.lines.iter().any(|l| !l.text.trim().is_empty()));
+        let (mut paragraphs, integrated) = if has_region_lines {
+            let mut paragraphs = Vec::new();
+            let mut integrated = Vec::new();
+            for region in &out.regions {
+                let mut sub = cluster_lines_to_paragraphs(region.lines.clone(), &original);
+                if sub.is_empty() {
+                    continue;
+                }
+                let region_tr = if sub.len() == 1 {
+                    region
+                        .translated_text
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                for mut p in sub.drain(..) {
+                    p.id = paragraphs.len() as u32;
+                    paragraphs.push(p);
+                    integrated.push(region_tr.clone());
+                }
+            }
+            (paragraphs, integrated)
+        } else {
+            let paragraphs = cluster_lines_to_paragraphs(out.lines, &original);
+            let integrated = paragraphs
+                .iter()
+                .map(|p| region_translation(&p.source_lines, &out.regions))
+                .collect();
+            (paragraphs, integrated)
+        };
         let base = Arc::new(analyze_and_inpaint(&original, &mut paragraphs));
         let mut doc = Document::new(TranslationOverlaySession {
             image_width: w,

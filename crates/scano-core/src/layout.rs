@@ -11,11 +11,59 @@ pub use paint::{analyze_and_inpaint, contrast_ratio, ensure_wcag_contrast};
 pub use render::layout_and_rasterize;
 
 static LIST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(\d+[.)）、]|[•·\-*▪▸◆]|\[[ xX]\])").unwrap()
+    Regex::new(r"^\s*(\d+[.)）、]|[•·\-*▪▸◆●○■□]|\[[ xX]\]|【)").unwrap()
 });
 
 fn overlap(a: RectF, b: RectF) -> f32 {
     a.right().min(b.right()) - a.x.max(b.x)
+}
+
+fn has_left_bullet(img: &RgbaImage, r: RectF, h: f32) -> bool {
+    let x0 = (r.x - 1.8 * h).floor().max(0.) as u32;
+    let x1 = (r.x - 0.15 * h).ceil().clamp(0., img.width() as f32) as u32;
+    let y0 = r.y.floor().max(0.) as u32;
+    let y1 = r.bottom().ceil().clamp(0., img.height() as f32) as u32;
+    if x1 <= x0 + 1 || y1 <= y0 + 1 {
+        return false;
+    }
+    let mut lumas = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let [cr, cg, cb, _] = img[(x, y)].0;
+            lumas.push((cr as f32 + 2. * cg as f32 + cb as f32) * 0.25);
+        }
+    }
+    if lumas.is_empty() {
+        return false;
+    }
+    let mut sorted = lumas.clone();
+    sorted.sort_by(f32::total_cmp);
+    let bg = sorted[sorted.len() / 2];
+
+    let mut ink_count = 0u32;
+    let mut min_x = u32::MAX;
+    let mut max_x = 0u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    let w = (x1 - x0) as usize;
+    for (idx, &l) in lumas.iter().enumerate() {
+        if (l - bg).abs() > 45. {
+            let x = x0 + (idx % w) as u32;
+            let y = y0 + (idx / w) as u32;
+            ink_count += 1;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    if ink_count < 4 {
+        return false;
+    }
+    let area = lumas.len() as f32;
+    let ink_w = (max_x - min_x + 1) as f32;
+    let ink_h = (max_y - min_y + 1) as f32;
+    (ink_count as f32) <= 0.45 * area && ink_w <= 1.1 * h && ink_h <= 0.85 * h
 }
 
 fn divider(img: &RgbaImage, a: RectF, b: RectF) -> bool {
@@ -40,30 +88,82 @@ fn divider(img: &RgbaImage, a: RectF, b: RectF) -> bool {
     })
 }
 
-fn candidate(group: &[OcrLine], b: RectF, img: &RgbaImage) -> Option<(f32, TextAlign)> {
+fn candidate(group: &[OcrLine], b: RectF, img: &RgbaImage) -> Option<f32> {
     let last = group.last()?;
     let a = last.bbox;
     let h = (a.h+b.h)*0.5;
     let gap = b.y-a.bottom();
     let common = overlap(a,b);
-    if (a.h-b.h).abs() > 0.25*a.h.min(b.h) || !(-0.15*h..=0.85*h).contains(&gap)
-        || common <= 0. || (a.w < 0.65*b.w && !last.text.trim_end().ends_with(
-            &['。','！','？','.','!','?',':','：','；',';'][..])) {
+    if (a.h-b.h).abs() > 0.25*a.h.min(b.h) || !(-0.15*h..=0.85*h).contains(&gap) || common <= 0. {
         return None;
     }
+    let max_w = group.iter().map(|l| l.bbox.w).fold(0.0_f32, f32::max);
     let dx = a.x-b.x;
     let dr = a.right()-b.right();
+    let indent = group.len()==1 && (1.2*h..=2.8*h).contains(&dx);
+    if (group.len() >= 2 && a.w < 0.82*max_w) || (!indent && a.w < 0.72*b.w) {
+        return None;
+    }
+    if group.len() >= 2 {
+        let intra_gap = group
+            .windows(2)
+            .map(|w| (w[1].bbox.y - w[0].bbox.bottom()).max(0.0))
+            .fold(0.0_f32, f32::max);
+        if gap > intra_gap.max(2.0) * 1.45 + 3.0 {
+            return None;
+        }
+    }
+    if has_left_bullet(img, b, h) && !has_left_bullet(img, a, h) {
+        return None;
+    }
     let center = (dx+dr).abs()*0.5;
-    let indent = group.len()==1 && (1.5*h..=2.5*h).contains(&dx);
     let options = [
-        (if indent { 0. } else { dx.abs() }, 0.5*h, TextAlign::Left),
-        (center, if common/(a.w+b.w-common)>=0.5 {0.4*h} else {-1.}, TextAlign::Center),
-        (dr.abs(), 0.4*h, TextAlign::Right),
+        (if indent { 0. } else { dx.abs() }, 0.5*h),
+        (center, if common/(a.w+b.w-common)>=0.5 {0.4*h} else {-1.}),
+        (dr.abs(), 0.4*h),
     ];
-    let (error,_,align) = options.into_iter().filter(|(d,max,_)| d<=max)
+    let (error,_) = options.into_iter().filter(|(d,max)| d<=max)
         .min_by(|a,b| a.0.total_cmp(&b.0))?;
     if gap > 0. && divider(img,a,b) { return None; }
-    Some((gap+1.5*error,align))
+    Some(gap+1.5*error)
+}
+
+fn detect_alignment(lines: &[OcrLine], line_h: f32) -> TextAlign {
+    if lines.len() <= 1 {
+        return TextAlign::Left;
+    }
+    let (min_x, max_x) = lines.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
+        (lo.min(l.bbox.x), hi.max(l.bbox.x))
+    });
+    let left_span = max_x - min_x;
+    let (tail_min_x, tail_max_x) = lines[1..].iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
+        (lo.min(l.bbox.x), hi.max(l.bbox.x))
+    });
+    let tail_left_span = tail_max_x - tail_min_x;
+    let first_indent = lines[0].bbox.x - tail_min_x;
+    if left_span <= 0.65 * line_h
+        || ((1.2 * line_h..=2.8 * line_h).contains(&first_indent) && tail_left_span <= 0.65 * line_h)
+    {
+        return TextAlign::Left;
+    }
+    let (min_r, max_r) = lines.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
+        let r = l.bbox.right();
+        (lo.min(r), hi.max(r))
+    });
+    if max_r - min_r <= 0.5 * line_h {
+        return TextAlign::Right;
+    }
+    let (min_c, max_c) = lines.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
+        let c = (l.bbox.x + l.bbox.right()) * 0.5;
+        (lo.min(c), hi.max(c))
+    });
+    let (min_w, max_w) = lines.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
+        (lo.min(l.bbox.w), hi.max(l.bbox.w))
+    });
+    if max_c - min_c <= 0.45 * line_h && max_w - min_w > 0.5 * line_h {
+        return TextAlign::Center;
+    }
+    TextAlign::Left
 }
 
 pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Vec<ParagraphBlock> {
@@ -77,21 +177,20 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         r.w>=1. && r.h>=1. && !line.text.trim().is_empty()
     });
     lines.sort_by(|a,b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
-    let mut groups: Vec<(Vec<OcrLine>,TextAlign)> = vec![];
+    let mut groups: Vec<Vec<OcrLine>> = vec![];
     for line in lines {
         if !LIST.is_match(&line.text) {
-            let best = groups.iter().enumerate().filter_map(|(i,(lines,_))| {
-                candidate(lines,line.bbox,img).map(|(cost,align)| (cost,i,align))
+            let best = groups.iter().enumerate().filter_map(|(i, lines)| {
+                candidate(lines, line.bbox, img).map(|cost| (cost, i))
             }).min_by(|a,b| a.0.total_cmp(&b.0));
-            if let Some((_,i,align)) = best {
-                if align != TextAlign::Left { groups[i].1 = align; }
-                groups[i].0.push(line);
+            if let Some((_, i)) = best {
+                groups[i].push(line);
                 continue;
             }
         }
-        groups.push((vec![line],TextAlign::Left));
+        groups.push(vec![line]);
     }
-    groups.into_iter().enumerate().map(|(id,(lines,align))| {
+    groups.into_iter().enumerate().map(|(id, lines)| {
         let bbox = lines.iter().map(|l| l.bbox).reduce(|a,b| {
             let x = a.x.min(b.x);
             let y = a.y.min(b.y);
@@ -100,7 +199,9 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         let mut heights: Vec<_> = lines.iter().map(|l| l.bbox.h).collect();
         heights.sort_by(f32::total_cmp);
         let n = heights.len();
-        let orig_font_size = (heights[n/2]+heights[(n-1)/2])*0.41;
+        let median_h = (heights[n/2]+heights[(n-1)/2])*0.5;
+        let orig_font_size = median_h * 0.68;
+        let align = detect_alignment(&lines, median_h);
         ParagraphBlock {
             id:id as u32, source_bbox:bbox, render_bbox:bbox,
             source_text:lines.iter().map(|l| l.text.trim()).collect::<Vec<_>>().join(" "),
@@ -108,6 +209,23 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
             style:ParagraphStyle { align, orig_font_size, ..Default::default() },
         }
     }).collect()
+}
+
+pub fn paragraphs_from_regions(
+    regions: &[(RectF, Vec<OcrLine>)],
+    img: &RgbaImage,
+) -> Vec<ParagraphBlock> {
+    let mut out = Vec::new();
+    for (_, lines) in regions {
+        if lines.is_empty() {
+            continue;
+        }
+        for mut p in cluster_lines_to_paragraphs(lines.clone(), img) {
+            p.id = out.len() as u32;
+            out.push(p);
+        }
+    }
+    out
 }
 
 pub fn render_session(original: Arc<RgbaImage>, mut paragraphs: Vec<ParagraphBlock>,

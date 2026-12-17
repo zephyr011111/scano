@@ -17,8 +17,14 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
 }
 
 fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> Buffer {
-    let mut high = (p.source_bbox.h / 1.12).max(p.style.orig_font_size)
-        .min(p.source_bbox.w.max(p.style.orig_font_size));
+    let mut high = if p.source_lines.len() <= 1 {
+        (p.source_bbox.h / 1.15)
+            .min(p.style.orig_font_size * 1.45)
+            .max(p.style.orig_font_size)
+    } else {
+        (p.style.orig_font_size * 1.18).min(p.source_bbox.h / 1.15)
+    }
+    .min(p.source_bbox.w.max(p.style.orig_font_size));
     let mut low = high.min(11_f32.max(p.style.orig_font_size*0.62));
     let h = p.source_bbox.h;
     let fits = |needed_h:f32, max_line_w:f32| needed_h <= h && max_line_w <= p.source_bbox.w + 1.;
@@ -50,7 +56,11 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
     fonts:&mut FontSystem,cache:&mut SwashCache) {
     let r = p.render_bbox;
     let content_h = buf.layout_runs().map(|run| run.line_top+run.line_height).fold(0.,f32::max);
-    let y_offset = (r.h-content_h).max(0.)*0.5;
+    let y_offset = if p.source_lines.len() >= 2 {
+        0.
+    } else {
+        (r.h - content_h).max(0.) * 0.5
+    };
     let [red,green,blue,_] = p.style.fg_color;
     let color = Color::rgb(red,green,blue);
     // LayoutGlyph offsets are line-relative, including across soft wraps.
@@ -121,16 +131,77 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
     fonts:&mut FontSystem,cache:&mut SwashCache) -> RgbaImage {
     let mut out=base.clone();
     let boxes: Vec<_> = paragraphs.iter().map(|p| p.source_bbox).collect();
-    for p in paragraphs {
+    let mut buffers: Vec<Option<Buffer>> = Vec::with_capacity(paragraphs.len());
+    let mut extras: Vec<f32> = Vec::with_capacity(paragraphs.len());
+    for p in paragraphs.iter_mut() {
         let r=p.source_bbox;
         p.render_bbox=r;
         p.glyph_hitboxes.clear();
-        if p.translated_text.is_empty() || p.style.orig_font_size<=0. { continue; }
+        if p.translated_text.is_empty() || p.style.orig_font_size<=0. {
+            buffers.push(None);
+            extras.push(0.);
+            continue;
+        }
         let next = boxes.iter().filter(|b| b.y>r.y && overlap(r,**b)>0.)
             .map(|b| b.y).fold(base.height() as f32,f32::min);
         let extra = (next-r.bottom()-4.).clamp(0.,0.45*r.h);
         let buf = fit(fonts,p,extra);
-        draw(&mut out,p,&buf,fonts,cache);
+        buffers.push(Some(buf));
+        extras.push(extra);
+    }
+
+    // Normalize fitted_font_size across peer multi-line paragraphs with similar orig_font_size (<= 20%).
+    let mut peer_indices: Vec<usize> = paragraphs
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| buffers[*i].is_some() && p.source_lines.len() >= 2)
+        .map(|(i, _)| i)
+        .collect();
+    peer_indices.sort_by(|&a, &b| {
+        paragraphs[a]
+            .style
+            .orig_font_size
+            .total_cmp(&paragraphs[b].style.orig_font_size)
+    });
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for idx in peer_indices {
+        let sz = paragraphs[idx].style.orig_font_size;
+        if let Some(group) = groups.last_mut() {
+            let base_sz = paragraphs[group[0]].style.orig_font_size;
+            if base_sz > 0. && (sz - base_sz) / base_sz <= 0.20 {
+                group.push(idx);
+                continue;
+            }
+        }
+        groups.push(vec![idx]);
+    }
+
+    for group in groups {
+        if group.len() <= 1 {
+            continue;
+        }
+        let target = group
+            .iter()
+            .map(|&i| paragraphs[i].style.fitted_font_size)
+            .fold(f32::INFINITY, f32::min);
+        for i in group {
+            if paragraphs[i].style.fitted_font_size > target + 0.01 {
+                let (buf, line_height, needed, _) = shape(fonts, &paragraphs[i], target);
+                let h = paragraphs[i].source_bbox.h;
+                paragraphs[i].render_bbox.h = h.max(needed.min(h + extras[i]));
+                paragraphs[i].style.fitted_font_size = target;
+                paragraphs[i].style.line_height = line_height;
+                paragraphs[i].style.is_truncated = needed > paragraphs[i].render_bbox.h;
+                buffers[i] = Some(buf);
+            }
+        }
+    }
+
+    for (p, buf) in paragraphs.iter_mut().zip(buffers) {
+        if let Some(buf) = buf {
+            draw(&mut out, p, &buf, fonts, cache);
+        }
     }
     out
 }
