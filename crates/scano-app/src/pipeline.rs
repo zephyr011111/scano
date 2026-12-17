@@ -105,16 +105,13 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     .await?;
 
     let ocr_start = Instant::now();
-    let prefer_local = if cfg.default_ocr_id == "local-oar" {
-        true
-    } else if cfg.default_ocr_id == "youdao" {
-        tokio::task::spawn_blocking(|| {
-            scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()).ready
-        })
-        .await?
-    } else {
-        false
-    };
+    // Only prefer local CPU OCR when explicitly selected as default; otherwise use fast online
+    // integrated OCR first and silently fall back to local OCR when offline/failing.
+    let prefer_local = cfg.default_ocr_id == "local-oar"
+        || cfg
+            .ocr_profiles
+            .iter()
+            .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar);
 
     let mut local_out = None;
     if prefer_local {

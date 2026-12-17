@@ -81,40 +81,36 @@ fn google_result(v: &Value) -> Result<(String, Option<String>), TranslateError> 
 
 impl GoogleFreeTranslator {
     pub fn new() -> Result<Self, TranslateError> { Ok(Self(client().build()?)) }
-
-    async fn fetch(&self, r: &TranslateRequest, text: &str)
-        -> Result<(String, Option<String>), TranslateError> {
-        let data = self.0.get("https://translate.googleapis.com/translate_a/single")
-            .query(&[("client","gtx"),("dt","t"),("sl",google_lang(&r.from)),
-                ("tl",google_lang(&r.to)),("q",text)])
-            .send().await?.error_for_status()?.json().await?;
-        google_result(&data)
-    }
 }
 
 #[async_trait]
 impl Translator for GoogleFreeTranslator {
     async fn translate(&self, r: &TranslateRequest) -> Response {
         let mut out = response("google","Google");
-        const SEP: &str = "|||987654321|||";
-        if r.texts.len() > 1 && r.texts.iter().all(|s| !s.contains(SEP) && !s.trim().is_empty()) {
-            let batch = r.texts.join(&format!("\n{SEP}\n"));
-            if batch.len() < 4500 {
-                let (text, lang) = self.fetch(r,&batch).await?;
-                let parts: Vec<_> = text.split(SEP).map(|s| s.trim().to_owned()).collect();
-                if parts.len() == r.texts.len() && parts.iter().all(|s| !s.is_empty()) {
-                    out.translations = parts;
-                    out.detected_source_lang = lang;
-                    return Ok(out);
-                }
-            }
+        if r.texts.is_empty() { return Ok(out); }
+        let mut set = tokio::task::JoinSet::new();
+        for (i, s) in r.texts.iter().enumerate() {
+            if s.trim().is_empty() { continue; }
+            let http = self.0.clone();
+            let from = google_lang(&r.from).to_owned();
+            let to = google_lang(&r.to).to_owned();
+            let text = s.clone();
+            set.spawn(async move {
+                let data = http.get("https://translate.googleapis.com/translate_a/single")
+                    .query(&[("client","gtx"),("dt","t"),("sl",from.as_str()),
+                        ("tl",to.as_str()),("q",text.as_str())])
+                    .send().await?.error_for_status()?.json().await?;
+                let (translated, lang) = google_result(&data)?;
+                Ok::<_, TranslateError>((i, translated, lang))
+            });
         }
-        for s in &r.texts {
-            if s.trim().is_empty() { out.translations.push(s.clone()); continue; }
-            let (text,lang) = self.fetch(r,s).await?;
-            out.translations.push(text);
+        let mut results = r.texts.clone();
+        while let Some(res) = set.join_next().await {
+            let (i, translated, lang) = res??;
+            results[i] = translated;
             out.detected_source_lang = out.detected_source_lang.or(lang);
         }
+        out.translations = results;
         Ok(out)
     }
 }

@@ -69,11 +69,11 @@ impl Default for AppConfig {
             ocr_profiles: vec![Profile::new("youdao", OcrProviderKind::YoudaoFree)],
             default_ocr_id: "youdao".into(),
             translate_profiles: vec![
+                Profile::new("youdao", TranslateProviderKind::YoudaoFree),
                 Profile::new("bing", TranslateProviderKind::BingFree),
                 Profile::new("google", TranslateProviderKind::GoogleFree),
-                Profile::new("youdao", TranslateProviderKind::YoudaoFree),
             ],
-            screenshot_default_id: "bing".into(),
+            screenshot_default_id: "youdao".into(),
             popup_enabled_ids: vec!["bing".into(), "google".into()],
         }
     }

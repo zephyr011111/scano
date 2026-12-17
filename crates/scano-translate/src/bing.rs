@@ -54,9 +54,18 @@ pub(super) fn parse(v: &Value) -> Result<(String,Option<String>),TranslateError>
         .and_then(Value::as_str).map(String::from)))
 }
 
+const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 impl BingFreeTranslator {
     pub fn new() -> Result<Self,TranslateError> {
-        Ok(Self { http: client().cookie_store(true).build()?, session: Mutex::new(None) })
+        Ok(Self {
+            http: Client::builder()
+                .timeout(Duration::from_secs(8))
+                .user_agent(UA)
+                .cookie_store(true)
+                .build()?,
+            session: Mutex::new(None),
+        })
     }
 
     async fn ticket(&self) -> Result<(String, String, String, String), TranslateError> {
@@ -123,89 +132,52 @@ impl Translator for BingFreeTranslator {
     async fn translate(&self,r: &TranslateRequest) -> Response {
         let mut out = response("bing","Bing");
         if r.texts.is_empty() { return Ok(out); }
-        const SEP: &str = "|||987654321|||";
-        // Pack paragraphs into <=950-char batches and dispatch concurrently (1 RTT total).
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        let mut cur: Vec<usize> = Vec::new();
-        let mut cur_len = 0usize;
-        let can_batch = r.texts.iter().all(|s| !s.contains(SEP));
-        if can_batch {
-            for (i, s) in r.texts.iter().enumerate() {
-                let len = s.chars().count();
-                if s.trim().is_empty() || len > 900 {
-                    if !cur.is_empty() { batches.push(std::mem::take(&mut cur)); cur_len = 0; }
-                    batches.push(vec![i]);
-                } else {
-                    let add = if cur.is_empty() { len } else { len + SEP.len() + 2 };
-                    if !cur.is_empty() && cur_len + add > 950 {
-                        batches.push(std::mem::take(&mut cur));
-                        cur_len = 0;
-                    }
-                    cur.push(i);
-                    cur_len += if cur.len() == 1 { len } else { len + SEP.len() + 2 };
-                }
-            }
-            if !cur.is_empty() { batches.push(cur); }
-        } else {
-            batches = (0..r.texts.len()).map(|i| vec![i]).collect();
-        }
-        // Warm session once before fanning out concurrent POSTs.
+        // Warm session once before fanning out concurrent per-paragraph POSTs (1 RTT total).
         let _ = self.ticket().await?;
-        let mut results = vec![String::new(); r.texts.len()];
-        let mut futs = Vec::with_capacity(batches.len());
-        for group in batches {
-            let texts = &r.texts;
-            futs.push(async move {
-                if group.len() > 1 {
-                    let joined: String = group.iter().map(|&i| texts[i].as_str())
-                        .collect::<Vec<_>>().join(&format!("\n{SEP}\n"));
-                    if let Ok((translated, lang)) = self.fetch(r, &joined).await {
-                        let parts: Vec<_> = translated.split(SEP).map(|s| s.trim().to_owned()).collect();
-                        if parts.len() == group.len() && parts.iter().all(|s| !s.is_empty()) {
-                            return Ok((group.into_iter().zip(parts).collect::<Vec<_>>(), lang));
-                        }
-                    }
-                }
-                let mut pairs = Vec::with_capacity(group.len());
-                let mut detected = None;
-                for i in group {
-                    let (t, l) = self.translate_one(r, &texts[i]).await?;
-                    detected = detected.or(l);
-                    pairs.push((i, t));
-                }
-                Ok::<_, TranslateError>((pairs, detected))
-            });
-        }
-        // Poll all batch futures concurrently using tokio::select!-free join loop via FuturesUnordered?
-        // Avoid extra crate: execute up to 4 batches concurrently with tokio::join! or sequential fallback if >4.
-        let mut iter = futs.into_iter();
+        let mut results = r.texts.clone();
+        let mut futs: Vec<_> = r.texts.iter().enumerate()
+            .filter(|(_, s)| !s.trim().is_empty())
+            .map(|(i, s)| async move {
+                let (t, l) = self.translate_one(r, s).await?;
+                Ok::<_, TranslateError>((i, t, l))
+            })
+            .collect();
+        let mut iter = futs.drain(..);
         while let Some(f1) = iter.next() {
-            match (iter.next(), iter.next(), iter.next()) {
-                (Some(f2), Some(f3), Some(f4)) => {
-                    let (r1, r2, r3, r4) = tokio::try_join!(f1, f2, f3, f4)?;
-                    for (pairs, lang) in [r1, r2, r3, r4] {
-                        out.detected_source_lang = out.detected_source_lang.or(lang);
-                        for (i, t) in pairs { results[i] = t; }
+            match (iter.next(), iter.next(), iter.next(), iter.next()) {
+                (Some(f2), Some(f3), Some(f4), Some(f5)) => {
+                    for (i, t, l) in [
+                        tokio::try_join!(f1, f2, f3, f4, f5).map(|(a,b,c,d,e)| [a,b,c,d,e])?
+                    ].into_iter().flatten() {
+                        results[i] = t;
+                        out.detected_source_lang = out.detected_source_lang.or(l);
                     }
                 }
-                (Some(f2), Some(f3), None) => {
-                    let (r1, r2, r3) = tokio::try_join!(f1, f2, f3)?;
-                    for (pairs, lang) in [r1, r2, r3] {
-                        out.detected_source_lang = out.detected_source_lang.or(lang);
-                        for (i, t) in pairs { results[i] = t; }
+                (Some(f2), Some(f3), Some(f4), None) => {
+                    let (a, b, c, d) = tokio::try_join!(f1, f2, f3, f4)?;
+                    for (i, t, l) in [a, b, c, d] {
+                        results[i] = t;
+                        out.detected_source_lang = out.detected_source_lang.or(l);
                     }
                 }
-                (Some(f2), None, None) => {
-                    let (r1, r2) = tokio::try_join!(f1, f2)?;
-                    for (pairs, lang) in [r1, r2] {
-                        out.detected_source_lang = out.detected_source_lang.or(lang);
-                        for (i, t) in pairs { results[i] = t; }
+                (Some(f2), Some(f3), None, None) => {
+                    let (a, b, c) = tokio::try_join!(f1, f2, f3)?;
+                    for (i, t, l) in [a, b, c] {
+                        results[i] = t;
+                        out.detected_source_lang = out.detected_source_lang.or(l);
+                    }
+                }
+                (Some(f2), None, None, None) => {
+                    let (a, b) = tokio::try_join!(f1, f2)?;
+                    for (i, t, l) in [a, b] {
+                        results[i] = t;
+                        out.detected_source_lang = out.detected_source_lang.or(l);
                     }
                 }
                 _ => {
-                    let (pairs, lang) = f1.await?;
-                    out.detected_source_lang = out.detected_source_lang.or(lang);
-                    for (i, t) in pairs { results[i] = t; }
+                    let (i, t, l) = f1.await?;
+                    results[i] = t;
+                    out.detected_source_lang = out.detected_source_lang.or(l);
                 }
             }
         }
