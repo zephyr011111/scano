@@ -1416,6 +1416,8 @@ mod tests {
                 clipboard: None,
                 cfg: Arc::default(),
                 capturing: false,
+                #[cfg(windows)]
+                _tray: None,
             };
         let _ =
             app.update(Msg::Command(scano_core::ipc::IpcCommand::OpenSettings));

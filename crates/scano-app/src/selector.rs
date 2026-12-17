@@ -259,6 +259,7 @@ impl ApplicationHandler for SelectorApp {
         if self.window.is_some() {
             return;
         }
+        #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("Scano")
             .with_decorations(false)

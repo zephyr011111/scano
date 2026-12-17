@@ -719,6 +719,8 @@ mod tests {
             windows: [(id, WindowKind::Pane(pane))].into(),
             geometry: Geometry::default(), clipboard: None, capturing: false,
             cfg: Arc::new(AppConfig { popup_enabled_ids: vec![], ..Default::default() }),
+            #[cfg(windows)]
+            _tray: None,
         };
         let _ = app.update(Msg::Do(id,Action::ToPopup));
         assert!(!app.windows.contains_key(&id));
