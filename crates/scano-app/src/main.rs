@@ -5,6 +5,7 @@ mod theme;
 mod overlay;
 mod pin;
 mod popup;
+mod selector;
 use popup::PopupState;
 
 enum WindowKind {
@@ -43,7 +44,19 @@ fn parse(args: &[String]) -> Result<Option<IpcCommand>, &'static str> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cmd = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("_select") {
+        let [_, path, w, h] = args.as_slice() else {
+            std::process::exit(2);
+        };
+        let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
+        if let Some([x, y, rw, rh]) = selector::run(std::path::Path::new(path), w, h)? {
+            println!("{x} {y} {rw} {rh}");
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+    let cmd = parse(&args)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -144,11 +157,66 @@ enum Action {
 enum Msg {
     Settings(window::Id, settings::Event),
     Command(IpcCommand),
-    Captured(bool, Result<Arc<RgbaImage>, String>),
+    Captured(bool, Result<Option<(Arc<RgbaImage>, [u32; 4])>, String>),
     Done(window::Id, Result<Output, String>),
     Do(window::Id, Action),
     Popup(window::Id, popup::Event),
     Closed(window::Id),
+}
+
+async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, [u32; 4])>, String> {
+    let screen = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        capture_screen(),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => return Err("截屏超时".into()),
+    };
+    let (w, h) = (screen.width, screen.height);
+    let img = Arc::new(screen.image);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = {
+        #[cfg(target_os = "linux")]
+        {
+            let shm = std::path::PathBuf::from("/dev/shm");
+            if shm.is_dir() { shm } else { std::env::temp_dir() }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::temp_dir()
+        }
+    };
+    let tmp = dir.join(format!("scano-sel-{}-{seq}.rgba", std::process::id()));
+    let img_write = img.clone();
+    let tmp_write = tmp.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(&tmp_write, img_write.as_raw()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let out = tokio::process::Command::new(exe)
+        .args(["_select", &tmp.to_string_lossy(), &w.to_string(), &h.to_string()])
+        .output()
+        .await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let out = out.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let nums: Vec<u32> = text
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    if nums.len() == 4 {
+        Ok(Some((img, [nums[0], nums[1], nums[2], nums[3]])))
+    } else {
+        Ok(None)
+    }
 }
 
 fn events() -> Subscription<Msg> {
@@ -288,15 +356,9 @@ impl App {
                 if !self.capturing &&
                         !self.windows.values().any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some())) {
                     self.capturing = true;
-                    return Task::perform(async {
-                                match tokio::time::timeout(
-                                    std::time::Duration::from_secs(15),
-                                    capture_screen(),
-                                ).await {
-                                    Ok(res) => res.map(|s| Arc::new(s.image)).map_err(|e| e.to_string()),
-                                    Err(_) => Err("截屏超时".into()),
-                                }
-                            }, move |r| Msg::Captured(c == CaptureOcr, r))
+                    return Task::perform(capture_and_select(), move |r| {
+                        Msg::Captured(c == CaptureOcr, r)
+                    })
                 }
             }
             Msg::Command(OpenSettings) => {
@@ -331,7 +393,8 @@ impl App {
                 self.capturing = false;
                 match result {
                     Err(e) => eprintln!("截图失败 {e}"),
-                    Ok(img) => {
+                    Ok(None) => (),
+                    Ok(Some((img, region))) => {
                         let (id, open) =
                             window::open(window::Settings {
                                     #[cfg(target_os="linux")]
@@ -347,8 +410,15 @@ impl App {
                         let index =
                             self.cfg.translate_profiles.iter().position(|p|
                                         p.id == self.cfg.screenshot_default_id).unwrap_or(0);
-                        self.windows.insert(id, WindowKind::Pane(Pane::new(id, img, ocr, index)));
-                        return open.discard()
+                        let mut pane = Pane::new(id, img.clone(), ocr, index);
+                        pane.region = Some(region);
+                        pane.loading = true;
+                        self.windows.insert(id, WindowKind::Pane(pane));
+                        let task = Task::perform(
+                            pipeline::process(img, region, ocr, self.cfg.clone(), index),
+                            move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
+                        );
+                        return Task::batch([open.discard(), task])
                     }
                 }
             }

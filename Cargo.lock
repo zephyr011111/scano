@@ -5446,7 +5446,9 @@ dependencies = [
  "scano-ocr",
  "scano-platform",
  "scano-translate",
+ "softbuffer",
  "tokio",
+ "winit",
 ]
 
 [[package]]

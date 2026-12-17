@@ -42,12 +42,10 @@ const TRANS: [T; 16] = [
     T::LocalLlama,
     T::LocalNmt,
 ];
-const QUICK_FREE: [(&str, &str, T); 5] = [
+const QUICK_FREE: [(&str, &str, T); 3] = [
     ("+ 哔哩哔哩翻译", "bilibili", T::BilibiliFree),
-    ("+ 微软免 Key", "microsoft", T::MicrosoftFree),
-    ("+ 腾讯交互翻译", "transmart", T::TransmartFree),
-    ("+ 金山词霸", "iciba", T::IcibaFree),
-    ("+ Yandex", "yandex", T::YandexFree),
+    ("+ 必应（国内直连）", "bing", T::BingFree),
+    ("+ Google 翻译", "google", T::GoogleFree),
 ];
 const OCR: [O; 5] =
     [O::YoudaoFree, O::YoudaoCloud, O::Baidu, O::Tencent, O::LocalOar];
@@ -138,7 +136,7 @@ fn provider_label(kind: &str) -> &str {
         "TransmartFree" => "腾讯交互翻译 (免 Key)",
         "IcibaFree" => "金山词霸 (免 Key)",
         "YandexFree" => "Yandex 翻译 (免 Key)",
-        "YoudaoFree" => "有道免 Key",
+        "YoudaoFree" => "有道免 Key（仅截图一体化，0ms 二次翻译）",
         "YoudaoCloud" => "有道智云",
         "Baidu" => "百度",
         "Tencent" => "腾讯云",
@@ -504,6 +502,10 @@ impl SettingsState {
             }
             Action(i, Op::Probe) => {
                 let (p, _) = split_prompt(&c.translate_profiles[i]);
+                if p.provider == T::YoudaoFree {
+                    self.status = "有道免 Key 为截图一体化专用，无需单独测速，请直接截图测试（0ms 二次翻译）。".into();
+                    return Ok(Task::none());
+                }
                 self.status = format!("正在测试 {}…",p.id);
                 return Ok(Task::perform(async move
                                 {
