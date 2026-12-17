@@ -239,17 +239,25 @@ impl App {
         }
     }
     fn popup(&mut self, source: Option<String>) -> Task<Msg> {
+        let pin_on_open = source.is_some();
         let existing = self.windows.iter().find_map(|(&id,w)|
             matches!(w, WindowKind::Popup(_)).then_some(id));
         let (id, open) = match existing {
-            Some(id) if source.is_none() => {
+            Some(id) if !pin_on_open => {
                 self.windows.remove(&id);
                 return window::close(id)
             }
-            Some(id) => (id, window::gain_focus(id)),
+            Some(id) => {
+                if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id) {
+                    state.pinned = true;
+                }
+                (id, window::gain_focus(id))
+            }
             None => {
                 let (id, task) = window::open(self.geometry.settings());
-                self.windows.insert(id, WindowKind::Popup(PopupState::new()));
+                let mut state = PopupState::new();
+                state.pinned = pin_on_open;
+                self.windows.insert(id, WindowKind::Popup(state));
                 (id, task.discard())
             }
         };
@@ -266,8 +274,8 @@ impl App {
                     match event {
                         popup::Event::Resize(size) => self.geometry.size = Some(size),
                         popup::Event::Move(pos) => self.geometry.position = Some(pos),
-                        popup::Event::Blur if state.pinned => (),
-                        popup::Event::Blur | popup::Event::Close =>
+                        popup::Event::Blur => (),
+                        popup::Event::Close =>
                             return self.update(Msg::Do(id, Close)),
                         _ => return state.update(event, &self.cfg, &mut self.clipboard)
                             .map(move |e| Msg::Popup(id,e)),

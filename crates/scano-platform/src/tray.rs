@@ -10,6 +10,52 @@ pub enum TrayAction {
     Quit,
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn render_tray_rgba(size: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; size * size * 4];
+    if size == 0 {
+        return rgba;
+    }
+    let scale = 24.0 / size as f32;
+    let half = 11.5_f32;
+    let radius = 5.0_f32;
+    for y in 0..size {
+        let py = (y as f32 + 0.5) * scale;
+        let dy = (py - 12.0).abs() - (half - radius);
+        for x in 0..size {
+            let px = (x as f32 + 0.5) * scale;
+            let dx = (px - 12.0).abs() - (half - radius);
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+            let inside = dx.max(dy).min(0.0);
+            let dist = outside + inside - radius;
+            let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let in_corner_h = ((4.0..=6.0).contains(&py) || (18.0..=20.0).contains(&py))
+                && ((4.0..=9.0).contains(&px) || (15.0..=20.0).contains(&px));
+            let in_corner_v = ((4.0..=6.0).contains(&px) || (18.0..=20.0).contains(&px))
+                && ((4.0..=9.0).contains(&py) || (15.0..=20.0).contains(&py));
+            let in_top_bar = (8.0..=16.0).contains(&px) && (8.0..=10.0).contains(&py);
+            let in_mid_bar = (7.0..=17.0).contains(&px) && (11.0..=13.0).contains(&py);
+            let in_bot_bar = (9.0..=15.0).contains(&px) && (14.0..=16.0).contains(&py);
+
+            let [r, g, b] = if in_top_bar || in_mid_bar || in_bot_bar {
+                [255, 255, 255]
+            } else if in_corner_h || in_corner_v {
+                [56, 189, 248]
+            } else if dist > -1.0 {
+                [51, 65, 85]
+            } else {
+                [30, 41, 59]
+            };
+            let idx = (y * size + x) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&[r, g, b, alpha]);
+        }
+    }
+    rgba
+}
+
 #[cfg(target_os = "linux")]
 pub struct ScanoTray {
     tx: UnboundedSender<TrayAction>,
@@ -20,7 +66,20 @@ impl ksni::Tray for ScanoTray {
     const MENU_ON_ACTIVATE: bool = true;
     fn id(&self) -> String { "scano".into() }
     fn title(&self) -> String { "Scano".into() }
-    fn icon_name(&self) -> String { "camera-photo".into() }
+    fn icon_name(&self) -> String { "scano".into() }
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        const SIZE: usize = 24;
+        let rgba = render_tray_rgba(SIZE);
+        let mut data = Vec::with_capacity(rgba.len());
+        for px in rgba.chunks_exact(4) {
+            data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+        }
+        vec![ksni::Icon {
+            width: SIZE as i32,
+            height: SIZE as i32,
+            data,
+        }]
+    }
     fn activate(&mut self, _x: i32, _y: i32) {
         let _ = self.tx.send(TrayAction::OpenSettings);
     }
@@ -61,33 +120,6 @@ const _: fn() = || {
 };
 
 #[cfg(windows)]
-fn build_tray_icon_rgba() -> Vec<u8> {
-    const SIZE: usize = 16;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-            let border = x == 0 || y == 0 || x == SIZE - 1 || y == SIZE - 1;
-            let corner = (x == 0 || x == SIZE - 1) && (y == 0 || y == SIZE - 1);
-            let inner_frame = (x == 3 || x == SIZE - 4) && (3..=SIZE - 4).contains(&y)
-                || (y == 3 || y == SIZE - 4) && (3..=SIZE - 4).contains(&x);
-            let center_dot = (6..=9).contains(&x) && (6..=9).contains(&y);
-            let pixel = if corner {
-                [0, 0, 0, 0]
-            } else if inner_frame || center_dot {
-                [255, 255, 255, 255]
-            } else if border {
-                [28, 92, 184, 255]
-            } else {
-                [46, 125, 233, 255]
-            };
-            rgba[idx..idx + 4].copy_from_slice(&pixel);
-        }
-    }
-    rgba
-}
-
-#[cfg(windows)]
 pub async fn spawn_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, PlatformError> {
     use std::{collections::HashMap, time::Duration};
     use tray_icon::{
@@ -102,7 +134,7 @@ pub async fn spawn_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHa
         .name("scano-tray".into())
         .spawn(move || {
             let init = (|| -> Result<(_, HashMap<_, TrayAction>), String> {
-                let icon = Icon::from_rgba(build_tray_icon_rgba(), 16, 16)
+                let icon = Icon::from_rgba(render_tray_rgba(24), 24, 24)
                     .map_err(|e| e.to_string())?;
                 let menu = Menu::new();
                 let mut actions = HashMap::new();

@@ -7,6 +7,10 @@ use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::{Month, OffsetDateTime, Weekday};
 
+const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const YANDEX_UA: &str =
+    "ru.yandex.translate/21.15.4.21402814 (Xiaomi Redmi K20 Pro; Android 11)";
+
 const BILIBILI_DEFAULT_BASE_URL: &str = "https://index-translate.bilibili.com/v1";
 const BILIBILI_DEFAULT_MODEL: &str = "Index-Translate-35B-A3B";
 const BILIBILI_SYSTEM_PROMPT: &str =
@@ -17,6 +21,59 @@ const MS_SECRET_B64: &str =
 const TRANSMART_ENDPOINT: &str = "https://transmart.qq.com/api/imt";
 const ICIBA_ENDPOINT: &str = "https://ifanyi.iciba.com/index.php";
 const YANDEX_ENDPOINT: &str = "https://translate.yandex.net/api/v1/tr.json/translate";
+
+fn body_preview(body: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let trimmed = body.trim();
+    let mut out: String = trimmed.chars().take(MAX_CHARS).collect();
+    if trimmed.chars().count() > MAX_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+async fn read_json(provider: &str, resp: reqwest::Response) -> Result<Value, TranslateError> {
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        return Err(TranslateError::Message(format!(
+            "{provider} HTTP {status}: {}",
+            body_preview(&body)
+        )));
+    }
+    serde_json::from_str(&body).map_err(|_| {
+        TranslateError::Message(format!(
+            "{provider} invalid JSON: {}",
+            body_preview(&body)
+        ))
+    })
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+        )
+    })
+}
+
+fn strip_think_blocks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
 
 fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -77,7 +134,9 @@ fn non_empty_indices(texts: &[String]) -> Vec<usize> {
 // ---------------------------------------------------------------------------
 
 pub struct BilibiliFreeTranslator {
-    inner: OpenAiCompatTranslator,
+    http: Client,
+    endpoint: String,
+    model: String,
 }
 
 impl BilibiliFreeTranslator {
@@ -91,22 +150,102 @@ impl BilibiliFreeTranslator {
             .filter(|s| !s.is_empty())
             .unwrap_or(BILIBILI_DEFAULT_MODEL)
             .to_owned();
-        let inner = OpenAiCompatTranslator::new(
-            base_url,
-            "not-needed".to_owned(),
+        let http = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(CHROME_UA)
+            .build()?;
+        Ok(Self {
+            http,
+            endpoint: format!("{}/chat/completions", base_url.trim_end_matches('/')),
             model,
-            BILIBILI_SYSTEM_PROMPT.to_owned(),
-        )?;
-        Ok(Self { inner })
+        })
+    }
+
+    async fn translate_one(
+        http: &Client,
+        endpoint: &str,
+        model: &str,
+        from: &str,
+        to: &str,
+        text: &str,
+    ) -> Result<String, TranslateError> {
+        let prompt = format!("{BILIBILI_SYSTEM_PROMPT}\nTranslate from {from} to {to}.");
+        let resp = http
+            .post(endpoint)
+            .bearer_auth("not-needed")
+            .json(&json!({
+                "model": model,
+                "temperature": 0.1,
+                "messages": [
+                    { "role": "system", "content": prompt },
+                    { "role": "user", "content": text }
+                ]
+            }))
+            .send()
+            .await?;
+        let data = read_json("Bilibili", resp).await?;
+        let raw = data
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                TranslateError::Message(format!(
+                    "Bilibili invalid response: {}",
+                    body_preview(&data.to_string())
+                ))
+            })?;
+        let cleaned = strip_think_blocks(raw);
+        if cleaned.is_empty() {
+            return Err(TranslateError::Invalid("Bilibili"));
+        }
+        Ok(cleaned)
     }
 }
 
 #[async_trait]
 impl Translator for BilibiliFreeTranslator {
     async fn translate(&self, r: &TranslateRequest) -> Response {
-        let mut out = self.inner.translate(r).await?;
-        out.provider_id = "bilibili".into();
-        out.provider_name = "哔哩哔哩翻译".into();
+        let mut out = response("bilibili", "哔哩哔哩翻译");
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
+        let active = non_empty_indices(&r.texts);
+        let mut results = r.texts.clone();
+        match active.as_slice() {
+            [] => {}
+            &[idx] => {
+                results[idx] = Self::translate_one(
+                    &self.http,
+                    &self.endpoint,
+                    &self.model,
+                    &r.from,
+                    &r.to,
+                    &r.texts[idx],
+                )
+                .await?;
+            }
+            indices => {
+                let mut set = tokio::task::JoinSet::new();
+                for &idx in indices {
+                    let http = self.http.clone();
+                    let endpoint = self.endpoint.clone();
+                    let model = self.model.clone();
+                    let from = r.from.clone();
+                    let to = r.to.clone();
+                    let text = r.texts[idx].clone();
+                    set.spawn(async move {
+                        let translated =
+                            Self::translate_one(&http, &endpoint, &model, &from, &to, &text)
+                                .await?;
+                        Ok::<_, TranslateError>((idx, translated))
+                    });
+                }
+                while let Some(res) = set.join_next().await {
+                    let (idx, translated) = res??;
+                    results[idx] = translated;
+                }
+            }
+        }
+        out.translations = results;
         Ok(out)
     }
 }
@@ -192,23 +331,23 @@ impl Translator for MicrosoftFreeTranslator {
             url.push_str(&url_encode(ms_lang(&r.from)));
         }
         let date = format_rfc1123(OffsetDateTime::now_utc());
-        let uuid_hex = uuid::Uuid::new_v4().simple().to_string();
-        let signature = sign_microsoft(&url, &date, &uuid_hex);
+        let trace_id = uuid::Uuid::new_v4().to_string();
+        let signature = sign_microsoft(&url, &date, &trace_id);
         let body: Vec<Value> = active
             .iter()
             .map(|&i| json!({ "Text": r.texts[i] }))
             .collect();
-        let data: Value = self
+        let resp = self
             .0
             .post(&url)
+            .header("User-Agent", "okhttp/4.5.0")
             .header("X-MT-Signature", signature)
-            .header("X-ClientTraceId", uuid_hex)
+            .header("X-ClientTraceId", trace_id)
             .json(&body)
+            .header("Content-Type", "application/json; charset=UTF-8")
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let data = read_json("Microsoft", resp).await?;
         let (translated, detected) = parse_microsoft(&data)?;
         if translated.len() != active.len() {
             return Err(TranslateError::Invalid("Microsoft"));
@@ -236,6 +375,12 @@ fn transmart_lang(code: &str) -> &str {
 }
 
 fn parse_transmart(v: &Value) -> Result<Vec<String>, TranslateError> {
+    if v.pointer("/header/ret_code").and_then(Value::as_str) != Some("succ") {
+        return Err(TranslateError::Message(format!(
+            "Transmart error: {}",
+            body_preview(&v.to_string())
+        )));
+    }
     let items = v
         .get("auto_translation")
         .and_then(Value::as_array)
@@ -280,6 +425,15 @@ impl Translator for TransmartFreeTranslator {
             uuid::Uuid::new_v4()
         );
         let texts: Vec<&str> = active.iter().map(|&i| r.texts[i].as_str()).collect();
+        let from_lang = if r.from.is_empty() || r.from == "auto" {
+            if texts.iter().any(|t| contains_cjk(t)) {
+                "zh"
+            } else {
+                "en"
+            }
+        } else {
+            transmart_lang(&r.from)
+        };
         let body = json!({
             "header": {
                 "fn": "auto_translation",
@@ -291,22 +445,24 @@ impl Translator for TransmartFreeTranslator {
             "model_category": "normal",
             "text_domain": "",
             "source": {
-                "lang": transmart_lang(&r.from),
+                "lang": from_lang,
                 "text_list": texts
             },
             "target": {
                 "lang": transmart_lang(&r.to)
             }
         });
-        let data: Value = self
+        let resp = self
             .0
             .post(TRANSMART_ENDPOINT)
+            .header("User-Agent", CHROME_UA)
+            .header("Origin", "https://transmart.qq.com")
+            .header("Referer", "https://transmart.qq.com/")
+            .header("Content-Type", "application/json")
             .json(&body)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let data = read_json("Transmart", resp).await?;
         let translated = parse_transmart(&data)?;
         if translated.len() != active.len() {
             return Err(TranslateError::Invalid("Transmart"));
@@ -345,12 +501,23 @@ fn iciba_lang(code: &str) -> &str {
 }
 
 fn parse_iciba(v: &Value) -> Result<String, TranslateError> {
+    if v.get("status").and_then(Value::as_i64) != Some(1) {
+        return Err(TranslateError::Message(format!(
+            "iCiba error: {}",
+            body_preview(&v.to_string())
+        )));
+    }
     v.pointer("/content/out")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .ok_or(TranslateError::Invalid("iCiba"))
+        .ok_or_else(|| {
+            TranslateError::Message(format!(
+                "iCiba missing output: {}",
+                body_preview(&v.to_string())
+            ))
+        })
 }
 
 pub struct IcibaFreeTranslator(Client);
@@ -379,8 +546,11 @@ impl Translator for IcibaFreeTranslator {
             let text = s.clone();
             set.spawn(async move {
                 let sign = iciba_sign(&text);
-                let data: Value = http
+                let resp = http
                     .post(ICIBA_ENDPOINT)
+                    .header("User-Agent", CHROME_UA)
+                    .header("Origin", "https://www.iciba.com")
+                    .header("Referer", "https://www.iciba.com/")
                     .query(&[
                         ("c", "trans"),
                         ("m", "fy"),
@@ -394,10 +564,8 @@ impl Translator for IcibaFreeTranslator {
                         ("q", text.as_str()),
                     ])
                     .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
                     .await?;
+                let data = read_json("iCiba", resp).await?;
                 let translated = parse_iciba(&data)?;
                 Ok::<_, TranslateError>((i, translated))
             });
@@ -472,8 +640,9 @@ impl Translator for YandexFreeTranslator {
             let text = s.clone();
             set.spawn(async move {
                 let id = format!("{}-0-0", uuid::Uuid::new_v4().simple());
-                let data: Value = http
+                let resp = http
                     .post(YANDEX_ENDPOINT)
+                    .header("User-Agent", YANDEX_UA)
                     .query(&[
                         ("id", id.as_str()),
                         ("srv", "android"),
@@ -482,10 +651,8 @@ impl Translator for YandexFreeTranslator {
                     ])
                     .form(&[("text", text.as_str())])
                     .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
                     .await?;
+                let data = read_json("Yandex", resp).await?;
                 let (translated, lang) = parse_yandex(&data)?;
                 Ok::<_, TranslateError>((i, translated, lang))
             });
@@ -552,6 +719,20 @@ mod tests {
     }
 
     #[test]
+    fn strip_think_blocks_removes_reasoning() {
+        assert_eq!(strip_think_blocks("你好"), "你好");
+        assert_eq!(
+            strip_think_blocks("<think>let me think...</think>\n你好世界"),
+            "你好世界"
+        );
+        assert_eq!(
+            strip_think_blocks("<think>a</think>Hello<think>b</think> world "),
+            "Hello world"
+        );
+        assert_eq!(strip_think_blocks("Hello<think>unclosed"), "Hello");
+    }
+
+    #[test]
     fn parse_transmart_response() {
         let v = json!({
             "header": {"ret_code": "succ"},
@@ -559,8 +740,14 @@ mod tests {
         });
         let texts = parse_transmart(&v).unwrap();
         assert_eq!(texts, vec!["你好", "世界"]);
-        assert!(parse_transmart(&json!({"auto_translation": []})).is_err());
+        assert!(matches!(
+            parse_transmart(&json!({"header": {"ret_code": "fail"}})),
+            Err(TranslateError::Message(_))
+        ));
+        assert!(parse_transmart(&json!({"header": {"ret_code": "succ"}, "auto_translation": []})).is_err());
         assert!(parse_transmart(&json!({})).is_err());
+        assert!(contains_cjk("你好 world"));
+        assert!(!contains_cjk("hello world"));
     }
 
     #[test]
@@ -569,11 +756,11 @@ mod tests {
         assert_eq!(parse_iciba(&v).unwrap(), "你好世界");
         assert!(matches!(
             parse_iciba(&json!({"status": 1, "content": {"out": "   "}})),
-            Err(TranslateError::Invalid("iCiba"))
+            Err(TranslateError::Message(_))
         ));
         assert!(matches!(
-            parse_iciba(&json!({"status": 0})),
-            Err(TranslateError::Invalid("iCiba"))
+            parse_iciba(&json!({"status": 0, "message": "forbidden"})),
+            Err(TranslateError::Message(_))
         ));
     }
 

@@ -28,6 +28,8 @@ pub enum TranslateError {
     Captcha,
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
+    #[error("{0}")]
+    Message(String),
 }
 
 #[derive(Clone,Debug)]
