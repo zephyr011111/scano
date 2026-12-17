@@ -268,8 +268,13 @@ impl App {
                         !self.windows.values().any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some())) {
                     self.capturing = true;
                     return Task::perform(async {
-                                capture_screen().await.map(|s|
-                                            Arc::new(s.image)).map_err(|e| e.to_string())
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(15),
+                                    capture_screen(),
+                                ).await {
+                                    Ok(res) => res.map(|s| Arc::new(s.image)).map_err(|e| e.to_string()),
+                                    Err(_) => Err("截屏超时".into()),
+                                }
                             }, move |r| Msg::Captured(c == CaptureOcr, r))
                 }
             }
@@ -330,7 +335,10 @@ impl App {
                     Ok(Output::Text(t)) => {
                         match self.clipboard.as_mut().ok_or("剪贴板不可用".to_string()).and_then(|c|
                                     c.set_text(t).map_err(|e| e.to_string())) {
-                            Ok(()) => return window::close(id),
+                            Ok(()) => {
+                                self.windows.remove(&id);
+                                return window::close(id)
+                            }
                             Err(e) => p.error = Some(e),
                         }
                     }
