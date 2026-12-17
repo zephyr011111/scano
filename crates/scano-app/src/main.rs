@@ -109,6 +109,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     iced::daemon(move || boot(rx.clone()), App::update, App::view)
+        .title(|app: &App, id: window::Id| match app.windows.get(&id) {
+            Some(WindowKind::Settings(_)) => "Scano 设置".into(),
+            Some(WindowKind::Popup(_)) => "Scano 翻译".into(),
+            _ => "Scano".into(),
+        })
         .theme(|_: &App, _: window::Id| theme::app_theme())
         .subscription(|_| events())
         .run()?;
