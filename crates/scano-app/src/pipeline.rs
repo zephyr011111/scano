@@ -379,7 +379,9 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
         };
         let is_free_race = matches!(
             selected.provider,
-            TranslateProviderKind::BingFree | TranslateProviderKind::GoogleFree
+            TranslateProviderKind::BingFree
+                | TranslateProviderKind::GoogleFree
+                | TranslateProviderKind::YoudaoFree
         );
         let result = if is_free_race {
             let mut race_router = TranslateRouter::default();

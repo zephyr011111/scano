@@ -97,6 +97,24 @@ fn data() -> PathBuf {
     } else { home().join(".local/share/scano") }
 }
 fn backup() -> PathBuf { home().join("scano-export.toml") }
+fn provider_label(kind: &str) -> &str {
+    match kind {
+        "YoudaoFree" => "有道免 Key",
+        "YoudaoCloud" => "有道智云",
+        "Baidu" => "百度",
+        "Tencent" => "腾讯云",
+        "Aliyun" => "阿里云",
+        "LocalOar" => "本地离线 OCR (PP-OCR)",
+        "GoogleFree" => "Google 翻译",
+        "BingFree" => "必应（国内直连）",
+        "OpenAiCompat" => "OpenAI 兼容 LLM",
+        "DeepL" => "DeepL",
+        "LocalLlama" => "本地大模型 (Ollama / llama.cpp)",
+        "LocalNmt" => "本地轻量翻译 (NMT)",
+        other => other,
+    }
+}
+
 fn optional(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| s.trim().into())
 }
@@ -537,7 +555,7 @@ impl SettingsState {
                 for (i, (name, kind, default)) in
                     items.into_iter().enumerate() {
                     let mut line =
-                        row![text(format!("{name} · {kind}")).width(Fill),button("上移").on_press(Action(i,Op::Up)),button("下移").on_press(Action(i,Op::Down)),button(if
+                        row![text(format!("{name} · {}", provider_label(&kind))).width(Fill),button("上移").on_press(Action(i,Op::Up)),button("下移").on_press(Action(i,Op::Down)),button(if
                                 default{"已默认"}else if
                                 ocr{"设默认"}else{"截图默认源"}).on_press_maybe((!default).then_some(Action(i,Op::Default)))].spacing(5);
                     line =
