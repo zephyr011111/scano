@@ -1,4 +1,4 @@
-use super::{OcrEngine, OcrError, OcrLine, OcrOutput, OcrRegionResult, RectF};
+use super::{OcrEngine, OcrError, OcrLine, OcrOutput, RectF};
 use async_trait::async_trait;
 use oar_ocr::{oarocr::{OAROCR, OAROCRBuilder}, processors::BoundingBox};
 use std::{fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -62,7 +62,10 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
             initialized.get_or_init(||());
         }
     }
-    OAROCRBuilder::new(dir.join(FILES[0]), dir.join(FILES[1]), dir.join(FILES[2])).build().map_err(provider)
+    OAROCRBuilder::new(dir.join(FILES[0]), dir.join(FILES[1]), dir.join(FILES[2]))
+        .region_batch_size(16)
+        .build()
+        .map_err(provider)
 }
 
 fn rect(b: &BoundingBox) -> RectF {
@@ -132,8 +135,7 @@ fn predict_rgb(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError
             };
             let bbox = rect(&region.bounding_box);
             let line = OcrLine {bbox, text: text.to_string(), confidence: region.confidence.unwrap_or_default()};
-            out.lines.push(line.clone());
-            out.regions.push(OcrRegionResult {bbox, source_text: line.text.clone(), translated_text: None, lines: vec![line], line_height: Some(bbox.h)});
+            out.lines.push(line);
         }
     }
     Ok(out)
