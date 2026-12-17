@@ -1,14 +1,15 @@
 use crate::{Action, Action::*, Msg, overlay::{Pane, Sheet}, theme};
 use iced::{
-    Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task, mouse,
+    Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task, border, mouse,
     widget::{button, column, container, mouse_area, row, text},
     window,
 };
 use image::RgbaImage;
 use std::{path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
 
-const BAR: f32 = 40.;
+const BAR: f32 = 36.;
 const BORDER_W: f32 = 2.;
+const MIN_BAR_W: f32 = 384.;
 
 fn bar_sep<'a>() -> Element<'a, Msg> {
     container(text(""))
@@ -21,28 +22,87 @@ fn bar_sep<'a>() -> Element<'a, Msg> {
         .into()
 }
 
-fn image_frame_style(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(theme::SURFACE)),
+fn pin_bar_style(flush_bottom: bool) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(theme::FLOAT_TEXT),
+        background: Some(Background::Color(theme::FLOAT_BG)),
         border: Border {
-            color: theme::BORDER_STRONG,
+            color: theme::FLOAT_BORDER,
             width: 1.0,
-            radius: 0.0.into(),
+            radius: if flush_bottom {
+                border::Radius {
+                    top_left: 6.0,
+                    top_right: 6.0,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                }
+            } else {
+                6.0.into()
+            },
         },
+        snap: true,
         ..Default::default()
     }
 }
 
+fn image_frame_style(_: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(theme::SURFACE)),
+        border: Border {
+            color: theme::FLOAT_BORDER,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        snap: true,
+        ..Default::default()
+    }
+}
+
+fn resize_window(id: window::Id, next: Size) -> Task<Msg> {
+    // Relax bounds, request resize, then re-lock bounds in strict order so
+    // `min <= max` always holds and the patched `iced_winit` updates the
+    // viewport/surface immediately on Wayland (both shrink and grow).
+    window::set_min_size(id, Some(Size::new(1., 1.)))
+        .chain(window::set_max_size(id, None))
+        .chain(window::resize(id, next))
+        .chain(window::set_min_size(id, Some(next)))
+        .chain(window::set_max_size(id, Some(next)))
+}
+
 impl Pane {
     fn scaled(&self) -> Size {
-        Size::new(self.size.width * self.zoom, self.size.height * self.zoom)
+        let sf = self.scale_factor.max(0.5);
+        Size::new(
+            (self.size.width * self.zoom / sf).round().max(1.),
+            (self.size.height * self.zoom / sf).round().max(1.),
+        )
+    }
+    fn frame_width(&self) -> f32 {
+        self.scaled().width + BORDER_W
     }
     fn window_size(&self) -> Size {
         let s = self.scaled();
         Size::new(
-            (s.width + BORDER_W).max(460.).ceil(),
+            (s.width + BORDER_W).max(MIN_BAR_W).ceil(),
             s.height.ceil() + BAR + BORDER_W,
         )
+    }
+    pub fn refresh_scaled(&mut self) {
+        if let Some(sheet) = &mut self.sheet {
+            sheet.prepare_scaled(self.zoom);
+        }
+    }
+    pub fn set_scale_factor(&mut self, factor: f32) -> Task<Msg> {
+        let factor = factor.max(0.5);
+        if (self.scale_factor - factor).abs() < 0.001 {
+            return Task::none();
+        }
+        self.scale_factor = factor;
+        if self.screen.is_none() {
+            resize_window(self.id, self.window_size())
+        } else {
+            Task::none()
+        }
     }
     pub fn pin(&mut self) -> Task<Msg> {
         let [x, y, w, h] = self.region.unwrap();
@@ -50,28 +110,48 @@ impl Pane {
         self.dimmed = None;
         self.size = Size::new(w as _, h as _);
         self.region = Some([0, 0, w, h]);
+        let sf = self.scale_factor.max(0.5);
+        let win = self.window_size();
         let (id, open) =
             window::open(window::Settings {
+                    #[cfg(target_os = "linux")]
+                    platform_specific: window::settings::PlatformSpecific {
+                        application_id: "scano".into(),
+                        ..Default::default()
+                    },
                     decorations: false,
-                    resizable: false,
+                    transparent: true,
+                    resizable: true,
                     level: window::Level::AlwaysOnTop,
-                    size: self.window_size(),
-                    position: window::Position::Specific(Point::new(x as _,
-                            (y as f32 - BAR).max(0.))),
+                    size: win,
+                    min_size: Some(win),
+                    max_size: Some(win),
+                    position: window::Position::Specific(Point::new(
+                        (x as f32 / sf).round(),
+                        (y as f32 / sf - BAR).round().max(0.),
+                    )),
                     ..Default::default()
                 });
         self.id = id;
         open.discard()
     }
     pub fn zoom(&mut self, delta: f32) -> Task<Msg> {
-        self.zoom = (self.zoom + delta.signum() * 0.1).clamp(0.5, 3.);
-        window::resize(self.id, self.window_size())
+        let prev = self.window_size();
+        let next_zoom = ((self.zoom + delta.signum() * 0.1) * 10.0).round() / 10.0;
+        self.zoom = next_zoom.clamp(0.5, 3.0);
+        self.refresh_scaled();
+        let next = self.window_size();
+        if next == prev {
+            Task::none()
+        } else {
+            resize_window(self.id, next)
+        }
     }
     pub fn pin_view(&self) -> Element<'_, Msg> {
         let is_original = self.sheet.as_ref().is_some_and(Sheet::original);
         let tb = |label: &'static str, action: Action, active: bool| {
             button(text(label).size(12))
-                .padding(Padding::from([5, 8]))
+                .padding(Padding::from([4, 7]))
                 .style(theme::btn_toolbar(active))
                 .on_press(Msg::Do(self.id, action))
         };
@@ -91,6 +171,11 @@ impl Pane {
         .on_press(Msg::Do(self.id, Drag))
         .interaction(mouse::Interaction::Grab);
 
+        let size = self.scaled();
+        let frame_w = self.frame_width();
+        let flush_bottom = frame_w >= MIN_BAR_W;
+        let bar_w = frame_w.max(MIN_BAR_W);
+
         let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
         let bar = container(
             row![
@@ -104,29 +189,30 @@ impl Pane {
                 bar_sep(),
                 tb("关闭", Close, false),
             ]
-            .spacing(4)
+            .spacing(3)
             .height(Fill)
             .align_y(Center),
         )
-        .width(Fill)
+        .width(bar_w)
         .height(BAR)
-        .padding(Padding::from([4, 6]))
-        .style(theme::floating_bar);
+        .padding(Padding::from([3, 6]))
+        .style(pin_bar_style(flush_bottom));
 
-        let size = self.scaled();
-        let framed = container(
-            container(self.canvas().width(size.width).height(size.height))
-                .padding(1)
-                .style(image_frame_style),
+        let framed = container(self.canvas().width(size.width).height(size.height))
+            .width(frame_w)
+            .height(size.height + BORDER_W)
+            .padding(1)
+            .style(image_frame_style);
+
+        container(
+            column![bar, framed]
+                .width(bar_w)
+                .align_x(Center),
         )
         .width(Fill)
-        .center_x(Fill);
-
-        container(column![bar, framed].width(Fill).height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .style(theme::canvas)
-            .into()
+        .height(Fill)
+        .align_x(Center)
+        .into()
     }
 }
 pub fn save(image: &RgbaImage) -> Result<PathBuf, String> {
@@ -146,6 +232,29 @@ mod tests {
     use super::*;
     use scano_core::{layout::cluster_lines_to_paragraphs, model::*};
     use std::sync::Arc;
+
+    #[test]
+    fn window_size_tracks_zoom_and_hidpi() {
+        let img = Arc::new(RgbaImage::new(500, 400));
+        let mut pane = Pane::new(window::Id::unique(), img, false, 0);
+        pane.screen = None;
+        assert_eq!(pane.window_size(), Size::new(502., 400. + BAR + BORDER_W));
+
+        pane.zoom = 0.6;
+        assert_eq!(pane.scaled(), Size::new(300., 240.));
+        assert_eq!(
+            pane.window_size(),
+            Size::new(MIN_BAR_W, 240. + BAR + BORDER_W)
+        );
+
+        let _ = pane.set_scale_factor(2.0);
+        pane.zoom = 1.0;
+        assert_eq!(pane.scaled(), Size::new(250., 200.));
+        assert_eq!(
+            pane.window_size(),
+            Size::new(MIN_BAR_W, 200. + BAR + BORDER_W)
+        );
+    }
 
     #[test]
     fn zoom_limits_and_independent_windows() {

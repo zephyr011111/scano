@@ -10,3 +10,8 @@ version = "0.1.0"
 opt-level = "s"
 lto = "thin"
 strip = true
+
+[patch.crates-io]
+# Handle synchronous `Some(new_size)` from winit's Wayland `request_inner_size`
+# so programmatic window resize (including growing) rebuilds the viewport/surface.
+iced_winit = { path = "patches/iced_winit" }

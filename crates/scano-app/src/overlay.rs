@@ -67,6 +67,7 @@ pub struct Sheet {
     pub doc: Box<Document>,
     original: Handle,
     rendered: Handle,
+    scaled_cache: Option<(bool, u32, u32, Handle)>,
 }
 impl Sheet {
     pub fn new(doc: Box<Document>) -> Self {
@@ -74,6 +75,7 @@ impl Sheet {
         Self {
             original: handle(&s.original_image),
             rendered: handle(&s.rendered_image),
+            scaled_cache: None,
             doc,
         }
     }
@@ -91,6 +93,31 @@ impl Sheet {
             if self.original() {
                 OverlayViewMode::Translated
             } else { OverlayViewMode::Original };
+        self.scaled_cache = None;
+    }
+    pub fn prepare_scaled(&mut self, zoom: f32) {
+        if zoom >= 0.999 {
+            self.scaled_cache = None;
+            return;
+        }
+        let is_orig = self.original();
+        let src = self.image();
+        let w = ((src.width() as f32 * zoom).round() as u32).max(1);
+        let h = ((src.height() as f32 * zoom).round() as u32).max(1);
+        if w >= src.width() && h >= src.height() {
+            self.scaled_cache = None;
+            return;
+        }
+        if let Some((orig, cw, ch, _)) = &self.scaled_cache
+            && *orig == is_orig
+            && *cw == w
+            && *ch == h
+        {
+            return;
+        }
+        let resized =
+            image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::CatmullRom);
+        self.scaled_cache = Some((is_orig, w, h, handle(&resized)));
     }
     pub fn copy(&self, action: Action) -> Option<String> {
         let s = &self.doc.session;
@@ -149,6 +176,7 @@ pub struct Pane {
     pub index: usize,
     pub ocr: bool,
     pub zoom: f32,
+    pub scale_factor: f32,
 }
 impl Pane {
     pub fn new(id: window::Id, img: Arc<RgbaImage>, ocr: bool, index: usize)
@@ -167,6 +195,7 @@ impl Pane {
             index,
             ocr,
             zoom: 1.,
+            scale_factor: 1.,
         }
     }
     pub fn pointer(&mut self, action: Action) -> bool {
@@ -389,15 +418,29 @@ impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
         // images after primitives within a single layer, so isolate clipped images and
         // vector overlays into dedicated renderer layers.
         if let Some(sheet) = &self.0.sheet {
-            let handle = if sheet.original() {
-                &sheet.original
+            let is_orig = sheet.original();
+            let (handle, filter) = if self.0.screen.is_some() {
+                (
+                    if is_orig { &sheet.original } else { &sheet.rendered },
+                    FilterMethod::Nearest,
+                )
+            } else if let Some((orig, _, _, cached)) = &sheet.scaled_cache
+                && *orig == is_orig
+                && self.0.zoom < 0.999
+            {
+                let exact = (self.0.scale_factor - self.0.scale_factor.round()).abs() < 0.001;
+                (
+                    cached,
+                    if exact { FilterMethod::Nearest } else { FilterMethod::Linear },
+                )
             } else {
-                &sheet.rendered
-            };
-            let filter = if self.0.screen.is_some() {
-                FilterMethod::Nearest
-            } else {
-                FilterMethod::Linear
+                let raw = if is_orig { &sheet.original } else { &sheet.rendered };
+                let one_to_one = (self.0.zoom - 1.0).abs() < 0.001
+                    && (self.0.scale_factor - self.0.scale_factor.round()).abs() < 0.001;
+                (
+                    raw,
+                    if one_to_one { FilterMethod::Nearest } else { FilterMethod::Linear },
+                )
             };
             let dst = Rectangle {
                 x: bounds.x + r.x,

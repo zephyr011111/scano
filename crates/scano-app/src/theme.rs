@@ -85,6 +85,20 @@ pub fn app_theme() -> Theme {
     )
 }
 
+pub fn pin_theme() -> Theme {
+    Theme::custom(
+        "ScanoPin",
+        Palette {
+            background: Color::TRANSPARENT,
+            text: TEXT_PRIMARY,
+            primary: ACCENT,
+            success: SUCCESS,
+            warning: WARN,
+            danger: DANGER,
+        },
+    )
+}
+
 // ── Container styles ────────────────────────────────────────────────────────
 pub fn canvas(_: &Theme) -> container::Style {
     container::Style {

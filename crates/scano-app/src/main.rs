@@ -129,7 +129,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(WindowKind::Popup(_)) => "Scano Translate".into(),
             _ => "Scano".into(),
         })
-        .theme(|_: &App, _: window::Id| theme::app_theme())
+        .theme(|app: &App, id: window::Id| match app.windows.get(&id) {
+            Some(WindowKind::Pane(p)) if p.screen.is_none() => theme::pin_theme(),
+            _ => theme::app_theme(),
+        })
         .subscription(|_| events())
         .run()?;
     Ok(())
@@ -163,6 +166,7 @@ enum Msg {
     Done(window::Id, Result<Output, String>),
     Do(window::Id, Action),
     Popup(window::Id, popup::Event),
+    Rescaled(window::Id, f32),
     Closed(window::Id),
 }
 
@@ -253,6 +257,8 @@ fn events() -> Subscription<Msg> {
                             return Some(Msg::Popup(id, popup::Event::Resize(size))),
                         Event::Window(window::Event::Moved(pos)) =>
                             return Some(Msg::Popup(id, popup::Event::Move(pos))),
+                        Event::Window(window::Event::Rescaled(factor)) =>
+                            return Some(Msg::Rescaled(id, factor)),
                         Event::Window(window::Event::Closed) =>
                             return Some(Msg::Closed(id)),
                         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
@@ -440,8 +446,16 @@ impl App {
                             pipeline::process(img, region, ocr, self.cfg.clone(), index),
                             move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
                         );
-                        return Task::batch([open.discard(), task])
+                        let open = open.then(|id| {
+                            window::scale_factor(id).map(move |f| Msg::Rescaled(id, f))
+                        });
+                        return Task::batch([open, task])
                     }
+                }
+            }
+            Msg::Rescaled(id, factor) => {
+                if let Some(WindowKind::Pane(p)) = self.windows.get_mut(&id) {
+                    return p.set_scale_factor(factor);
                 }
             }
             Msg::Closed(id) => { self.windows.remove(&id); }
@@ -504,7 +518,12 @@ impl App {
                     _ => {
                         let Some(sheet) = &mut p.sheet else { return Task::none() };
                         match a {
-                            Compare => sheet.toggle(),
+                            Compare => {
+                                sheet.toggle();
+                                if pinned {
+                                    sheet.prepare_scaled(p.zoom);
+                                }
+                            }
                             ToPopup if !pinned => {
                                 let source = sheet.copy(CopySource);
                                 self.windows.remove(&id);
@@ -513,8 +532,12 @@ impl App {
                             Pin if !pinned => {
                                 let WindowKind::Pane(mut pane) = self.windows.remove(&id).unwrap() else { unreachable!() };
                                 let open = pane.pin();
-                                self.windows.insert(pane.id, WindowKind::Pane(pane));
-                                return Task::batch([open, window::close(id)])
+                                let pid = pane.id;
+                                self.windows.insert(pid, WindowKind::Pane(pane));
+                                let query_scale = open.chain(
+                                    window::scale_factor(pid).map(move |f| Msg::Rescaled(pid, f)),
+                                );
+                                return Task::batch([query_scale, window::close(id)])
                             }
                             Switch if !pinned && !self.cfg.translate_profiles.is_empty()
                                 => {
