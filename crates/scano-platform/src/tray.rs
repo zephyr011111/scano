@@ -110,66 +110,51 @@ pub async fn spawn_tray(tx: UnboundedSender<TrayAction>) -> Result<ksni::Handle<
 
 #[cfg(windows)]
 pub struct WindowsTrayHandle {
+    _icon: tray_icon::TrayIcon,
     _shutdown: tokio::sync::oneshot::Sender<()>,
 }
 
+/// Initializes the Windows tray icon on the caller's thread.
+///
+/// Must be called on the thread running the Win32 message loop (e.g. the
+/// `winit`/`iced` main thread) after `EventLoop` creation; otherwise the
+/// hidden `HWND` owned by `tray-icon` never dispatches click or menu messages.
 #[cfg(windows)]
-const _: fn() = || {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<WindowsTrayHandle>();
-};
-
-#[cfg(windows)]
-pub async fn spawn_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, PlatformError> {
+pub fn init_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, PlatformError> {
     use std::{collections::HashMap, time::Duration};
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem},
     };
 
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let icon = Icon::from_rgba(render_tray_rgba(24), 24, 24)
+        .map_err(|e| PlatformError::Tray(e.to_string()))?;
+    let menu = Menu::new();
+    let mut actions = HashMap::new();
+    for (label, action) in [
+        ("截图翻译", TrayAction::CaptureTranslate),
+        ("截图识字", TrayAction::CaptureOcr),
+        ("切换文本翻译窗口", TrayAction::ToggleTextPopup),
+        ("设置", TrayAction::OpenSettings),
+        ("退出", TrayAction::Quit),
+    ] {
+        let item = MenuItem::new(label, true, None);
+        actions.insert(item.id().clone(), action);
+        menu.append(&item)
+            .map_err(|e| PlatformError::Tray(e.to_string()))?;
+    }
+    let tray_icon = TrayIconBuilder::new()
+        .with_tooltip("Scano")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build()
+        .map_err(|e| PlatformError::Tray(e.to_string()))?;
 
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
         .name("scano-tray".into())
         .spawn(move || {
-            let init = (|| -> Result<(_, HashMap<_, TrayAction>), String> {
-                let icon = Icon::from_rgba(render_tray_rgba(24), 24, 24)
-                    .map_err(|e| e.to_string())?;
-                let menu = Menu::new();
-                let mut actions = HashMap::new();
-                for (label, action) in [
-                    ("截图翻译", TrayAction::CaptureTranslate),
-                    ("截图识字", TrayAction::CaptureOcr),
-                    ("切换文本翻译窗口", TrayAction::ToggleTextPopup),
-                    ("设置", TrayAction::OpenSettings),
-                    ("退出", TrayAction::Quit),
-                ] {
-                    let item = MenuItem::new(label, true, None);
-                    actions.insert(item.id().clone(), action);
-                    menu.append(&item).map_err(|e| e.to_string())?;
-                }
-                let tray_icon = TrayIconBuilder::new()
-                    .with_tooltip("Scano")
-                    .with_icon(icon)
-                    .with_menu(Box::new(menu))
-                    .with_menu_on_left_click(false)
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                Ok((tray_icon, actions))
-            })();
-
-            let (_tray_icon, actions) = match init {
-                Ok(pair) => {
-                    let _ = ready_tx.send(Ok(()));
-                    pair
-                }
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
-                    return;
-                }
-            };
-
             let menu_rx = MenuEvent::receiver();
             let tray_rx = TrayIconEvent::receiver();
             loop {
@@ -204,11 +189,10 @@ pub async fn spawn_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHa
         })
         .map_err(|e| PlatformError::Tray(e.to_string()))?;
 
-    match ready_rx.await {
-        Ok(Ok(())) => Ok(WindowsTrayHandle { _shutdown: shutdown_tx }),
-        Ok(Err(e)) => Err(PlatformError::Tray(e)),
-        Err(e) => Err(PlatformError::Tray(e.to_string())),
-    }
+    Ok(WindowsTrayHandle {
+        _icon: tray_icon,
+        _shutdown: shutdown_tx,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

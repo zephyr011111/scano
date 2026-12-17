@@ -23,7 +23,7 @@ use pipeline::Output;
 use scano_core::{config::AppConfig, ipc::IpcCommand::{self, *}};
 use scano_platform::{
     PlatformError, capture::capture_screen, clipboard::SystemClipboard,
-    ipc::*, tray::{spawn_tray, TrayAction},
+    ipc::*, tray::TrayAction,
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::mpsc;
@@ -33,7 +33,13 @@ fn parse(args: &[String]) -> Result<Option<IpcCommand>, &'static str> {
     let usage = "用法: scano [daemon|capture|ocr|translate|settings|quit]";
     if args.len() > 1 { return Err(usage) }
     Ok(match args.first().map(String::as_str) {
-            None | Some("daemon") => None,
+            None => {
+                #[cfg(windows)]
+                { Some(OpenSettings) }
+                #[cfg(not(windows))]
+                { None }
+            }
+            Some("daemon") => None,
             Some("capture") => Some(CaptureTranslate),
             Some("ocr") => Some(CaptureOcr),
             Some("translate") => Some(ToggleTextPopup),
@@ -94,34 +100,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("IPC: {e}")
             }
         });
-    rt.spawn(async move
-            {
-            let (tray, mut actions) = mpsc::unbounded_channel();
-            let _handle =
-                match spawn_tray(tray).await {
-                    Ok(h) => h,
-                    Err(e) => {
-                        eprintln!("警告：托盘不可用 {e}");
-                        return
-                    }
-                };
-            while let Some(a) = actions.recv().await {
-                let cmd =
-                    match a {
-                        TrayAction::CaptureTranslate => CaptureTranslate,
-                        TrayAction::CaptureOcr => CaptureOcr,
-                        TrayAction::ToggleTextPopup => ToggleTextPopup,
-                        TrayAction::OpenSettings => OpenSettings,
-                        TrayAction::Quit => Quit,
-                    };
-                if tx.send(cmd).is_err() { break }
+    let (tray_tx, mut tray_actions) = mpsc::unbounded_channel();
+    rt.spawn(async move {
+        while let Some(a) = tray_actions.recv().await {
+            let cmd = match a {
+                TrayAction::CaptureTranslate => CaptureTranslate,
+                TrayAction::CaptureOcr => CaptureOcr,
+                TrayAction::ToggleTextPopup => ToggleTextPopup,
+                TrayAction::OpenSettings => OpenSettings,
+                TrayAction::Quit => Quit,
+            };
+            if tx.send(cmd).is_err() {
+                break;
             }
+        }
+    });
+    #[cfg(not(windows))]
+    {
+        let tray_tx = tray_tx.clone();
+        rt.spawn(async move {
+            let _handle = match scano_platform::tray::spawn_tray(tray_tx).await {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("警告：托盘不可用 {e}");
+                    return;
+                }
+            };
+            std::future::pending::<()>().await;
         });
+    }
     rt.spawn(async {
         pipeline::warmup_network().await;
     });
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
-    iced::daemon(move || boot(rx.clone()), App::update, App::view)
+    iced::daemon(
+        move || boot(rx.clone(), tray_tx.clone()),
+        App::update,
+        App::view,
+    )
         .default_font(system_ui_font())
         .antialiasing(true)
         .title(|app: &App, id: window::Id| match app.windows.get(&id) {
@@ -290,10 +306,14 @@ struct App {
     clipboard: Option<SystemClipboard>,
     cfg: Arc<AppConfig>,
     capturing: bool,
+    #[cfg(windows)]
+    _tray: Option<scano_platform::tray::WindowsTrayHandle>,
 }
 
-fn boot(rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>)
-    -> (App, Task<Msg>) {
+fn boot(
+    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>,
+    #[allow(unused_variables)] tray_tx: mpsc::UnboundedSender<TrayAction>,
+) -> (App, Task<Msg>) {
     std::thread::spawn(pipeline::warmup);
     let cfg =
         AppConfig::default_path().and_then(AppConfig::load).unwrap_or_else(|e|
@@ -308,6 +328,10 @@ fn boot(rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>)
             |rx|
                 async move
                     { let c = rx.lock().await.recv().await?; Some((c, rx)) });
+    #[cfg(windows)]
+    let _tray = scano_platform::tray::init_tray(tray_tx)
+        .inspect_err(|e| eprintln!("警告：托盘不可用 {e}"))
+        .ok();
     (App {
             windows: HashMap::new(),
             geometry: Default::default(),
@@ -315,6 +339,8 @@ fn boot(rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>)
                         eprintln!("{e}")).ok(),
             cfg: Arc::new(cfg),
             capturing: false,
+            #[cfg(windows)]
+            _tray,
         }, Task::run(commands, Msg::Command))
 }
 
@@ -585,7 +611,10 @@ mod tests {
     use super::*;
     #[test]
     fn commands() {
-        assert_eq!(parse(&[]),Ok(None));
+        #[cfg(windows)]
+        assert_eq!(parse(&[]), Ok(Some(OpenSettings)));
+        #[cfg(not(windows))]
+        assert_eq!(parse(&[]), Ok(None));
         assert_eq!(parse(&["daemon".into()]),Ok(None));
         for (s, c) in
             [("capture", CaptureTranslate), ("ocr", CaptureOcr),
