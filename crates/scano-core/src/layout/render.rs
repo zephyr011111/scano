@@ -150,11 +150,11 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
         extras.push(extra);
     }
 
-    // Normalize fitted_font_size across peer multi-line paragraphs with similar orig_font_size (<= 20%).
+    // Normalize fitted_font_size across all peer paragraphs with similar orig_font_size (<= 20%).
     let mut peer_indices: Vec<usize> = paragraphs
         .iter()
         .enumerate()
-        .filter(|(i, p)| buffers[*i].is_some() && p.source_lines.len() >= 2)
+        .filter(|(i, _)| buffers[*i].is_some())
         .map(|(i, _)| i)
         .collect();
     peer_indices.sort_by(|&a, &b| {

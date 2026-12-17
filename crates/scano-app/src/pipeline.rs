@@ -1,10 +1,13 @@
 use cosmic_text::{FontSystem, SwashCache};
-use image::RgbaImage;
+use image::{
+    ColorType, ImageEncoder, RgbaImage,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use scano_core::{config::*, layout::*, model::*};
 use scano_ocr::{OcrEngine, OcrRouter, YoudaoFreeOcrClient};
 use scano_platform::secrets::SystemSecretStore;
 use scano_translate::*;
-use std::{io::Cursor, sync::{Arc, OnceLock}};
+use std::{io::Cursor, sync::{Arc, Mutex, OnceLock}};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const TARGET: &str = "zh-CHS";
@@ -36,7 +39,12 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                                 let img =
                                     image::imageops::crop_imm(&*screen, x, y, w, h).to_image();
                                 let mut buf = Cursor::new(Vec::new());
-                                img.write_to(&mut buf, image::ImageFormat::Png)?;
+                                PngEncoder::new_with_quality(
+                                    &mut buf,
+                                    CompressionType::Fast,
+                                    FilterType::NoFilter,
+                                )
+                                .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())?;
                                 Ok((Arc::new(img), buf.into_inner()))
                             }).await??;
     let mut router = OcrRouter::default();
@@ -153,10 +161,45 @@ fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
         .clone()
 }
 
+fn cached_youdao_ocr() -> Result<Arc<dyn OcrEngine>, Error> {
+    static CLIENT: OnceLock<Arc<YoudaoFreeOcrClient>> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = Arc::new(YoudaoFreeOcrClient::new(IMAGE_TRANSLATE_SECRET.into())?);
+    let _ = CLIENT.set(c.clone());
+    Ok(c)
+}
+
+fn cached_google() -> Result<Arc<dyn Translator>, Error> {
+    static CLIENT: OnceLock<Arc<GoogleFreeTranslator>> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = Arc::new(GoogleFreeTranslator::new()?);
+    let _ = CLIENT.set(c.clone());
+    Ok(c)
+}
+
+fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
+    static CLIENT: OnceLock<Arc<BingFreeTranslator>> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = Arc::new(BingFreeTranslator::new()?);
+    let _ = CLIENT.set(c.clone());
+    Ok(c)
+}
+
+fn font_cache() -> &'static Mutex<(FontSystem, SwashCache)> {
+    static FONTS: OnceLock<Mutex<(FontSystem, SwashCache)>> = OnceLock::new();
+    FONTS.get_or_init(|| Mutex::new((FontSystem::new(), SwashCache::new())))
+}
+
 fn ocr_engine(p: &OcrProfile) -> Result<Arc<dyn OcrEngine>, Error> {
     use OcrProviderKind::*;
     if p.provider == YoudaoFree {
-        return Ok(Arc::new(YoudaoFreeOcrClient::new(IMAGE_TRANSLATE_SECRET.into())?))
+        return cached_youdao_ocr();
     }
     if p.provider == LocalOar {
         return Ok(local_ocr_engine())
@@ -181,6 +224,11 @@ pub fn secret(p: &TranslateProfile) -> std::io::Result<Option<String>> {
 }
 
 pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error> {
+    match p.provider {
+        TranslateProviderKind::GoogleFree => return cached_google(),
+        TranslateProviderKind::BingFree => return cached_bing(),
+        _ => {}
+    }
     let secret = secret(p)?;
     let (profile,prompt) = crate::settings::split_prompt(p);
     let engine = scano_translate::build_translator(&profile,secret.as_deref())
@@ -235,9 +283,10 @@ pub async fn translate(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
         let s = &mut doc.session;
         s.selection = None;
         s.view_mode = OverlayViewMode::Translated;
+        let mut guard = font_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut fonts, ref mut cache) = *guard;
         s.rendered_image = Arc::new(layout_and_rasterize(
-            &s.inpainted_image, &mut s.paragraphs,
-            &mut FontSystem::new(), &mut SwashCache::new(),
+            &s.inpainted_image, &mut s.paragraphs, fonts, cache,
         ));
         Output::Image(Box::new(doc))
     }).await?)
