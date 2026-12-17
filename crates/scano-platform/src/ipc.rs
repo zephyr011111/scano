@@ -6,6 +6,9 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
+#[cfg(windows)]
+pub use windows::*;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -152,10 +155,162 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::{
+        fs,
+        io::ErrorKind,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    pub fn default_socket_path() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("Scano").join("scano.ipc"))
+            .unwrap_or_else(|| std::env::temp_dir().join("scano.ipc"))
+    }
+
+    fn generate_token() -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{nanos:x}-{pid:x}-{seq:x}")
+    }
+
+    fn parse_record(content: &str) -> Option<(u16, &str)> {
+        let (port_str, token) = content.trim().split_once(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        if token.is_empty() {
+            return None;
+        }
+        Some((port, token))
+    }
+
+    pub struct IpcServer {
+        listener: TcpListener,
+        path: PathBuf,
+        token: String,
+        record: String,
+    }
+
+    impl Drop for IpcServer {
+        fn drop(&mut self) {
+            if fs::read_to_string(&self.path).ok().as_deref() == Some(self.record.as_str()) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    impl IpcServer {
+        pub async fn bind(path: impl AsRef<Path>) -> Result<Self, PlatformError> {
+            let path = std::path::absolute(path)?;
+            if let Ok(content) = fs::read_to_string(&path)
+                && let Some((old_port, _)) = parse_record(&content)
+                && matches!(
+                    timeout(Duration::from_secs(1), TcpStream::connect(("127.0.0.1", old_port))).await,
+                    Ok(Ok(_))
+                )
+            {
+                return Err(PlatformError::AlreadyRunning);
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let port = listener.local_addr()?.port();
+            let token = generate_token();
+            let record = format!("{port}:{token}");
+            fs::write(&path, &record)?;
+            Ok(Self { listener, path, token, record })
+        }
+
+        pub async fn accept_loop(self, tx: UnboundedSender<IpcCommand>) -> Result<(), PlatformError> {
+            loop {
+                let (stream, _) = tokio::select! {
+                    _ = tx.closed() => return Ok(()),
+                    result = self.listener.accept() => result?,
+                };
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.take(2048));
+                if matches!(timeout(Duration::from_secs(1), reader.read_line(&mut line)).await, Ok(Ok(_)))
+                    && line.ends_with('\n')
+                    && let Some((tok, json)) = line.split_once(' ')
+                    && tok == self.token
+                    && let Ok(command) = IpcCommand::from_json_line(json)
+                    && tx.send(command).is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    pub async fn send_command(path: impl AsRef<Path>, cmd: &IpcCommand) -> Result<(), PlatformError> {
+        let content = fs::read_to_string(path)?;
+        let (port, token) = parse_record(&content)
+            .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidData, "invalid ipc record"))?;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let payload = format!("{token} {}", cmd.to_json_line()?);
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await?;
+        Ok(stream.shutdown().await?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn commands_and_single_instance() {
+            use IpcCommand::*;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("Scano").join("scano.ipc");
+            let server = IpcServer::bind(&path).await.unwrap();
+            assert!(matches!(IpcServer::bind(&path).await, Err(PlatformError::AlreadyRunning)));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(server.accept_loop(tx));
+            for cmd in [CaptureTranslate, CaptureOcr, ToggleTextPopup, OpenSettings, Quit] {
+                send_command(&path, &cmd).await.unwrap();
+                assert_eq!(timeout(Duration::from_secs(2), rx.recv()).await.unwrap(), Some(cmd));
+            }
+            drop(rx);
+            timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+            assert!(!path.exists());
+        }
+
+        #[tokio::test]
+        async fn replaces_stale_record_and_preserves_foreign_on_drop() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scano.ipc");
+            let temp_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let stale_port = temp_listener.local_addr().unwrap().port();
+            drop(temp_listener);
+            fs::write(&path, format!("{stale_port}:stale-token")).unwrap();
+            let server = IpcServer::bind(&path).await.unwrap();
+            fs::write(&path, "other").unwrap();
+            drop(server);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub struct IpcServer;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl IpcServer {
     pub async fn bind(_: impl AsRef<Path>) -> Result<Self, PlatformError> {
         Err(PlatformError::Unsupported)
@@ -165,7 +320,7 @@ impl IpcServer {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub async fn send_command(_: impl AsRef<Path>, _: &IpcCommand) -> Result<(), PlatformError> {
     Err(PlatformError::Unsupported)
 }

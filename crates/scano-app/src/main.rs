@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod settings;
 mod overlay;
 mod pin;
@@ -46,9 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let path = default_socket_path();
-    #[cfg(not(target_os="linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let path = std::path::PathBuf::from("scano.sock");
     if let Some(c) = cmd {
         match rt.block_on(send_command(&path, &c)) {
