@@ -418,14 +418,17 @@ impl PopupState {
 
         let input_card = container(
             column![
-                text_editor(&self.editor)
-                    .id("popup-input")
-                    .height(104)
-                    .size(14)
-                    .padding(Padding::from([2, 2]))
-                    .placeholder("输入或粘贴文本，停顿后自动翻译")
-                    .style(editor_style)
-                    .on_action(Edit),
+                scrollable(
+                    text_editor(&self.editor)
+                        .id("popup-input")
+                        .size(14)
+                        .padding(Padding::from([2, 2]))
+                        .placeholder("输入或粘贴文本，停顿后自动翻译")
+                        .style(editor_style)
+                        .on_action(Edit),
+                )
+                .width(Fill)
+                .height(112),
                 h_divider(),
                 input_footer,
             ]
