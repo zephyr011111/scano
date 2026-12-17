@@ -68,7 +68,6 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
         .with_intra_threads(physical)
         .with_inter_threads(1)
         .with_parallel_execution(false)
-        .with_optimization_level(oar_ocr::core::config::OrtGraphOptimizationLevel::All)
         .with_memory_pattern(true);
     if has_cuda_provider(dir) {
         ort_cfg.arena_shrinkage = Some(true);
