@@ -211,6 +211,61 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
     }).collect()
 }
 
+pub fn paragraph_from_region(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Option<ParagraphBlock> {
+    lines.retain_mut(|line| {
+        let r = &mut line.bbox;
+        if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        r.w = r.right().min(img.width() as f32) - r.x.max(0.);
+        r.h = r.bottom().min(img.height() as f32) - r.y.max(0.);
+        r.x = r.x.max(0.);
+        r.y = r.y.max(0.);
+        r.w >= 1. && r.h >= 1. && !line.text.trim().is_empty()
+    });
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    let bbox = lines
+        .iter()
+        .map(|l| l.bbox)
+        .reduce(|a, b| {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            RectF {
+                x,
+                y,
+                w: a.right().max(b.right()) - x,
+                h: a.bottom().max(b.bottom()) - y,
+            }
+        })?;
+    let mut heights: Vec<_> = lines.iter().map(|l| l.bbox.h).collect();
+    heights.sort_by(f32::total_cmp);
+    let n = heights.len();
+    let median_h = (heights[n / 2] + heights[(n - 1) / 2]) * 0.5;
+    let orig_font_size = median_h * 0.68;
+    let align = detect_alignment(&lines, median_h);
+    Some(ParagraphBlock {
+        id: 0,
+        source_bbox: bbox,
+        render_bbox: bbox,
+        source_text: lines
+            .iter()
+            .map(|l| l.text.trim())
+            .collect::<Vec<_>>()
+            .join(" "),
+        source_lines: lines,
+        translated_text: String::new(),
+        glyph_hitboxes: vec![],
+        style: ParagraphStyle {
+            align,
+            orig_font_size,
+            ..Default::default()
+        },
+    })
+}
+
 pub fn paragraphs_from_regions(
     regions: &[(RectF, Vec<OcrLine>)],
     img: &RgbaImage,

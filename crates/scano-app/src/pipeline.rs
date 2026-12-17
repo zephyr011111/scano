@@ -181,23 +181,24 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
             let mut paragraphs = Vec::new();
             let mut integrated = Vec::new();
             for region in &out.regions {
-                let mut sub = cluster_lines_to_paragraphs(region.lines.clone(), &original);
-                if sub.is_empty() {
+                let region_tr = region
+                    .translated_text
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                if region_tr.is_some() {
+                    if let Some(mut p) = paragraph_from_region(region.lines.clone(), &original) {
+                        p.id = paragraphs.len() as u32;
+                        paragraphs.push(p);
+                        integrated.push(region_tr);
+                    }
                     continue;
                 }
-                let region_tr = if sub.len() == 1 {
-                    region
-                        .translated_text
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                } else {
-                    None
-                };
+                let mut sub = cluster_lines_to_paragraphs(region.lines.clone(), &original);
                 for mut p in sub.drain(..) {
                     p.id = paragraphs.len() as u32;
                     paragraphs.push(p);
-                    integrated.push(region_tr.clone());
+                    integrated.push(None);
                 }
             }
             (paragraphs, integrated)
