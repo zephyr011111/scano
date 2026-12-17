@@ -2,7 +2,8 @@ use crate::theme;
 use iced::{
     Center, Element, Fill, Font, Padding, Task,
     widget::{
-        button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
+        Space, button, checkbox, column, container, pick_list, row, rule, scrollable, text,
+        text_input,
     },
 };
 use scano_core::{config::*, history::HistoryStore};
@@ -23,10 +24,31 @@ const PAGE_SUBTITLES: [&str; 7] = [
     "检索与清理浮窗翻译历史记录",
     "版本信息、技术栈与本地运行目录",
 ];
-const TRANS: [T; 11] =
-    [T::GoogleFree, T::BingFree, T::YoudaoFree, T::OpenAiCompat, T::DeepL,
-            T::YoudaoCloud, T::Baidu, T::Tencent, T::Aliyun, T::LocalLlama,
-            T::LocalNmt];
+const TRANS: [T; 16] = [
+    T::BilibiliFree,
+    T::MicrosoftFree,
+    T::BingFree,
+    T::GoogleFree,
+    T::YoudaoFree,
+    T::TransmartFree,
+    T::IcibaFree,
+    T::YandexFree,
+    T::OpenAiCompat,
+    T::DeepL,
+    T::YoudaoCloud,
+    T::Baidu,
+    T::Tencent,
+    T::Aliyun,
+    T::LocalLlama,
+    T::LocalNmt,
+];
+const QUICK_FREE: [(&str, &str, T); 5] = [
+    ("+ 哔哩哔哩翻译", "bilibili", T::BilibiliFree),
+    ("+ 微软免 Key", "microsoft", T::MicrosoftFree),
+    ("+ 腾讯交互翻译", "transmart", T::TransmartFree),
+    ("+ 金山词霸", "iciba", T::IcibaFree),
+    ("+ Yandex", "yandex", T::YandexFree),
+];
 const OCR: [O; 5] =
     [O::YoudaoFree, O::YoudaoCloud, O::Baidu, O::Tencent, O::LocalOar];
 
@@ -57,6 +79,7 @@ pub enum Event {
     AddLocalOcr,
     AddLocalOllama,
     AddManagedLlama,
+    AddQuickFree(&'static str, T),
 }
 #[derive(Clone,Copy,Debug)]
 pub enum Op { Up, Down, Default, Popup, Delete, Edit, Probe, }
@@ -110,6 +133,11 @@ fn data() -> PathBuf {
 fn backup() -> PathBuf { home().join("scano-export.toml") }
 fn provider_label(kind: &str) -> &str {
     match kind {
+        "BilibiliFree" => "哔哩哔哩翻译 (Index-Translate)",
+        "MicrosoftFree" => "微软翻译 (免 Key)",
+        "TransmartFree" => "腾讯交互翻译 (免 Key)",
+        "IcibaFree" => "金山词霸 (免 Key)",
+        "YandexFree" => "Yandex 翻译 (免 Key)",
         "YoudaoFree" => "有道免 Key",
         "YoudaoCloud" => "有道智云",
         "Baidu" => "百度",
@@ -123,6 +151,15 @@ fn provider_label(kind: &str) -> &str {
         "LocalLlama" => "本地大模型 (Ollama / llama.cpp)",
         "LocalNmt" => "本地轻量翻译 (NMT)",
         other => other,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderOption(String);
+
+impl std::fmt::Display for ProviderOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(provider_label(&self.0))
     }
 }
 
@@ -409,6 +446,22 @@ impl SettingsState {
                     save = true;
                 }
             }
+            AddQuickFree(id, kind) => {
+                let kind_name = format!("{kind:?}");
+                let label = provider_label(&kind_name);
+                if c.translate_profiles
+                    .iter()
+                    .any(|p| p.id == id || p.provider == kind)
+                {
+                    self.status = format!("{label} 已添加");
+                } else {
+                    c.translate_profiles.push(Profile::new(id, kind));
+                    if c.screenshot_default_id.is_empty() {
+                        c.screenshot_default_id = id.into();
+                    }
+                    save = true;
+                }
+            }
             Search(s) => self.query = s,
             Clear => {
                 HistoryStore::default().save(HistoryStore::default_history_path()?)?;
@@ -536,7 +589,7 @@ impl SettingsState {
                 .padding(Padding::from([2, 8]))
                 .style(style)
         };
-        let h_divider = || container(text("")).width(Fill).height(1).style(theme::divider);
+        let h_divider = || rule::horizontal(1).style(theme::rule_divider);
 
         let mut nav_items = column![].spacing(4).width(Fill);
         for (i, label) in PAGES.iter().enumerate() {
@@ -568,10 +621,10 @@ impl SettingsState {
         .padding(Padding::from([20, 12]))
         .style(theme::sidebar);
 
-        let v_divider = container(text("")).width(1).height(Fill).style(theme::divider);
+        let v_divider = rule::vertical(1).style(theme::rule_divider);
 
         let path = AppConfig::default_path().unwrap_or_default();
-        let mut body = column![].spacing(12).padding(Padding {
+        let mut body = column![].spacing(12).width(Fill).padding(Padding {
             top: 0.0,
             right: 8.0,
             bottom: 8.0,
@@ -746,6 +799,29 @@ impl SettingsState {
             }
             2 | 3 => {
                 let ocr = self.page == 3;
+                if !ocr {
+                    let mut quick_row = row![].spacing(6);
+                    for &(btn_label, id, kind) in &QUICK_FREE {
+                        quick_row = quick_row.push(
+                            button(text(btn_label).size(12))
+                                .padding(Padding::from([5, 10]))
+                                .style(theme::btn_secondary)
+                                .on_press(AddQuickFree(id, kind)),
+                        );
+                    }
+                    body = body.push(card_wrap(
+                        column![
+                            text("一键添加免 Key 热门源")
+                                .size(13)
+                                .color(theme::TEXT_SECONDARY),
+                            quick_row.wrap(),
+                        ]
+                        .spacing(8)
+                        .width(Fill)
+                        .into(),
+                    ));
+                }
+
                 let items: Vec<_> = if ocr {
                     c.ocr_profiles
                         .iter()
@@ -781,28 +857,33 @@ impl SettingsState {
                     .size(12)
                     .color(theme::TEXT_MUTED),
                 ]
-                .spacing(10);
+                .spacing(10)
+                .width(Fill);
 
                 for (i, (name, kind, default)) in items.into_iter().enumerate() {
-                    let mut title_row = row![
+                    let mut row1 = row![
                         text(name.as_str()).size(14).color(theme::TEXT_PRIMARY),
-                        badge(provider_label(&kind).to_string(), theme::badge_neutral),
+                        text(provider_label(&kind).to_string())
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
                     ]
-                    .spacing(6)
+                    .spacing(8)
                     .align_y(Center)
                     .width(Fill);
                     if default {
-                        title_row = title_row.push(badge("默认".into(), theme::badge_accent));
+                        row1 = row1.push(badge("默认".into(), theme::badge_accent));
+                    }
+                    row1 = row1.push(Space::new().width(Fill));
+                    if !ocr {
+                        row1 = row1.push(
+                            button(text("连通测试").size(12))
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::btn_secondary)
+                                .on_press(Action(i, Op::Probe)),
+                        );
                     }
 
-                    let default_btn_label = if default {
-                        "已默认"
-                    } else if ocr {
-                        "设默认"
-                    } else {
-                        "设为默认"
-                    };
-
+                    let default_btn_label = if default { "已默认" } else { "设默认" };
                     let actions = row![
                         button(text("上移").size(12))
                             .padding(Padding::from([4, 8]))
@@ -813,43 +894,35 @@ impl SettingsState {
                             .style(theme::btn_ghost)
                             .on_press(Action(i, Op::Down)),
                         button(text(default_btn_label).size(12))
-                            .padding(Padding::from([4, 10]))
+                            .padding(Padding::from([4, 8]))
                             .style(theme::btn_secondary)
                             .on_press_maybe((!default).then_some(Action(i, Op::Default))),
                         button(text("编辑").size(12))
-                            .padding(Padding::from([4, 10]))
+                            .padding(Padding::from([4, 8]))
                             .style(theme::btn_secondary)
                             .on_press(Action(i, Op::Edit)),
                         button(text("删除").size(12))
-                            .padding(Padding::from([4, 10]))
+                            .padding(Padding::from([4, 8]))
                             .style(theme::btn_danger)
                             .on_press(Action(i, Op::Delete)),
                     ]
                     .spacing(4)
                     .align_y(Center);
 
-                    let mut item_col = column![row![title_row, actions].spacing(8).align_y(Center)]
-                        .spacing(8);
-
+                    let mut row2 = row![].spacing(8).align_y(Center).width(Fill);
                     if !ocr {
-                        item_col = item_col.push(
-                            row![
-                                checkbox(c.popup_enabled_ids.contains(name))
-                                    .label("浮窗并排源")
-                                    .size(16)
-                                    .text_size(13)
-                                    .style(theme::checkbox)
-                                    .on_toggle(move |_| Action(i, Op::Popup)),
-                                container(text("")).width(Fill),
-                                button(text("连通测试").size(12))
-                                    .padding(Padding::from([4, 10]))
-                                    .style(theme::btn_secondary)
-                                    .on_press(Action(i, Op::Probe)),
-                            ]
-                            .spacing(12)
-                            .align_y(Center),
+                        row2 = row2.push(
+                            checkbox(c.popup_enabled_ids.contains(name))
+                                .label("浮窗并排源")
+                                .size(16)
+                                .text_size(12)
+                                .style(theme::checkbox)
+                                .on_toggle(move |_| Action(i, Op::Popup)),
                         );
                     }
+                    row2 = row2.push(Space::new().width(Fill)).push(actions);
+
+                    let item_col = column![row1, row2].spacing(8).width(Fill);
 
                     list_col = list_col.push(
                         container(item_col)
@@ -860,11 +933,18 @@ impl SettingsState {
                 }
 
                 let f = &self.form;
-                let kinds: Vec<String> = if ocr {
-                    OCR.iter().map(|k| format!("{k:?}")).collect()
+                let kinds: Vec<ProviderOption> = if ocr {
+                    OCR.iter()
+                        .map(|k| ProviderOption(format!("{k:?}")))
+                        .collect()
                 } else {
-                    TRANS.iter().map(|k| format!("{k:?}")).collect()
+                    TRANS
+                        .iter()
+                        .map(|k| ProviderOption(format!("{k:?}")))
+                        .collect()
                 };
+                let selected_kind =
+                    (!f.kind.is_empty()).then(|| ProviderOption(f.kind.clone()));
 
                 let mut form_col = column![
                     row![
@@ -888,16 +968,22 @@ impl SettingsState {
                             .padding(Padding::from([7, 10]))
                             .on_input(|s| Input(Field::Name, s))
                             .width(Fill),
-                        pick_list(kinds, Some(f.kind.clone()), Provider)
+                        pick_list(kinds, selected_kind, |opt| Provider(opt.0))
                             .style(theme::pick_list)
                             .padding(Padding::from([7, 10]))
-                            .width(210),
+                            .width(240),
                     ]
                     .spacing(8),
                 ]
-                .spacing(10);
+                .spacing(10)
+                .width(Fill);
 
                 if !ocr {
+                    let model_placeholder = if f.kind == "BilibiliFree" {
+                        "Model（可选，默认 Index-Translate-35B-A3B，可填 index-mt-9b / index-mt-2b）"
+                    } else {
+                        "Model（可选 / OpenAI 必填）"
+                    };
                     form_col = form_col
                         .push(
                             row![
@@ -906,7 +992,7 @@ impl SettingsState {
                                     .padding(Padding::from([7, 10]))
                                     .on_input(|s| Input(Field::Url, s))
                                     .width(Fill),
-                                text_input("Model（可选 / OpenAI 必填）", &f.model)
+                                text_input(model_placeholder, &f.model)
                                     .style(theme::input)
                                     .padding(Padding::from([7, 10]))
                                     .on_input(|s| Input(Field::Model, s))
@@ -1275,7 +1361,7 @@ impl SettingsState {
         ]
         .spacing(4);
 
-        let mut main_col = column![header, scrollable(body).height(Fill)]
+        let mut main_col = column![header, scrollable(body).width(Fill).height(Fill)]
             .spacing(16)
             .width(Fill)
             .height(Fill);
@@ -1456,6 +1542,88 @@ mod tests {
         assert_eq!(managed.provider, T::LocalLlama);
         assert_eq!(managed.endpoint.as_deref(), Some("managed"));
         assert_eq!(managed.model.as_deref(), Some("qwen2.5-3b-q4.gguf"));
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn quick_add_free_providers_and_chinese_labels() {
+        assert_eq!(TRANS.len(), 16);
+        assert_eq!(
+            ProviderOption("BilibiliFree".into()).to_string(),
+            "哔哩哔哩翻译 (Index-Translate)"
+        );
+        assert_eq!(
+            ProviderOption("MicrosoftFree".into()).to_string(),
+            "微软翻译 (免 Key)"
+        );
+        assert_eq!(
+            ProviderOption("TransmartFree".into()).to_string(),
+            "腾讯交互翻译 (免 Key)"
+        );
+        assert_eq!(
+            ProviderOption("IcibaFree".into()).to_string(),
+            "金山词霸 (免 Key)"
+        );
+        assert_eq!(
+            ProviderOption("YandexFree".into()).to_string(),
+            "Yandex 翻译 (免 Key)"
+        );
+
+        let mut cfg = Arc::new(AppConfig::default());
+        let mut s = SettingsState::new(&cfg);
+        let mut keys = Keys::default();
+        let path = std::env::temp_dir().join(format!(
+            "scano-quick-free-{}.toml",
+            std::process::id()
+        ));
+
+        for &(_, id, kind) in &QUICK_FREE {
+            let _ = s
+                .apply(AddQuickFree(id, kind), &mut cfg, Ok(path.clone()), &mut keys)
+                .unwrap();
+            assert!(cfg
+                .translate_profiles
+                .iter()
+                .any(|p| p.id == id && p.provider == kind));
+        }
+        let count = cfg.translate_profiles.len();
+        let _ = s
+            .apply(
+                AddQuickFree("bilibili", T::BilibiliFree),
+                &mut cfg,
+                Ok(path.clone()),
+                &mut keys,
+            )
+            .unwrap();
+        assert_eq!(cfg.translate_profiles.len(), count);
+        assert!(s.status.contains("已添加"));
+
+        // BilibiliFree allows optional model and requires no API key.
+        let mut list = cfg.translate_profiles.clone();
+        let mut default = cfg.screenshot_default_id.clone();
+        let form = Form {
+            name: "bili-9b".into(),
+            kind: "BilibiliFree".into(),
+            model: "index-mt-9b".into(),
+            ..Default::default()
+        };
+        upsert(&mut list, &mut default, &TRANS, &form, "translate", &mut keys).unwrap();
+        let bili = list.iter().find(|p| p.id == "bili-9b").unwrap();
+        assert_eq!(bili.provider, T::BilibiliFree);
+        assert_eq!(bili.model.as_deref(), Some("index-mt-9b"));
+        assert!(keys.0.is_empty());
+
+        for kind in [
+            T::BilibiliFree,
+            T::MicrosoftFree,
+            T::TransmartFree,
+            T::IcibaFree,
+            T::YandexFree,
+        ] {
+            let profile = TranslateProfile::new("test-free", kind);
+            assert_eq!(crate::pipeline::secret(&profile).unwrap(), None);
+        }
 
         let _ = fs::remove_file(path);
     }

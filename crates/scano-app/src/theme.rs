@@ -3,7 +3,7 @@
 use iced::{
     Background, Border, Color, Shadow, Theme, Vector,
     theme::Palette,
-    widget::{button, checkbox as cb, container, pick_list as pl, text_input},
+    widget::{button, checkbox as cb, container, pick_list as pl, rule, text_input},
 };
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -211,6 +211,15 @@ pub fn divider(_: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BORDER)),
         ..Default::default()
+    }
+}
+
+pub fn rule_divider(_: &Theme) -> rule::Style {
+    rule::Style {
+        color: BORDER,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
     }
 }
 

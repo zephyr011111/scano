@@ -11,8 +11,10 @@ use std::{sync::Arc,time::Duration};
 
 mod bing;
 mod dict;
+mod extra;
 pub use bing::BingFreeTranslator;
 pub use dict::{DictEntry, YoudaoDictClient};
+pub use extra::*;
 
 #[derive(Debug,thiserror::Error)]
 pub enum TranslateError {

@@ -1,0 +1,607 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use hmac::{Hmac, Mac};
+use md5::{Digest, Md5};
+use sha2::Sha256;
+use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
+use time::{Month, OffsetDateTime, Weekday};
+
+const BILIBILI_DEFAULT_BASE_URL: &str = "https://index-translate.bilibili.com/v1";
+const BILIBILI_DEFAULT_MODEL: &str = "Index-Translate-35B-A3B";
+const BILIBILI_SYSTEM_PROMPT: &str =
+    "You are a professional translator. Output only the translation directly without any explanation or thinking process.";
+
+const MS_SECRET_B64: &str =
+    "oik6PdDdMnOXemTbwvMn9de/h9lFnfBaCWbGMMZqqoSaQaqUOqjVGm5NqsmjcBI1x+sS9ugjB55HEJWRiFXYFw==";
+const TRANSMART_ENDPOINT: &str = "https://transmart.qq.com/api/imt";
+const ICIBA_ENDPOINT: &str = "https://ifanyi.iciba.com/index.php";
+const YANDEX_ENDPOINT: &str = "https://translate.yandex.net/api/v1/tr.json/translate";
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn format_rfc1123(dt: OffsetDateTime) -> String {
+    let wd = match dt.weekday() {
+        Weekday::Monday => "Mon",
+        Weekday::Tuesday => "Tue",
+        Weekday::Wednesday => "Wed",
+        Weekday::Thursday => "Thu",
+        Weekday::Friday => "Fri",
+        Weekday::Saturday => "Sat",
+        Weekday::Sunday => "Sun",
+    };
+    let mon = match dt.month() {
+        Month::January => "Jan",
+        Month::February => "Feb",
+        Month::March => "Mar",
+        Month::April => "Apr",
+        Month::May => "May",
+        Month::June => "Jun",
+        Month::July => "Jul",
+        Month::August => "Aug",
+        Month::September => "Sep",
+        Month::October => "Oct",
+        Month::November => "Nov",
+        Month::December => "Dec",
+    };
+    format!(
+        "{wd}, {:02} {mon} {:04} {:02}:{:02}:{:02} GMT",
+        dt.day(),
+        dt.year(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
+}
+
+fn non_empty_indices(texts: &[String]) -> Vec<usize> {
+    texts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (!s.trim().is_empty()).then_some(i))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bilibili Index-Translate (OpenAI-compatible free public API)
+// ---------------------------------------------------------------------------
+
+pub struct BilibiliFreeTranslator {
+    inner: OpenAiCompatTranslator,
+}
+
+impl BilibiliFreeTranslator {
+    pub fn new(endpoint: Option<&str>, model: Option<&str>) -> Result<Self, TranslateError> {
+        let base_url = endpoint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(BILIBILI_DEFAULT_BASE_URL);
+        let model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(BILIBILI_DEFAULT_MODEL)
+            .to_owned();
+        let inner = OpenAiCompatTranslator::new(
+            base_url,
+            "not-needed".to_owned(),
+            model,
+            BILIBILI_SYSTEM_PROMPT.to_owned(),
+        )?;
+        Ok(Self { inner })
+    }
+}
+
+#[async_trait]
+impl Translator for BilibiliFreeTranslator {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = self.inner.translate(r).await?;
+        out.provider_id = "bilibili".into();
+        out.provider_name = "哔哩哔哩翻译".into();
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Microsoft Translator (Android App HMAC-SHA256, native batch)
+// ---------------------------------------------------------------------------
+
+pub fn sign_microsoft(endpoint_url: &str, date_rfc1123: &str, uuid_hex: &str) -> String {
+    let key = STANDARD
+        .decode(MS_SECRET_B64)
+        .expect("static base64 key is valid");
+    let stripped = endpoint_url
+        .strip_prefix("https://")
+        .unwrap_or(endpoint_url);
+    let encoded_url = url_encode(stripped);
+    let payload =
+        format!("MSTranslatorAndroidApp{encoded_url}{date_rfc1123}{uuid_hex}").to_ascii_lowercase();
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts any key length");
+    mac.update(payload.as_bytes());
+    let sig = STANDARD.encode(mac.finalize().into_bytes());
+    format!("MSTranslatorAndroidApp::{sig}::{date_rfc1123}::{uuid_hex}")
+}
+
+fn ms_lang(code: &str) -> &str {
+    match code {
+        "zh-CHS" | "zh-CN" | "zh" => "zh-Hans",
+        "zh-CHT" | "zh-TW" => "zh-Hant",
+        other => other,
+    }
+}
+
+fn parse_microsoft(v: &Value) -> Result<(Vec<String>, Option<String>), TranslateError> {
+    let items = v
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or(TranslateError::Invalid("Microsoft"))?;
+    let mut translations = Vec::with_capacity(items.len());
+    let mut detected = None;
+    for item in items {
+        let text = item
+            .pointer("/translations/0/text")
+            .and_then(Value::as_str)
+            .ok_or(TranslateError::Invalid("Microsoft"))?;
+        translations.push(text.to_owned());
+        if detected.is_none() {
+            detected = item
+                .pointer("/detectedLanguage/language")
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
+    }
+    Ok((translations, detected))
+}
+
+pub struct MicrosoftFreeTranslator(Client);
+
+impl MicrosoftFreeTranslator {
+    pub fn new() -> Result<Self, TranslateError> {
+        Ok(Self(client().build()?))
+    }
+}
+
+#[async_trait]
+impl Translator for MicrosoftFreeTranslator {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = response("microsoft", "微软翻译");
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
+        let active = non_empty_indices(&r.texts);
+        if active.is_empty() {
+            out.translations = r.texts.clone();
+            return Ok(out);
+        }
+        let to = ms_lang(&r.to);
+        let mut url = format!(
+            "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to={}",
+            url_encode(to)
+        );
+        if !r.from.is_empty() && r.from != "auto" {
+            url.push_str("&from=");
+            url.push_str(&url_encode(ms_lang(&r.from)));
+        }
+        let date = format_rfc1123(OffsetDateTime::now_utc());
+        let uuid_hex = uuid::Uuid::new_v4().simple().to_string();
+        let signature = sign_microsoft(&url, &date, &uuid_hex);
+        let body: Vec<Value> = active
+            .iter()
+            .map(|&i| json!({ "Text": r.texts[i] }))
+            .collect();
+        let data: Value = self
+            .0
+            .post(&url)
+            .header("X-MT-Signature", signature)
+            .header("X-ClientTraceId", uuid_hex)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let (translated, detected) = parse_microsoft(&data)?;
+        if translated.len() != active.len() {
+            return Err(TranslateError::Invalid("Microsoft"));
+        }
+        let mut results = r.texts.clone();
+        for (idx, text) in active.into_iter().zip(translated) {
+            results[idx] = text;
+        }
+        out.translations = results;
+        out.detected_source_lang = detected;
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tencent Transmart (native batch)
+// ---------------------------------------------------------------------------
+
+fn transmart_lang(code: &str) -> &str {
+    match code {
+        "zh-CHS" | "zh-CN" | "zh-Hans" => "zh",
+        "auto" | "" => "auto",
+        other => other,
+    }
+}
+
+fn parse_transmart(v: &Value) -> Result<Vec<String>, TranslateError> {
+    let items = v
+        .get("auto_translation")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or(TranslateError::Invalid("Transmart"))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(String::from)
+                .ok_or(TranslateError::Invalid("Transmart"))
+        })
+        .collect()
+}
+
+pub struct TransmartFreeTranslator(Client);
+
+impl TransmartFreeTranslator {
+    pub fn new() -> Result<Self, TranslateError> {
+        Ok(Self(client().build()?))
+    }
+}
+
+#[async_trait]
+impl Translator for TransmartFreeTranslator {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = response("transmart", "腾讯交互翻译");
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
+        let active = non_empty_indices(&r.texts);
+        if active.is_empty() {
+            out.translations = r.texts.clone();
+            return Ok(out);
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let client_key = format!(
+            "browser-chrome-131.0.0-Linux-{}-{ts_ms}",
+            uuid::Uuid::new_v4()
+        );
+        let texts: Vec<&str> = active.iter().map(|&i| r.texts[i].as_str()).collect();
+        let body = json!({
+            "header": {
+                "fn": "auto_translation",
+                "client_key": client_key,
+                "session": "",
+                "user": ""
+            },
+            "type": "plain",
+            "model_category": "normal",
+            "text_domain": "",
+            "source": {
+                "lang": transmart_lang(&r.from),
+                "text_list": texts
+            },
+            "target": {
+                "lang": transmart_lang(&r.to)
+            }
+        });
+        let data: Value = self
+            .0
+            .post(TRANSMART_ENDPOINT)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let translated = parse_transmart(&data)?;
+        if translated.len() != active.len() {
+            return Err(TranslateError::Invalid("Transmart"));
+        }
+        let mut results = r.texts.clone();
+        for (idx, text) in active.into_iter().zip(translated) {
+            results[idx] = text;
+        }
+        out.translations = results;
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Kingsoft iCiba (concurrent per-paragraph)
+// ---------------------------------------------------------------------------
+
+pub fn iciba_sign(text: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(b"6key_web_fanyiifanyiweb8hc9s98e");
+    hasher.update(text.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn iciba_lang(code: &str) -> &str {
+    match code {
+        "zh-CHS" | "zh-CN" | "zh-Hans" | "zh-CHT" | "zh-TW" | "zh-Hant" => "zh",
+        "auto" | "" => "auto",
+        other => other,
+    }
+}
+
+fn parse_iciba(v: &Value) -> Result<String, TranslateError> {
+    v.pointer("/content/out")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or(TranslateError::Invalid("iCiba"))
+}
+
+pub struct IcibaFreeTranslator(Client);
+
+impl IcibaFreeTranslator {
+    pub fn new() -> Result<Self, TranslateError> {
+        Ok(Self(client().build()?))
+    }
+}
+
+#[async_trait]
+impl Translator for IcibaFreeTranslator {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = response("iciba", "金山词霸");
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for (i, s) in r.texts.iter().enumerate() {
+            if s.trim().is_empty() {
+                continue;
+            }
+            let http = self.0.clone();
+            let from = iciba_lang(&r.from).to_owned();
+            let to = iciba_lang(&r.to).to_owned();
+            let text = s.clone();
+            set.spawn(async move {
+                let sign = iciba_sign(&text);
+                let data: Value = http
+                    .post(ICIBA_ENDPOINT)
+                    .query(&[
+                        ("c", "trans"),
+                        ("m", "fy"),
+                        ("client", "6"),
+                        ("auth_user", "key_web_fanyi"),
+                        ("sign", sign.as_str()),
+                    ])
+                    .form(&[
+                        ("from", from.as_str()),
+                        ("to", to.as_str()),
+                        ("q", text.as_str()),
+                    ])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let translated = parse_iciba(&data)?;
+                Ok::<_, TranslateError>((i, translated))
+            });
+        }
+        let mut results = r.texts.clone();
+        while let Some(res) = set.join_next().await {
+            let (i, translated) = res??;
+            results[i] = translated;
+        }
+        out.translations = results;
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Yandex Translate (Android API, concurrent per-paragraph)
+// ---------------------------------------------------------------------------
+
+fn yandex_lang(code: &str) -> &str {
+    match code {
+        "zh-CHS" | "zh-CN" | "zh-Hans" | "zh-CHT" | "zh-TW" | "zh-Hant" => "zh",
+        other => other,
+    }
+}
+
+fn yandex_lang_pair(from: &str, to: &str) -> String {
+    let to = yandex_lang(to);
+    if from.is_empty() || from == "auto" {
+        to.to_owned()
+    } else {
+        format!("{}-{to}", yandex_lang(from))
+    }
+}
+
+fn parse_yandex(v: &Value) -> Result<(String, Option<String>), TranslateError> {
+    let text = v
+        .pointer("/text/0")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .ok_or(TranslateError::Invalid("Yandex"))?;
+    let detected = v
+        .get("lang")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.split_once('-').map_or(s, |(src, _)| src).to_owned());
+    Ok((text, detected))
+}
+
+pub struct YandexFreeTranslator(Client);
+
+impl YandexFreeTranslator {
+    pub fn new() -> Result<Self, TranslateError> {
+        Ok(Self(client().build()?))
+    }
+}
+
+#[async_trait]
+impl Translator for YandexFreeTranslator {
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = response("yandex", "Yandex 翻译");
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for (i, s) in r.texts.iter().enumerate() {
+            if s.trim().is_empty() {
+                continue;
+            }
+            let http = self.0.clone();
+            let lang_pair = yandex_lang_pair(&r.from, &r.to);
+            let text = s.clone();
+            set.spawn(async move {
+                let id = format!("{}-0-0", uuid::Uuid::new_v4().simple());
+                let data: Value = http
+                    .post(YANDEX_ENDPOINT)
+                    .query(&[
+                        ("id", id.as_str()),
+                        ("srv", "android"),
+                        ("lang", lang_pair.as_str()),
+                        ("format", "text"),
+                    ])
+                    .form(&[("text", text.as_str())])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let (translated, lang) = parse_yandex(&data)?;
+                Ok::<_, TranslateError>((i, translated, lang))
+            });
+        }
+        let mut results = r.texts.clone();
+        while let Some(res) = set.join_next().await {
+            let (i, translated, lang) = res??;
+            results[i] = translated;
+            out.detected_source_lang = out.detected_source_lang.or(lang);
+        }
+        out.translations = results;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scano_core::config::TranslateProviderKind as Kind;
+
+    #[test]
+    fn microsoft_signature_is_deterministic() {
+        let url = "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=zh-Hans";
+        let date = "Thu, 01 Jan 1970 00:00:00 GMT";
+        let uuid = "0123456789abcdef0123456789abcdef";
+        let sig1 = sign_microsoft(url, date, uuid);
+        let sig2 = sign_microsoft(url, date, uuid);
+        assert_eq!(sig1, sig2);
+        let parts: Vec<&str> = sig1.split("::").collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "MSTranslatorAndroidApp");
+        assert_eq!(parts[2], date);
+        assert_eq!(parts[3], uuid);
+        assert_eq!(STANDARD.decode(parts[1]).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn iciba_signature_matches_md5_prefix() {
+        let sig = iciba_sign("  hello world  ");
+        assert_eq!(sig.len(), 16);
+        assert_eq!(sig, iciba_sign("hello world"));
+        assert!(sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        // Verify against independent MD5 calculation of "6key_web_fanyiifanyiweb8hc9s98ehello world"
+        let mut h = Md5::new();
+        h.update(b"6key_web_fanyiifanyiweb8hc9s98ehello world");
+        let expected: String = h.finalize()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(sig, expected);
+    }
+
+    #[test]
+    fn parse_microsoft_response() {
+        let v = json!([
+            {"detectedLanguage": {"language": "en", "score": 1.0}, "translations": [{"text": "你好", "to": "zh-Hans"}]},
+            {"detectedLanguage": {"language": "en", "score": 1.0}, "translations": [{"text": "世界", "to": "zh-Hans"}]}
+        ]);
+        let (texts, lang) = parse_microsoft(&v).unwrap();
+        assert_eq!(texts, vec!["你好", "世界"]);
+        assert_eq!(lang.as_deref(), Some("en"));
+        assert!(parse_microsoft(&json!([])).is_err());
+        assert!(parse_microsoft(&json!({})).is_err());
+    }
+
+    #[test]
+    fn parse_transmart_response() {
+        let v = json!({
+            "header": {"ret_code": "succ"},
+            "auto_translation": ["你好", "世界"]
+        });
+        let texts = parse_transmart(&v).unwrap();
+        assert_eq!(texts, vec!["你好", "世界"]);
+        assert!(parse_transmart(&json!({"auto_translation": []})).is_err());
+        assert!(parse_transmart(&json!({})).is_err());
+    }
+
+    #[test]
+    fn parse_iciba_response() {
+        let v = json!({"status": 1, "content": {"out": "你好世界"}});
+        assert_eq!(parse_iciba(&v).unwrap(), "你好世界");
+        assert!(matches!(
+            parse_iciba(&json!({"status": 1, "content": {"out": "   "}})),
+            Err(TranslateError::Invalid("iCiba"))
+        ));
+        assert!(matches!(
+            parse_iciba(&json!({"status": 0})),
+            Err(TranslateError::Invalid("iCiba"))
+        ));
+    }
+
+    #[test]
+    fn parse_yandex_response() {
+        let v = json!({"code": 200, "lang": "en-zh", "text": ["你好"]});
+        let (text, lang) = parse_yandex(&v).unwrap();
+        assert_eq!(text, "你好");
+        assert_eq!(lang.as_deref(), Some("en"));
+        assert_eq!(yandex_lang_pair("auto", "zh-CHS"), "zh");
+        assert_eq!(yandex_lang_pair("en", "zh-CN"), "en-zh");
+        assert!(parse_yandex(&json!({"code": 200, "text": []})).is_err());
+    }
+
+    #[test]
+    fn build_new_free_translators_without_key() {
+        for kind in [
+            Kind::BilibiliFree,
+            Kind::MicrosoftFree,
+            Kind::TransmartFree,
+            Kind::IcibaFree,
+            Kind::YandexFree,
+        ] {
+            let profile = TranslateProfile::new("test", kind);
+            assert!(
+                build_translator(&profile, None).is_some(),
+                "expected {kind:?} to build without API key"
+            );
+        }
+    }
+}

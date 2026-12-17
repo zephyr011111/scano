@@ -353,8 +353,17 @@ fn ocr_engine(p: &OcrProfile) -> Result<Arc<dyn OcrEngine>, Error> {
 pub fn secret(p: &TranslateProfile) -> std::io::Result<Option<String>> {
     use TranslateProviderKind::*;
     match p.provider {
-        GoogleFree | BingFree | YoudaoFree | LocalLlama | LocalNmt => Ok(None),
-        _ => SystemSecretStore.get(&format!("translate/{}",p.id)),
+        GoogleFree
+        | BingFree
+        | YoudaoFree
+        | BilibiliFree
+        | MicrosoftFree
+        | TransmartFree
+        | IcibaFree
+        | YandexFree
+        | LocalLlama
+        | LocalNmt => Ok(None),
+        _ => SystemSecretStore.get(&format!("translate/{}", p.id)),
     }
 }
 

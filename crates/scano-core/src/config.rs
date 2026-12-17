@@ -8,6 +8,7 @@ pub enum OcrProviderKind { YoudaoFree, YoudaoCloud, Baidu, Tencent, LocalOar }
 pub enum TranslateProviderKind {
     GoogleFree, BingFree, YoudaoFree, OpenAiCompat, DeepL, YoudaoCloud,
     Baidu, Tencent, Aliyun, LocalLlama, LocalNmt,
+    BilibiliFree, MicrosoftFree, TransmartFree, IcibaFree, YandexFree,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

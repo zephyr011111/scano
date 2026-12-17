@@ -230,6 +230,13 @@ pub fn build_translator(profile: &TranslateProfile, secret: Option<&str>)
     Some(match profile.provider {
             Kind::GoogleFree => Arc::new(GoogleFreeTranslator::new().ok()?),
             Kind::BingFree => Arc::new(BingFreeTranslator::new().ok()?),
+            Kind::BilibiliFree => Arc::new(BilibiliFreeTranslator::new(
+                profile.endpoint.as_deref(),
+                profile.model.as_deref()).ok()?),
+            Kind::MicrosoftFree => Arc::new(MicrosoftFreeTranslator::new().ok()?),
+            Kind::TransmartFree => Arc::new(TransmartFreeTranslator::new().ok()?),
+            Kind::IcibaFree => Arc::new(IcibaFreeTranslator::new().ok()?),
+            Kind::YandexFree => Arc::new(YandexFreeTranslator::new().ok()?),
             Kind::LocalLlama => Arc::new(LocalLlamaTranslator::new(
                 profile.endpoint.as_deref().unwrap_or_default(),
                 profile.model.as_deref().unwrap_or_default()).ok()?),
