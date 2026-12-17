@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod settings;
+mod theme;
 mod overlay;
 mod pin;
 mod popup;
@@ -107,8 +108,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pipeline::warmup_network().await;
     });
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
-    iced::daemon(move || boot(rx.clone()), App::update,
-                    App::view).subscription(|_| events()).run()?;
+    iced::daemon(move || boot(rx.clone()), App::update, App::view)
+        .theme(|_: &App, _: window::Id| theme::app_theme())
+        .subscription(|_| events())
+        .run()?;
     Ok(())
 }
 
@@ -292,7 +295,7 @@ impl App {
                         application_id: "scano".into(),
                         ..Default::default()
                     },
-                    size: iced::Size::new(780.,560.),
+                    size: iced::Size::new(860., 620.),
                     position: window::Position::Centered,
                     ..Default::default()
                 });

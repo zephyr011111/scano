@@ -1,7 +1,8 @@
+use crate::theme;
 use iced::{
-    Element, Fill, Task,
+    Center, Element, Fill, Font, Padding, Task,
     widget::{
-        button, checkbox, column, row, scrollable, text, text_input, pick_list,
+        button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
     },
 };
 use scano_core::{config::*, history::HistoryStore};
@@ -13,6 +14,15 @@ use OcrProviderKind as O;
 const PAGES: [&str; 7] =
     ["常规", "快捷键", "翻译源", "OCR", "离线模型", "历史",
             "关于"];
+const PAGE_SUBTITLES: [&str; 7] = [
+    "管理启动行为、历史记录上限与配置导入导出",
+    "配置桌面快捷键与 Wayland 截屏及 Portal 权限",
+    "管理截图翻译默认源、回落顺序与浮窗并排源",
+    "管理文字识别引擎默认源与失败回落顺序",
+    "查看并管理本地 PP-OCR 与 Ollama / llama.cpp 离线能力",
+    "检索与清理浮窗翻译历史记录",
+    "版本信息、技术栈与本地运行目录",
+];
 const TRANS: [T; 11] =
     [T::GoogleFree, T::BingFree, T::YoudaoFree, T::OpenAiCompat, T::DeepL,
             T::YoudaoCloud, T::Baidu, T::Tencent, T::Aliyun, T::LocalLlama,
@@ -515,101 +525,443 @@ impl SettingsState {
         Ok(Task::none())
     }
     pub fn view<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
-        let mut nav = column![text("Scano").size(24)].spacing(10).width(126);
+        let card_wrap = |content: Element<'a, Event>| {
+            container(content)
+                .width(Fill)
+                .padding(16)
+                .style(theme::card)
+        };
+        let badge = |label: String, style: fn(&iced::Theme) -> container::Style| {
+            container(text(label).size(12))
+                .padding(Padding::from([2, 8]))
+                .style(style)
+        };
+        let h_divider = || container(text("")).width(Fill).height(1).style(theme::divider);
+
+        let mut nav_items = column![].spacing(4).width(Fill);
         for (i, label) in PAGES.iter().enumerate() {
-            nav =
-                nav.push(button(*label).width(Fill).style(if self.page == i {
-                                button::primary
-                            } else { button::secondary }).on_press(Page(i)))
+            let active = self.page == i;
+            nav_items = nav_items.push(
+                button(text(*label).size(14))
+                    .width(Fill)
+                    .padding(Padding::from([8, 12]))
+                    .style(theme::btn_nav(active))
+                    .on_press(Page(i)),
+            );
         }
+
+        let sidebar = container(
+            column![
+                row![
+                    text("Scano").size(20).color(theme::TEXT_PRIMARY),
+                    badge(format!("v{}", env!("CARGO_PKG_VERSION")), theme::badge_neutral),
+                ]
+                .spacing(8)
+                .align_y(Center),
+                nav_items,
+            ]
+            .spacing(16)
+            .width(Fill),
+        )
+        .width(184)
+        .height(Fill)
+        .padding(Padding::from([20, 12]))
+        .style(theme::sidebar);
+
+        let v_divider = container(text("")).width(1).height(Fill).style(theme::divider);
+
         let path = AppConfig::default_path().unwrap_or_default();
-        let mut body = column![].spacing(12).padding(4);
+        let mut body = column![].spacing(12).padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 8.0,
+            left: 0.0,
+        });
+
         match self.page {
             0 => {
-                body =
-                    body.push(checkbox(self.auto).label("开机自启").on_toggle(Auto)).push(row![text("历史记录上限"),text_input("条数",&self.limit).on_input(Limit).width(120),button("保存").on_press(SaveLimit)].spacing(10)).push(text(path.display().to_string())).push(button("打开目录").on_press(Open(path.parent().unwrap_or(&path).into()))).push(text(format!("导入 / 导出路径：{}",backup().display()))).push(row![button("导出配置（脱敏）").on_press(Export(true)),button("导出（含明文 Key）").on_press(Export(false)),button("导入配置").on_press(Import)].spacing(6)).push(text("导出会覆盖备份，导入会替换当前配置。请仅导入可信文件。").size(14))
+                let behavior_card = card_wrap(
+                    column![
+                        text("应用行为").size(15).color(theme::TEXT_PRIMARY),
+                        checkbox(self.auto)
+                            .label("开机自启")
+                            .style(theme::checkbox)
+                            .on_toggle(Auto),
+                        h_divider(),
+                        row![
+                            column![
+                                text("历史记录上限").size(14).color(theme::TEXT_PRIMARY),
+                                text("控制浮窗翻译保留的最大历史条数")
+                                    .size(12)
+                                    .color(theme::TEXT_MUTED),
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            text_input("条数", &self.limit)
+                                .style(theme::input)
+                                .padding(Padding::from([6, 10]))
+                                .on_input(Limit)
+                                .width(104),
+                            button(text("保存").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_primary)
+                                .on_press(SaveLimit),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                    ]
+                    .spacing(12)
+                    .into(),
+                );
+
+                let config_dir: PathBuf = path.parent().unwrap_or(&path).into();
+                let backup_card = card_wrap(
+                    column![
+                        text("配置路径与备份").size(15).color(theme::TEXT_PRIMARY),
+                        container(
+                            row![
+                                column![
+                                    text("当前配置文件").size(12).color(theme::TEXT_MUTED),
+                                    text(path.display().to_string())
+                                        .size(13)
+                                        .font(Font::MONOSPACE)
+                                        .color(theme::TEXT_SECONDARY),
+                                ]
+                                .spacing(2)
+                                .width(Fill),
+                                button(text("打开目录").size(13))
+                                    .padding(Padding::from([6, 12]))
+                                    .style(theme::btn_secondary)
+                                    .on_press(Open(config_dir)),
+                            ]
+                            .spacing(8)
+                            .align_y(Center),
+                        )
+                        .width(Fill)
+                        .padding(12)
+                        .style(theme::card_muted),
+                        text(format!("导入 / 导出路径：{}", backup().display()))
+                            .size(13)
+                            .color(theme::TEXT_SECONDARY),
+                        row![
+                            button(text("导出配置（脱敏）").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_primary)
+                                .on_press(Export(true)),
+                            button(text("导出（含明文 Key）").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(Export(false)),
+                            button(text("导入配置").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(Import),
+                        ]
+                        .spacing(8)
+                        .wrap(),
+                        text("导出会覆盖备份，导入会替换当前配置。请仅导入可信文件。")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(12)
+                    .into(),
+                );
+
+                body = body.push(behavior_card).push(backup_card);
             }
             1 => {
-                body =
-                    body.push(text("Linux GNOME · 在自定义快捷键中绑定以下命令"));
-                for (((_, cmd), key), label) in
-                    hotkeys::recommended_linux_commands().into_iter().zip([&c.hotkeys.capture_translate,
-                                    &c.hotkeys.capture_ocr,
-                                    &c.hotkeys.text_popup]).zip(["截图翻译", "截图 OCR",
-                                "文本浮窗"]) {
-                    body =
-                        body.push(row![text(label).width(96),text(if
-                                    key.is_empty(){"未设置"}else{key}).width(Fill),text(cmd).width(155),button("复制").on_press(CopyCommand(cmd.into()))].spacing(6))
+                let mut cmd_list = column![
+                    text("GNOME 自定义快捷键命令")
+                        .size(15)
+                        .color(theme::TEXT_PRIMARY),
+                    text("在系统设置 → 键盘 → 自定义快捷键中绑定以下命令")
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(10);
+
+                for (((_, cmd), key), label) in hotkeys::recommended_linux_commands()
+                    .into_iter()
+                    .zip([
+                        &c.hotkeys.capture_translate,
+                        &c.hotkeys.capture_ocr,
+                        &c.hotkeys.text_popup,
+                    ])
+                    .zip(["截图翻译", "截图 OCR", "文本浮窗"])
+                {
+                    let key_label = if key.is_empty() {
+                        "未设置".to_string()
+                    } else {
+                        key.clone()
+                    };
+                    cmd_list = cmd_list.push(
+                        row![
+                            text(label).size(14).width(76).color(theme::TEXT_PRIMARY),
+                            badge(key_label, theme::badge_neutral),
+                            container(
+                                text(cmd)
+                                    .size(13)
+                                    .font(Font::MONOSPACE)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .width(Fill)
+                            .padding(Padding::from([6, 10]))
+                            .style(theme::card_muted),
+                            button(text("复制").size(13))
+                                .padding(Padding::from([6, 12]))
+                                .style(theme::btn_secondary)
+                                .on_press(CopyCommand(cmd.into())),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                    );
                 }
-                body = body
-                    .push(row![
-                        button("授权 Wayland 截屏权限").on_press(AuthorizeScreenshot),
-                        button("尝试注册 Portal 快捷键").on_press(Portal),
-                    ].spacing(8))
-                    .push(text("提示：从应用菜单打开 Scano 并点击「授权 Wayland 截屏权限」一次后，未开终端时直接按快捷键也可静默截图。").size(14))
+
+                let portal_card = card_wrap(
+                    column![
+                        text("Wayland 权限与 Portal")
+                            .size(15)
+                            .color(theme::TEXT_PRIMARY),
+                        row![
+                            button(text("授权 Wayland 截屏权限").size(13))
+                                .padding(Padding::from([8, 14]))
+                                .style(theme::btn_primary)
+                                .on_press(AuthorizeScreenshot),
+                            button(text("尝试注册 Portal 快捷键").size(13))
+                                .padding(Padding::from([8, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(Portal),
+                        ]
+                        .spacing(8)
+                        .wrap(),
+                        text("提示：从应用菜单打开 Scano 并点击「授权 Wayland 截屏权限」一次后，未开终端时直接按快捷键也可静默截图。")
+                            .size(12)
+                            .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(12)
+                    .into(),
+                );
+
+                body = body.push(card_wrap(cmd_list.into())).push(portal_card);
             }
             2 | 3 => {
                 let ocr = self.page == 3;
-                let items: Vec<_> =
-                    if ocr {
-                        c.ocr_profiles.iter().map(|p|
-                                    (&p.id, format!("{:?}",p.provider),
-                                        p.id == c.default_ocr_id)).collect()
+                let items: Vec<_> = if ocr {
+                    c.ocr_profiles
+                        .iter()
+                        .map(|p| (&p.id, format!("{:?}", p.provider), p.id == c.default_ocr_id))
+                        .collect()
+                } else {
+                    c.translate_profiles
+                        .iter()
+                        .map(|p| {
+                            (
+                                &p.id,
+                                format!("{:?}", p.provider),
+                                p.id == c.screenshot_default_id,
+                            )
+                        })
+                        .collect()
+                };
+
+                let mut list_col = column![
+                    row![
+                        text(if ocr { "已配置 OCR 源" } else { "已配置翻译源" })
+                            .size(15)
+                            .color(theme::TEXT_PRIMARY)
+                            .width(Fill),
+                        badge(format!("{} 项", items.len()), theme::badge_neutral),
+                    ]
+                    .align_y(Center),
+                    text(if ocr {
+                        "默认源优先，失败后按列表顺序回落"
                     } else {
-                        c.translate_profiles.iter().map(|p|
-                                    (&p.id, format!("{:?}",p.provider),
-                                        p.id == c.screenshot_default_id)).collect()
-                    };
-                body =
-                    body.push(text("默认源优先，失败后按列表顺序回落").size(14));
-                if !ocr {
-                    body =
-                        body.push(text("并排源全部取消时，浮窗恢复 Google 和 Bing。").size(14))
-                }
-                for (i, (name, kind, default)) in
-                    items.into_iter().enumerate() {
-                    let mut line =
-                        row![text(format!("{name} · {}", provider_label(&kind))).width(Fill),button("上移").on_press(Action(i,Op::Up)),button("下移").on_press(Action(i,Op::Down)),button(if
-                                default{"已默认"}else if
-                                ocr{"设默认"}else{"截图默认源"}).on_press_maybe((!default).then_some(Action(i,Op::Default)))].spacing(5);
-                    line =
-                        line.push(button("编辑").on_press(Action(i,
-                                        Op::Edit))).push(button("删除").on_press(Action(i,
-                                    Op::Delete)));
-                    body = body.push(line);
-                    if !ocr {
-                        body =
-                            body.push(row![checkbox(c.popup_enabled_ids.contains(name)).label("浮窗并排源").on_toggle(move
-                                        |_|Action(i,Op::Popup)),button("测试").on_press(Action(i,Op::Probe))].spacing(16))
+                        "默认源优先，失败后按列表顺序回落；并排源全部取消时，浮窗恢复 Google 和 Bing。"
+                    })
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+                ]
+                .spacing(10);
+
+                for (i, (name, kind, default)) in items.into_iter().enumerate() {
+                    let mut title_row = row![
+                        text(name.as_str()).size(14).color(theme::TEXT_PRIMARY),
+                        badge(provider_label(&kind).to_string(), theme::badge_neutral),
+                    ]
+                    .spacing(6)
+                    .align_y(Center)
+                    .width(Fill);
+                    if default {
+                        title_row = title_row.push(badge("默认".into(), theme::badge_accent));
                     }
+
+                    let default_btn_label = if default {
+                        "已默认"
+                    } else if ocr {
+                        "设默认"
+                    } else {
+                        "设为默认"
+                    };
+
+                    let actions = row![
+                        button(text("上移").size(12))
+                            .padding(Padding::from([4, 8]))
+                            .style(theme::btn_ghost)
+                            .on_press(Action(i, Op::Up)),
+                        button(text("下移").size(12))
+                            .padding(Padding::from([4, 8]))
+                            .style(theme::btn_ghost)
+                            .on_press(Action(i, Op::Down)),
+                        button(text(default_btn_label).size(12))
+                            .padding(Padding::from([4, 10]))
+                            .style(theme::btn_secondary)
+                            .on_press_maybe((!default).then_some(Action(i, Op::Default))),
+                        button(text("编辑").size(12))
+                            .padding(Padding::from([4, 10]))
+                            .style(theme::btn_secondary)
+                            .on_press(Action(i, Op::Edit)),
+                        button(text("删除").size(12))
+                            .padding(Padding::from([4, 10]))
+                            .style(theme::btn_danger)
+                            .on_press(Action(i, Op::Delete)),
+                    ]
+                    .spacing(4)
+                    .align_y(Center);
+
+                    let mut item_col = column![row![title_row, actions].spacing(8).align_y(Center)]
+                        .spacing(8);
+
+                    if !ocr {
+                        item_col = item_col.push(
+                            row![
+                                checkbox(c.popup_enabled_ids.contains(name))
+                                    .label("浮窗并排源")
+                                    .size(16)
+                                    .text_size(13)
+                                    .style(theme::checkbox)
+                                    .on_toggle(move |_| Action(i, Op::Popup)),
+                                container(text("")).width(Fill),
+                                button(text("连通测试").size(12))
+                                    .padding(Padding::from([4, 10]))
+                                    .style(theme::btn_secondary)
+                                    .on_press(Action(i, Op::Probe)),
+                            ]
+                            .spacing(12)
+                            .align_y(Center),
+                        );
+                    }
+
+                    list_col = list_col.push(
+                        container(item_col)
+                            .width(Fill)
+                            .padding(Padding::from([10, 12]))
+                            .style(theme::card_muted),
+                    );
                 }
+
                 let f = &self.form;
-                let kinds: Vec<String> =
-                    if ocr {
-                        OCR.iter().map(|k| format!("{k:?}")).collect()
-                    } else { TRANS.iter().map(|k| format!("{k:?}")).collect() };
-                body =
-                    body.push(row![text(if
-                                f.editing.is_some(){"编辑配置"}else{"新增配置"}).size(20).width(Fill),button("新增").on_press(New)]).push(row![text_input("名称（唯一）",&f.name).on_input(|s|Input(Field::Name,s)),pick_list(kinds,Some(f.kind.clone()),Provider)].spacing(8));
+                let kinds: Vec<String> = if ocr {
+                    OCR.iter().map(|k| format!("{k:?}")).collect()
+                } else {
+                    TRANS.iter().map(|k| format!("{k:?}")).collect()
+                };
+
+                let mut form_col = column![
+                    row![
+                        text(if f.editing.is_some() {
+                            "编辑配置"
+                        } else {
+                            "新增配置"
+                        })
+                        .size(15)
+                        .color(theme::TEXT_PRIMARY)
+                        .width(Fill),
+                        button(text("新建空白").size(12))
+                            .padding(Padding::from([5, 10]))
+                            .style(theme::btn_ghost)
+                            .on_press(New),
+                    ]
+                    .align_y(Center),
+                    row![
+                        text_input("名称（唯一）", &f.name)
+                            .style(theme::input)
+                            .padding(Padding::from([7, 10]))
+                            .on_input(|s| Input(Field::Name, s))
+                            .width(Fill),
+                        pick_list(kinds, Some(f.kind.clone()), Provider)
+                            .style(theme::pick_list)
+                            .padding(Padding::from([7, 10]))
+                            .width(210),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(10);
+
                 if !ocr {
-                    body =
-                        body.push(row![text_input("Base URL",&f.url).on_input(|s|Input(Field::Url,s)),text_input("Model",&f.model).on_input(|s|Input(Field::Model,s))].spacing(8)).push(text_input("自定义 Prompt（OpenAI 兼容）",
-                                    &f.prompt).on_input(|s| Input(Field::Prompt, s)))
+                    form_col = form_col
+                        .push(
+                            row![
+                                text_input("Base URL（可选 / OpenAI 必填）", &f.url)
+                                    .style(theme::input)
+                                    .padding(Padding::from([7, 10]))
+                                    .on_input(|s| Input(Field::Url, s))
+                                    .width(Fill),
+                                text_input("Model（可选 / OpenAI 必填）", &f.model)
+                                    .style(theme::input)
+                                    .padding(Padding::from([7, 10]))
+                                    .on_input(|s| Input(Field::Model, s))
+                                    .width(Fill),
+                            ]
+                            .spacing(8),
+                        )
+                        .push(
+                            text_input("自定义 Prompt（OpenAI 兼容，可选）", &f.prompt)
+                                .style(theme::input)
+                                .padding(Padding::from([7, 10]))
+                                .on_input(|s| Input(Field::Prompt, s)),
+                        );
                 }
-                body =
-                    body.push(text_input("API Key · 双凭据用 ID:Secret · 留空保留原密钥",
-                                        &f.key).secure(true).on_input(|s|
-                                    Input(Field::Key,
-                                        s))).push(button("保存配置").on_press(Save))
+
+                form_col = form_col
+                    .push(
+                        text_input(
+                            "API Key · 双凭据用 ID:Secret · 留空保留原密钥",
+                            &f.key,
+                        )
+                        .style(theme::input)
+                        .padding(Padding::from([7, 10]))
+                        .secure(true)
+                        .on_input(|s| Input(Field::Key, s)),
+                    )
+                    .push(
+                        row![
+                            button(text("保存配置").size(13))
+                                .padding(Padding::from([8, 16]))
+                                .style(theme::btn_primary)
+                                .on_press(Save),
+                        ],
+                    );
+
+                body = body
+                    .push(card_wrap(list_col.into()))
+                    .push(card_wrap(form_col.into()));
             }
             4 => {
                 let dir = data().join("models");
-                let ocr_summary = if self.local_ocr.ready {
-                    format!(
-                        "状态：已就绪 · 已占 {:.1} MB",
-                        self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0)
+                let ocr_badge = if self.local_ocr.ready {
+                    badge(
+                        format!(
+                            "已就绪 · {:.1} MB",
+                            self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0)
+                        ),
+                        theme::badge_success,
                     )
                 } else {
+                    badge("未就绪".into(), theme::badge_warn)
+                };
+
+                let mut ocr_meta = column![].spacing(6);
+                if !self.local_ocr.ready {
                     let mut missing = Vec::new();
                     if !self.local_ocr.has_det {
                         missing.push("det.onnx");
@@ -627,13 +979,79 @@ impl SettingsState {
                             "libonnxruntime.so"
                         });
                     }
-                    format!("状态：未就绪 · 缺失：{}", missing.join("、"))
-                };
+                    ocr_meta = ocr_meta.push(
+                        text(format!("缺失文件：{}", missing.join("、")))
+                            .size(13)
+                            .color(theme::WARN),
+                    );
+                }
                 let dylib = self
                     .local_ocr
                     .dylib_path
                     .as_ref()
                     .map_or_else(|| "未找到".into(), |p| p.display().to_string());
+                ocr_meta = ocr_meta
+                    .push(
+                        text(format!("ONNX Runtime：{dylib}"))
+                            .size(13)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .push(
+                        text(format!("OCR 目录：{}", self.local_ocr.models_dir.display()))
+                            .size(13)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+
+                let ocr_card = card_wrap(
+                    column![
+                        row![
+                            text("本地离线 OCR (PP-OCR)")
+                                .size(15)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
+                            ocr_badge,
+                        ]
+                        .align_y(Center),
+                        container(ocr_meta)
+                            .width(Fill)
+                            .padding(12)
+                            .style(theme::card_muted),
+                        row![
+                            button(
+                                text(if self.downloading_ocr {
+                                    "下载中…"
+                                } else {
+                                    "下载离线 OCR 模型"
+                                })
+                                .size(13),
+                            )
+                            .padding(Padding::from([7, 14]))
+                            .style(theme::btn_primary)
+                            .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
+                            button(text("添加本地 OCR 源").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(AddLocalOcr),
+                            button(text("清理 OCR 模型").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_danger)
+                                .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
+                        ]
+                        .spacing(8)
+                        .wrap(),
+                    ]
+                    .spacing(12)
+                    .into(),
+                );
+
+                let llm_ready =
+                    self.local_llm.ollama.is_some() || self.local_llm.llama_server.is_some();
+                let llm_badge = if llm_ready {
+                    badge("引擎可用".into(), theme::badge_success)
+                } else {
+                    badge("未检测到引擎".into(), theme::badge_warn)
+                };
+
                 let llama_bin = self
                     .local_llm
                     .llama_server
@@ -649,75 +1067,238 @@ impl SettingsState {
                     .vulkan_icd
                     .as_ref()
                     .map_or_else(|| "未检测到".into(), |p| p.display().to_string());
-                body = body
-                    .push(text("本地 OCR · oar-ocr / PP-OCRv5 ONNX").size(18))
-                    .push(text(ocr_summary).size(14))
-                    .push(text(format!("ONNX Runtime：{dylib}")).size(14))
-                    .push(text(format!("OCR 目录：{}", self.local_ocr.models_dir.display())).size(14))
-                    .push(
-                        row![
-                            button(if self.downloading_ocr {
-                                "下载中…"
-                            } else {
-                                "下载离线 OCR 模型"
-                            })
-                            .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
-                            button("清理 OCR 模型")
-                                .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
-                            button("添加本地 OCR 源").on_press(AddLocalOcr)
-                        ]
-                        .spacing(6)
-                        .wrap(),
-                    )
-                    .push(text("本地翻译 · llama-server / Ollama / 轻量 NMT").size(18))
-                    .push(text(format!("llama-server：{llama_bin}")).size(14))
-                    .push(text(format!("ollama：{ollama_bin}")).size(14))
-                    .push(text(format!("独显 Vulkan ICD：{vulkan_icd}")).size(14))
-                    .push(text(format!("LLM 目录：{}", self.local_llm.models_dir.display())).size(14));
-                if self.local_llm.gguf_models.is_empty() {
-                    body = body.push(text("已扫描 GGUF：无（可将 .gguf 放入 LLM 目录）").size(14));
+
+                let gguf_line = if self.local_llm.gguf_models.is_empty() {
+                    "已扫描 GGUF：无（可将 .gguf 放入 LLM 目录）".to_string()
                 } else {
                     let names: Vec<String> = self
                         .local_llm
                         .gguf_models
                         .iter()
                         .map(|p| {
-                            p.file_name()
-                                .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+                            p.file_name().map_or_else(
+                                || p.display().to_string(),
+                                |n| n.to_string_lossy().into_owned(),
+                            )
                         })
                         .collect();
-                    body = body.push(
-                        text(format!("已扫描 GGUF（{} 个）：{}", names.len(), names.join("、")))
-                            .size(14),
-                    );
-                }
-                body = body.push(
-                    row![
-                        button("添加本地 Ollama 源").on_press(AddLocalOllama),
-                        button("添加托管 llama-server 源").on_press(AddManagedLlama),
-                        button("刷新状态").on_press(RefreshOffline),
-                        button("打开模型目录").on_press(Open(dir))
+                    format!("已扫描 GGUF（{} 个）：{}", names.len(), names.join("、"))
+                };
+
+                let llm_meta = column![
+                    text(format!("llama-server：{llama_bin}"))
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY),
+                    text(format!("ollama：{ollama_bin}"))
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY),
+                    text(format!("独显 Vulkan ICD：{vulkan_icd}"))
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY),
+                    text(format!("LLM 目录：{}", self.local_llm.models_dir.display()))
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY),
+                    text(gguf_line).size(13).color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(6);
+
+                let llm_card = card_wrap(
+                    column![
+                        row![
+                            text("本地大模型翻译 (Ollama / llama.cpp)")
+                                .size(15)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
+                            llm_badge,
+                        ]
+                        .align_y(Center),
+                        container(llm_meta)
+                            .width(Fill)
+                            .padding(12)
+                            .style(theme::card_muted),
+                        row![
+                            button(text("添加本地 Ollama 源").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_primary)
+                                .on_press(AddLocalOllama),
+                            button(text("添加托管 llama-server 源").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(AddManagedLlama),
+                            button(text("刷新状态").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(RefreshOffline),
+                            button(text("打开模型目录").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_ghost)
+                                .on_press(Open(dir)),
+                        ]
+                        .spacing(8)
+                        .wrap(),
                     ]
-                    .spacing(6)
-                    .wrap(),
+                    .spacing(12)
+                    .into(),
                 );
+
+                body = body.push(ocr_card).push(llm_card);
             }
             5 => {
-                body =
-                    body.push(text(format!("浮窗翻译历史 · {} 条",self.history.entries.len()))).push(text(HistoryStore::default_history_path().unwrap_or_default().display().to_string())).push(row![text_input("搜索原文或译文",&self.query).on_input(Search),button("清空历史").on_press(Clear)].spacing(8));
-                for h in self.history.search(&self.query) {
-                    body = body.push(text(&h.source_text));
-                    for r in &h.results {
-                        body =
-                            body.push(text(format!("{} · {}",r.provider_name,r.translated_text)).size(14))
+                let search_card = card_wrap(
+                    column![
+                        row![
+                            text("浮窗翻译历史")
+                                .size(15)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
+                            badge(
+                                format!("{} 条", self.history.entries.len()),
+                                theme::badge_neutral,
+                            ),
+                        ]
+                        .align_y(Center),
+                        text(
+                            HistoryStore::default_history_path()
+                                .unwrap_or_default()
+                                .display()
+                                .to_string()
+                        )
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT_MUTED),
+                        row![
+                            text_input("搜索原文或译文", &self.query)
+                                .style(theme::input)
+                                .padding(Padding::from([7, 10]))
+                                .on_input(Search)
+                                .width(Fill),
+                            button(text("清空历史").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_danger)
+                                .on_press(Clear),
+                        ]
+                        .spacing(8),
+                    ]
+                    .spacing(10)
+                    .into(),
+                );
+                body = body.push(search_card);
+
+                let results = self.history.search(&self.query);
+                if results.is_empty() {
+                    body = body.push(card_wrap(
+                        text("暂无匹配的翻译历史记录")
+                            .size(13)
+                            .color(theme::TEXT_MUTED)
+                            .into(),
+                    ));
+                } else {
+                    for h in results {
+                        let mut entry_col = column![
+                            text(&h.source_text).size(14).color(theme::TEXT_PRIMARY),
+                            h_divider(),
+                        ]
+                        .spacing(8);
+                        for r in &h.results {
+                            entry_col = entry_col.push(
+                                row![
+                                    badge(r.provider_name.clone(), theme::badge_neutral),
+                                    text(&r.translated_text)
+                                        .size(13)
+                                        .color(theme::TEXT_SECONDARY)
+                                        .width(Fill),
+                                ]
+                                .spacing(8)
+                                .align_y(Center),
+                            );
+                        }
+                        body = body.push(card_wrap(entry_col.into()));
                     }
                 }
             }
-            _ =>
-                body =
-                    body.push(text(concat!("Scano ",env!("CARGO_PKG_VERSION"))).size(26)).push(text("纯 Rust + iced 0.14")).push(text(format!("配置文件：{}",path.display()))).push(text(format!("数据目录：{}",data().display()))),
+            _ => {
+                let data_dir = data();
+                let about_card = container(
+                    column![
+                        row![
+                            text("Scano").size(24).color(theme::TEXT_PRIMARY),
+                            badge(
+                                format!("v{}", env!("CARGO_PKG_VERSION")),
+                                theme::badge_accent,
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_y(Center),
+                        text("纯 Rust + iced 0.14 · 跨平台原位截图翻译与浮窗划词工具")
+                            .size(14)
+                            .color(theme::TEXT_SECONDARY),
+                        h_divider(),
+                        container(
+                            column![
+                                text(format!("配置文件：{}", path.display()))
+                                    .size(13)
+                                    .font(Font::MONOSPACE)
+                                    .color(theme::TEXT_SECONDARY),
+                                text(format!("数据目录：{}", data_dir.display()))
+                                    .size(13)
+                                    .font(Font::MONOSPACE)
+                                    .color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(6),
+                        )
+                        .width(Fill)
+                        .padding(12)
+                        .style(theme::card_muted),
+                        row![
+                            button(text("打开数据目录").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(Open(data_dir)),
+                        ],
+                    ]
+                    .spacing(14),
+                )
+                .max_width(540)
+                .width(Fill)
+                .padding(24)
+                .style(theme::card);
+
+                body = body.push(container(about_card).width(Fill).center_x(Fill));
+            }
         }
-        row![nav,column![text(PAGES[self.page]).size(24),scrollable(body).height(Fill),text(&self.status).size(14)].spacing(10).width(Fill)].spacing(20).padding(20).into()
+
+        let header = column![
+            text(PAGES[self.page]).size(22).color(theme::TEXT_PRIMARY),
+            text(PAGE_SUBTITLES[self.page])
+                .size(13)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(4);
+
+        let mut main_col = column![header, scrollable(body).height(Fill)]
+            .spacing(16)
+            .width(Fill)
+            .height(Fill);
+
+        if !self.status.is_empty() {
+            main_col = main_col.push(
+                container(text(&self.status).size(13).color(theme::TEXT_SECONDARY))
+                    .width(Fill)
+                    .padding(Padding::from([8, 12]))
+                    .style(theme::status_banner),
+            );
+        }
+
+        let main_pane = container(main_col)
+            .width(Fill)
+            .height(Fill)
+            .padding(Padding::from([20, 24]));
+
+        container(row![sidebar, v_divider, main_pane].width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(theme::canvas)
+            .into()
     }
 }
 

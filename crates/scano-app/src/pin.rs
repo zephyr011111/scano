@@ -1,19 +1,48 @@
-use crate::{Action::*, Msg, overlay::Pane};
+use crate::{Action, Action::*, Msg, overlay::{Pane, Sheet}, theme};
 use iced::{
-    Center, Element, Fill, Point, Size, Task, mouse, window,
+    Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task, mouse,
     widget::{button, column, container, mouse_area, row, text},
+    window,
 };
 use image::RgbaImage;
 use std::{path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
 
-const BAR: f32 = 36.;
+const BAR: f32 = 40.;
+const BORDER_W: f32 = 2.;
+
+fn bar_sep<'a>() -> Element<'a, Msg> {
+    container(text(""))
+        .width(1)
+        .height(14)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::FLOAT_BORDER)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn image_frame_style(_: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(theme::SURFACE)),
+        border: Border {
+            color: theme::BORDER_STRONG,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 impl Pane {
     fn scaled(&self) -> Size {
         Size::new(self.size.width * self.zoom, self.size.height * self.zoom)
     }
     fn window_size(&self) -> Size {
         let s = self.scaled();
-        Size::new(s.width.max(440.).ceil(), s.height.ceil() + BAR)
+        Size::new(
+            (s.width + BORDER_W).max(460.).ceil(),
+            s.height.ceil() + BAR + BORDER_W,
+        )
     }
     pub fn pin(&mut self) -> Task<Msg> {
         let [x, y, w, h] = self.region.unwrap();
@@ -38,16 +67,65 @@ impl Pane {
         window::resize(self.id, self.window_size())
     }
     pub fn pin_view(&self) -> Element<'_, Msg> {
-        let b =
-            |label, a|
-                button(text(label).size(14)).on_press(Msg::Do(self.id, a));
-        let grip =
-            mouse_area(container(text("⠿")).center_x(Fill).height(BAR)).on_press(Msg::Do(self.id,
-                        Drag)).interaction(mouse::Interaction::Grab);
-        let bar =
-            row![grip,b("对比原文",Compare),b("复制译文",CopyText),b("复制图片",CopyImage),b("另存 PNG",Save),b("关闭",Close)].height(BAR).spacing(4).align_y(Center);
+        let is_original = self.sheet.as_ref().is_some_and(Sheet::original);
+        let tb = |label: &'static str, action: Action, active: bool| {
+            button(text(label).size(12))
+                .padding(Padding::from([5, 8]))
+                .style(theme::btn_toolbar(active))
+                .on_press(Msg::Do(self.id, action))
+        };
+        let muted_float = Color::from_rgba(
+            theme::FLOAT_TEXT.r,
+            theme::FLOAT_TEXT.g,
+            theme::FLOAT_TEXT.b,
+            0.72,
+        );
+        let grip = mouse_area(
+            container(text("⠿").size(13).color(muted_float))
+                .padding(Padding::from([0, 6]))
+                .width(Fill)
+                .height(Fill)
+                .align_y(Center),
+        )
+        .on_press(Msg::Do(self.id, Drag))
+        .interaction(mouse::Interaction::Grab);
+
+        let zoom_pct = format!("{}%", (self.zoom * 100.0).round() as u32);
+        let bar = container(
+            row![
+                grip,
+                tb("对比原文", Compare, is_original),
+                tb("复制译文", CopyText, false),
+                tb("复制图片", CopyImage, false),
+                tb("另存", Save, false),
+                bar_sep(),
+                text(zoom_pct).size(12).color(muted_float),
+                bar_sep(),
+                tb("关闭", Close, false),
+            ]
+            .spacing(4)
+            .height(Fill)
+            .align_y(Center),
+        )
+        .width(Fill)
+        .height(BAR)
+        .padding(Padding::from([4, 6]))
+        .style(theme::floating_bar);
+
         let size = self.scaled();
-        column![bar,container(self.canvas().width(size.width).height(size.height)).center_x(Fill)].into()
+        let framed = container(
+            container(self.canvas().width(size.width).height(size.height))
+                .padding(1)
+                .style(image_frame_style),
+        )
+        .width(Fill)
+        .center_x(Fill);
+
+        container(column![bar, framed].width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(theme::canvas)
+            .into()
     }
 }
 pub fn save(image: &RgbaImage) -> Result<PathBuf, String> {

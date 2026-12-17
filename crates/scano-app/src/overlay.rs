@@ -1,11 +1,29 @@
-use crate::{Msg, Action::*, Action, pipeline::Document};
+use crate::{Action, Action::*, Msg, pipeline::Document, theme};
 use iced::{
     *,
-    widget::{canvas, button, text, image::Handle, pin, responsive, row, stack},
+    widget::{button, canvas, container, image::Handle, pin, responsive, row, stack, text},
 };
 use image::RgbaImage;
-use scano_core::{model::*, layout::{hit_test, slice_selected_text}};
+use scano_core::{layout::{hit_test, slice_selected_text}, model::*};
 use std::sync::Arc;
+
+const FLOAT_ERROR_TEXT: Color = Color {
+    r: 0xFC as f32 / 255.0,
+    g: 0xA5 as f32 / 255.0,
+    b: 0xA5 as f32 / 255.0,
+    a: 1.0,
+};
+
+fn toolbar_sep<'a>() -> Element<'a, Msg> {
+    container(text(""))
+        .width(1)
+        .height(16)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::FLOAT_BORDER)),
+            ..Default::default()
+        })
+        .into()
+}
 
 fn handle(i: &RgbaImage) -> Handle {
     Handle::from_rgba(i.width(), i.height(), i.as_raw().clone())
@@ -160,41 +178,87 @@ impl Pane {
             let r = self.rect(size);
             let bar: Element<Msg> = if self.loading {
                 let status = if self.ocr { "识别中…" } else { "识别翻译中…" };
-                widget::container(text(status)).padding(5).style(widget::container::dark).into()
+                container(text(status).size(13).color(theme::FLOAT_TEXT))
+                    .padding(Padding::from([7, 14]))
+                    .style(theme::floating_bar)
+                    .into()
             } else if let Some(sheet) = &self.sheet {
-                let b = |label, action| button(text(label).size(14)).on_press(Msg::Do(self.id, action));
+                let tb = |label: &'a str, action: Action, active: bool| {
+                    button(text(label).size(13))
+                        .padding(Padding::from([5, 9]))
+                        .style(theme::btn_toolbar(active))
+                        .on_press(Msg::Do(self.id, action))
+                };
                 let source = if sheet.doc.ocr_offline {
                     format!("离线 OCR · {profile}")
                 } else {
                     profile.to_string()
                 };
-                row![
-                    b("对比原文 (Space)", Compare),
-                    button(text(format!("切换翻译源 · {source}")).size(14))
+                let content = row![
+                    tb("对比原文", Compare, sheet.original()),
+                    button(text(source).size(13))
+                        .padding(Padding::from([5, 9]))
+                        .style(theme::btn_toolbar(false))
                         .on_press(Msg::Do(self.id, Switch)),
-                    b("复制译文", CopyText),
-                    b("复制原文", CopySource),
-                    b("浮窗对比", ToPopup),
-                    b("钉在屏幕上", Pin),
-                    b("关闭 (Esc)", Close)
-                ].spacing(3).wrap().into()
-            } else if self.error.is_some() {
-                button("关闭 (Esc)").on_press(Msg::Do(self.id, Close)).into()
+                    toolbar_sep(),
+                    tb("复制译文", CopyText, false),
+                    tb("复制原文", CopySource, false),
+                    toolbar_sep(),
+                    tb("钉屏", Pin, false),
+                    tb("浮窗对比", ToPopup, false),
+                    toolbar_sep(),
+                    tb("关闭", Close, false),
+                ]
+                .spacing(4)
+                .align_y(Center);
+                container(content)
+                    .padding(Padding::from([5, 6]))
+                    .style(theme::floating_bar)
+                    .into()
+            } else if let Some(e) = &self.error {
+                let content = row![
+                    text(e).size(13).color(FLOAT_ERROR_TEXT),
+                    toolbar_sep(),
+                    button(text("关闭").size(13))
+                        .padding(Padding::from([4, 9]))
+                        .style(theme::btn_toolbar(false))
+                        .on_press(Msg::Do(self.id, Close)),
+                ]
+                .spacing(8)
+                .align_y(Center);
+                container(content)
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::floating_bar)
+                    .into()
             } else {
                 return self.canvas().into()
             };
-            let x = r.x.min((size.width - 800.).max(0.));
-            let y = if self.loading {
-                r.y.min(size.height - 35.)
-            } else if r.y + r.height + 45. < size.height {
-                r.y + r.height + 6.
+
+            let x = if self.loading {
+                (r.x + (r.width - 130.).max(0.) * 0.5).clamp(8., (size.width - 160.).max(8.))
             } else {
-                r.y - 42.
-            }.max(0.);
+                r.x.clamp(8., (size.width - 600.).max(8.))
+            };
+            let y = if self.loading {
+                if r.y + r.height + 48. < size.height {
+                    r.y + r.height + 8.
+                } else if r.y > 48. {
+                    r.y - 42.
+                } else {
+                    (r.y + r.height * 0.5 - 18.).clamp(8., (size.height - 44.).max(8.))
+                }
+            } else if r.y + r.height + 52. < size.height {
+                r.y + r.height + 8.
+            } else {
+                (r.y - 46.).max(8.)
+            };
             let mut layers = stack![self.canvas(), pin(bar).x(x).y(y)];
-            if let Some(e) = &self.error {
-                let error = widget::container(text(e)).padding(5).style(widget::container::dark);
-                layers = layers.push(pin(error).x(x).y(if y < 40. { y + 40. } else { y - 40. }));
+            if self.sheet.is_some() && let Some(e) = &self.error {
+                let error = container(text(e).size(13).color(FLOAT_ERROR_TEXT))
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::floating_bar);
+                let ey = if y < 48. { y + 44. } else { y - 42. };
+                layers = layers.push(pin(error).x(x).y(ey));
             }
             layers.into()
         }).into()
@@ -263,8 +327,47 @@ impl canvas::Program<Msg> for Pane {
                 }
             }
             if r.area() > 0. {
-                mask.stroke_rectangle(r.position(), r.size(),
-                    canvas::Stroke::default().with_color(Color::WHITE))
+                mask.stroke_rectangle(
+                    r.position(),
+                    r.size(),
+                    canvas::Stroke::default()
+                        .with_color(theme::ACCENT)
+                        .with_width(1.5),
+                );
+                if self.anchor.is_some() && self.sheet.is_none() && let Some([_, _, rw, rh]) = self.region {
+                    let label = format!("{rw} × {rh}");
+                    let badge_w = (label.chars().count() as f32 * 7.2 + 16.).max(64.);
+                    let badge_h = 22.;
+                    let (bx, by) = if r.y >= badge_h + 8. {
+                        (r.x, r.y - badge_h - 6.)
+                    } else if r.y + r.height + badge_h + 8. <= size.height {
+                        ((r.x + r.width - badge_w).max(4.), r.y + r.height + 6.)
+                    } else {
+                        (r.x + 8., r.y + 8.)
+                    };
+                    let bx = bx.clamp(4., (size.width - badge_w - 4.).max(4.));
+                    let pill = canvas::Path::rounded_rectangle(
+                        Point::new(bx, by),
+                        Size::new(badge_w, badge_h),
+                        6.0.into(),
+                    );
+                    mask.fill(&pill, theme::FLOAT_BG);
+                    mask.stroke(
+                        &pill,
+                        canvas::Stroke::default()
+                            .with_color(theme::FLOAT_BORDER)
+                            .with_width(1.0),
+                    );
+                    mask.fill_text(canvas::Text {
+                        content: label,
+                        position: Point::new(bx + badge_w * 0.5, by + badge_h * 0.5),
+                        color: theme::FLOAT_TEXT,
+                        size: 12.0.into(),
+                        align_x: text::Alignment::Center,
+                        align_y: alignment::Vertical::Center,
+                        ..Default::default()
+                    });
+                }
             }
             layers.push(mask.into_geometry());
         }
@@ -280,9 +383,11 @@ impl canvas::Program<Msg> for Pane {
                         r.height / s.image_height as f32);
                 for hit in &p.glyph_hitboxes[a.min(b)..=a.max(b)] {
                     let t = hit.rect;
-                    high.fill_rectangle(Point::new(r.x + t.x * sx,
-                            r.y + t.y * sy), Size::new(t.w * sx, t.h * sy),
-                        Color::from_rgba(0.1, 0.45, 1., 0.38));
+                    high.fill_rectangle(
+                        Point::new(r.x + t.x * sx, r.y + t.y * sy),
+                        Size::new(t.w * sx, t.h * sy),
+                        Color::from_rgba(theme::ACCENT.r, theme::ACCENT.g, theme::ACCENT.b, 0.34),
+                    );
                 }
                 layers.push(high.into_geometry());
             }
