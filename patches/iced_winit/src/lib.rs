@@ -82,28 +82,6 @@ fn win32_hwnd(
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn win32_set_dwm_bool(
-    window: &winit::window::Window,
-    attr: u32,
-    enabled: bool,
-) {
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-
-    let Some(hwnd) = win32_hwnd(window) else {
-        return;
-    };
-    let value: i32 = i32::from(enabled);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            attr,
-            (&raw const value).cast::<std::ffi::c_void>(),
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
-}
-
-#[cfg(windows)]
 fn win32_set_dwm_i32(window: &winit::window::Window, attr: u32, value: i32) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 
@@ -785,7 +763,7 @@ async fn run_instance<P>(
                 #[cfg(windows)]
                 {
                     win32_disable_transitions(&window.raw);
-                    if settings.resizable && settings.level == window::Level::Normal {
+                    if window.raw.is_resizable() && window.raw.fullscreen().is_none() {
                         win32_round_corners(&window.raw);
                     }
                     if make_visible {

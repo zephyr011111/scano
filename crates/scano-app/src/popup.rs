@@ -123,6 +123,7 @@ pub enum Event {
     SpeakDone(String),
     SplitStart,
     SplitMove(f32),
+    #[allow(dead_code)]
     SplitEnd,
     SplitReset,
     Start(u64),
