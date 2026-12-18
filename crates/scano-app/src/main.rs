@@ -147,7 +147,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => "Scano".into(),
         })
         .theme(|app: &App, id: window::Id| match app.windows.get(&id) {
-            Some(WindowKind::Pane(p)) if p.screen.is_none() => theme::pin_theme(),
+            Some(WindowKind::Pane(p)) if p.screen.is_none() && cfg!(not(windows)) => {
+                theme::pin_theme()
+            }
             Some(WindowKind::Pane(_)) => theme::overlay_theme(),
             _ => theme::app_theme(),
         })
@@ -180,7 +182,7 @@ enum Action {
 enum Msg {
     Settings(window::Id, settings::Event),
     Command(IpcCommand),
-    Captured(bool, Result<Option<(Arc<RgbaImage>, Option<[u32; 4]>)>, String>),
+    Captured(bool, Result<Option<(Arc<RgbaImage>, f32, Option<[u32; 4]>)>, String>),
     Done(window::Id, Result<Output, String>),
     Do(window::Id, Action),
     Popup(window::Id, popup::Event),
@@ -200,7 +202,7 @@ fn release_selector() {
     }
 }
 
-async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, Option<[u32; 4]>)>, String> {
+async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32; 4]>)>, String> {
     let screen = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
         capture_screen(),
@@ -211,13 +213,14 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, Option<[u32; 4]>
         Ok(Err(e)) => return Err(e.to_string()),
         Err(_) => return Err("截屏超时".into()),
     };
+    let scale = screen.scale_factor.max(0.5);
     let img = Arc::new(screen.image);
     // On Windows, keep selection, loading, and translated overlay inside one
     // single wgpu window (like Snipaste/Flameshot) to avoid DWM borderless
     // fullscreen handoff flicker and temp-file RGBA round-trips.
     #[cfg(windows)]
     {
-        return Ok(Some((img, None)));
+        return Ok(Some((img, scale, None)));
     }
     #[cfg(not(windows))]
     {
@@ -273,7 +276,7 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, Option<[u32; 4]>
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        Ok(Some((img, Some([nums[0], nums[1], nums[2], nums[3]]))))
+        Ok(Some((img, scale, Some([nums[0], nums[1], nums[2], nums[3]]))))
     } else {
         drop(stdin);
         let _ = child.kill().await;
@@ -563,7 +566,7 @@ impl App {
                 match result {
                     Err(e) => eprintln!("截图失败 {e}"),
                     Ok(None) => (),
-                    Ok(Some((img, region))) => {
+                    Ok(Some((img, scale, region))) => {
                         let (id, open) =
                             window::open(window::Settings {
                                     #[cfg(target_os="linux")]
@@ -571,6 +574,20 @@ impl App {
                                         application_id: "scano".into(),
                                         ..Default::default()
                                     },
+                                    // Avoid winit Fullscreen::Borderless on Windows so DWM does
+                                    // not trigger MarkFullscreenWindow / DirectFlip transitions.
+                                    #[cfg(windows)]
+                                    fullscreen: false,
+                                    #[cfg(windows)]
+                                    resizable: false,
+                                    #[cfg(windows)]
+                                    size: iced::Size::new(
+                                        (img.width() as f32 / scale).ceil(),
+                                        (img.height() as f32 / scale).ceil(),
+                                    ),
+                                    #[cfg(windows)]
+                                    position: window::Position::Specific(Point::ORIGIN),
+                                    #[cfg(not(windows))]
                                     fullscreen: true,
                                     decorations: false,
                                     transparent: false,
@@ -581,6 +598,7 @@ impl App {
                             self.cfg.translate_profiles.iter().position(|p|
                                         p.id == self.cfg.screenshot_default_id).unwrap_or(0);
                         let mut pane = Pane::new(id, img.clone(), ocr, index);
+                        pane.scale_factor = scale;
                         let task = if let Some(region) = region {
                             pane.region = Some(region);
                             pane.loading = true;
@@ -766,14 +784,12 @@ impl App {
                                 let (pinned_pane, open) = p.clone_for_pin();
                                 let pid = pinned_pane.id;
                                 self.windows.insert(pid, WindowKind::Pane(pinned_pane));
-                                let query_scale = open.chain(Task::batch([
+                                // On Windows, `open` resolves only after the first frame is
+                                // presented, DwmFlush completes, and DWMWA_CLOAK is cleared.
+                                return open.chain(Task::batch([
                                     window::scale_factor(pid).map(move |f| Msg::Rescaled(pid, f)),
-                                    Task::perform(
-                                        tokio::time::sleep(std::time::Duration::from_millis(120)),
-                                        move |()| Msg::Do(id, Close),
-                                    ),
+                                    Task::done(Msg::Do(id, Close)),
                                 ]));
-                                return query_scale
                             }
                             Switch if !pinned && !self.cfg.translate_profiles.is_empty()
                                 => {

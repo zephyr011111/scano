@@ -13,5 +13,7 @@ strip = true
 
 [patch.crates-io]
 # Handle synchronous `Some(new_size)` from winit's Wayland `request_inner_size`
-# so programmatic window resize (including growing) rebuilds the viewport/surface.
+# and cloak Windows windows until the first DWM-flushed frame is presented.
 iced_winit = { path = "patches/iced_winit" }
+# Upload screenshots synchronously on the first frame (raise 2 MiB threshold).
+iced_wgpu = { path = "patches/iced_wgpu" }

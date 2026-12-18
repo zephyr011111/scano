@@ -80,6 +80,10 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                #[cfg(windows)]
+                cloaked: false,
+                #[cfg(windows)]
+                pending_on_open: None,
                 preedit: None,
                 ime_state: None,
             },
@@ -171,6 +175,12 @@ where
     pub surface_version: u64,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    /// Whether the Win32 window is DWM-cloaked until its first presented frame.
+    #[cfg(windows)]
+    pub cloaked: bool,
+    /// Deferred `window::open` completion sender resolved after first present on Windows.
+    #[cfg(windows)]
+    pub pending_on_open: Option<crate::futures::futures::channel::oneshot::Sender<Id>>,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
 }

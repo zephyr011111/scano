@@ -118,7 +118,9 @@ impl Pane {
                 ..Default::default()
             },
             decorations: false,
-            transparent: true,
+            // DX12 DxgiFromHwnd only exposes CompositeAlphaMode::Opaque; keep
+            // pin opaque on Windows to avoid alpha=0 black-flash artifacts.
+            transparent: cfg!(not(windows)),
             resizable: true,
             level: window::Level::AlwaysOnTop,
             size: win,

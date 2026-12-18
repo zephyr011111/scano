@@ -109,6 +109,13 @@ version = "0.2"
 optional = true
 default-features = false
 
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+]
+
 [lints.clippy]
 default_trait_access = "deny"
 filter_map_next = "deny"

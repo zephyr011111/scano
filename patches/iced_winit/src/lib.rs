@@ -64,6 +64,67 @@ use std::mem::ManuallyDrop;
 use std::slice;
 use std::sync::Arc;
 
+#[cfg(windows)]
+fn win32_hwnd(
+    window: &winit::window::Window,
+) -> Option<*mut core::ffi::c_void> {
+    use crate::runtime::window::raw_window_handle::{
+        HasWindowHandle as _, RawWindowHandle,
+    };
+
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => {
+            Some(handle.hwnd.get() as *mut core::ffi::c_void)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn win32_set_dwm_bool(
+    window: &winit::window::Window,
+    attr: u32,
+    enabled: bool,
+) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+    let Some(hwnd) = win32_hwnd(window) else {
+        return;
+    };
+    let value: i32 = i32::from(enabled);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            (&raw const value).cast::<core::ffi::c_void>(),
+            core::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn win32_disable_transitions(window: &winit::window::Window) {
+    use windows_sys::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED;
+    win32_set_dwm_bool(window, DWMWA_TRANSITIONS_FORCEDISABLED as u32, true);
+}
+
+#[cfg(windows)]
+fn win32_set_cloaked(window: &winit::window::Window, cloaked: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAK;
+    win32_set_dwm_bool(window, DWMWA_CLOAK as u32, cloaked);
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn win32_flush_and_uncloak(window: &winit::window::Window) {
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+    unsafe {
+        let _ = DwmFlush();
+    }
+    win32_set_cloaked(window, false);
+}
+
 /// Runs a [`Program`] with the provided settings.
 pub fn run<P>(program: P) -> Result<(), Error>
 where
@@ -698,6 +759,17 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.insert(id, user_interface::Cache::default());
 
+                #[cfg(windows)]
+                {
+                    win32_disable_transitions(&window.raw);
+                    if make_visible {
+                        win32_set_cloaked(&window.raw, true);
+                        window.cloaked = true;
+                        window.raw.set_visible(true);
+                        window.raw.request_redraw();
+                    }
+                }
+                #[cfg(not(windows))]
                 if make_visible {
                     window.raw.set_visible(true);
                 }
@@ -714,6 +786,13 @@ async fn run_instance<P>(
                     clipboard = Clipboard::connect(window.raw.clone());
                 }
 
+                #[cfg(windows)]
+                if window.cloaked {
+                    window.pending_on_open = Some(on_open);
+                } else {
+                    let _ = on_open.send(id);
+                }
+                #[cfg(not(windows))]
                 let _ = on_open.send(id);
                 is_window_opening = false;
             }
@@ -992,6 +1071,16 @@ async fn run_instance<P>(
                         ) {
                             Ok(()) => {
                                 present_span.finish();
+                                #[cfg(windows)]
+                                if window.cloaked {
+                                    window.cloaked = false;
+                                    win32_flush_and_uncloak(&window.raw);
+                                    if let Some(on_open) =
+                                        window.pending_on_open.take()
+                                    {
+                                        let _ = on_open.send(id);
+                                    }
+                                }
                             }
                             Err(error) => match error {
                                 compositor::SurfaceError::OutOfMemory => {
