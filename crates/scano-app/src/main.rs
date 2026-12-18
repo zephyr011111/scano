@@ -147,9 +147,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => "Scano".into(),
         })
         .theme(|app: &App, id: window::Id| match app.windows.get(&id) {
-            #[cfg(not(windows))]
-            Some(WindowKind::Pane(_)) | None => theme::pin_theme(),
-            #[cfg(windows)]
+            Some(WindowKind::Pane(p)) if p.screen.is_none() && cfg!(not(windows)) => {
+                theme::pin_theme()
+            }
             Some(WindowKind::Pane(_)) => theme::overlay_theme(),
             _ => theme::app_theme(),
         })
@@ -189,8 +189,6 @@ enum Msg {
     Ocr(window::Id, ocr_popup::Event),
     Key(window::Id, keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
     OverlayReady,
-    #[cfg(not(windows))]
-    ForceClose(window::Id),
     Rescaled(window::Id, f32),
     Closed(window::Id),
 }
@@ -217,11 +215,74 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32
     };
     let scale = screen.scale_factor.max(0.5);
     let img = Arc::new(screen.image);
-    // Keep selection, loading, and translated overlay inside one single wgpu
-    // window on both Windows and Linux so finishing a selection never destroys
-    // a separate fullscreen window (which triggers Mutter's scale-down close
-    // animation and DWM flicker).
-    Ok(Some((img, scale, None)))
+    // On Windows, keep selection, loading, and translated overlay inside one
+    // single wgpu window (like Snipaste/Flameshot) to avoid DWM borderless
+    // fullscreen handoff flicker and temp-file RGBA round-trips.
+    #[cfg(windows)]
+    {
+        return Ok(Some((img, scale, None)));
+    }
+    #[cfg(not(windows))]
+    {
+    let (w, h) = (screen.width, screen.height);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = {
+        #[cfg(target_os = "linux")]
+        {
+            let shm = std::path::PathBuf::from("/dev/shm");
+            if shm.is_dir() { shm } else { std::env::temp_dir() }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::temp_dir()
+        }
+    };
+    let tmp = dir.join(format!("scano-sel-{}-{seq}.rgba", std::process::id()));
+    let img_write = img.clone();
+    let tmp_write = tmp.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(&tmp_write, img_write.as_raw()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = tokio::process::Command::new(exe)
+        .args(["_select", &tmp.to_string_lossy(), &w.to_string(), &h.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or("selector stdout unavailable")?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut line = String::new();
+    use tokio::io::AsyncBufReadExt;
+    let read_res = reader.read_line(&mut line).await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let nums: Vec<u32> = line
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    if read_res.is_ok() && nums.len() == 4 {
+        // Keep stdin open so the selector keeps covering the desktop until our
+        // fullscreen overlay has rendered its first frame.
+        if let Ok(mut guard) = SELECTOR_HOLD.lock() {
+            *guard = stdin;
+        }
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(Some((img, scale, Some([nums[0], nums[1], nums[2], nums[3]]))))
+    } else {
+        drop(stdin);
+        let _ = child.kill().await;
+        Ok(None)
+    }
+    }
 }
 
 fn system_ui_font() -> iced::Font {
@@ -345,7 +406,7 @@ impl App {
             Some(WindowKind::Popup(state)) => return state.view().map(move |e| Msg::Popup(id,e)),
             Some(WindowKind::Ocr(state)) => return state.view().map(move |e| Msg::Ocr(id, e)),
             Some(WindowKind::Pane(p)) => p,
-            None => return iced::widget::Space::new().into(),
+            None => return iced::widget::text("").into(),
         };
         if p.screen.is_none() {
             p.pin_view()
@@ -382,32 +443,6 @@ impl App {
         let query = source.map_or_else(Task::none, |s|
             self.update(Msg::Popup(id, popup::Event::Prefill(s))));
         Task::batch([open.chain(iced::widget::operation::focus("popup-input")), query])
-    }
-
-    fn close_window(&mut self, id: window::Id) -> Task<Msg> {
-        let removed = self.windows.remove(&id);
-        let is_overlay = matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
-        if let Some(WindowKind::Settings(s)) = removed
-            && s.is_recording_hotkey()
-        {
-            #[cfg(windows)]
-            if let Some(hm) = &mut self.hotkeys {
-                let _ = hm.reload(&self.cfg.hotkeys);
-            }
-        }
-        release_selector();
-        #[cfg(not(windows))]
-        if is_overlay {
-            // Paint one fully transparent frame (None -> empty Space + transparent
-            // theme) before destroying so GNOME/Mutter's scale-down close animation
-            // animates an invisible buffer instead of a shrinking dark sheet.
-            return Task::perform(
-                async { tokio::time::sleep(std::time::Duration::from_millis(40)).await },
-                move |()| Msg::ForceClose(id),
-            );
-        }
-        let _ = is_overlay;
-        window::close(id)
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -526,11 +561,6 @@ impl App {
                 return self.update(Msg::Do(id, a));
             }
             Msg::OverlayReady => release_selector(),
-            #[cfg(not(windows))]
-            Msg::ForceClose(id) => {
-                self.windows.remove(&id);
-                return window::close(id);
-            }
             Msg::Captured(ocr, result) => {
                 self.capturing = false;
                 match result {
@@ -560,7 +590,7 @@ impl App {
                                     #[cfg(not(windows))]
                                     fullscreen: true,
                                     decorations: false,
-                                    transparent: cfg!(not(windows)),
+                                    transparent: false,
                                     level: window::Level::AlwaysOnTop,
                                     ..Default::default()
                                 });
@@ -663,7 +693,8 @@ impl App {
                             Ok(()) => "已自动复制到剪贴板，可直接编辑".into(),
                             Err(e) => format!("自动复制失败：{e}"),
                         };
-                        let close_old = self.close_window(id);
+                        self.windows.remove(&id);
+                        release_selector();
                         let (ocr_id, open) = window::open(window::Settings {
                             #[cfg(target_os = "linux")]
                             platform_specific: window::settings::PlatformSpecific {
@@ -681,7 +712,7 @@ impl App {
                             WindowKind::Ocr(ocr_popup::OcrState::new(&t, status)),
                         );
                         return Task::batch([
-                            close_old,
+                            window::close(id),
                             open.discard()
                                 .chain(iced::widget::operation::focus("ocr-output")),
                         ]);
@@ -692,13 +723,27 @@ impl App {
                     Err(e) => { eprintln!("{e}"); p.error = Some(e) }
                 }
             }
-            Msg::Do(id, Close) => return self.close_window(id),
+            Msg::Do(id, Close) => {
+                if let Some(WindowKind::Settings(s)) = self.windows.remove(&id)
+                    && s.is_recording_hotkey()
+                {
+                    #[cfg(windows)]
+                    if let Some(hm) = &mut self.hotkeys {
+                        let _ = hm.reload(&self.cfg.hotkeys);
+                    }
+                }
+                release_selector();
+                return window::close(id)
+            }
             Msg::Do(id, a) => {
                 let Some(WindowKind::Pane(p)) =
                     self.windows.get_mut(&id) else { return Task::none() };
                 let pinned = p.screen.is_none();
                 match a {
-                    RightClose => return self.close_window(id),
+                    RightClose => {
+                        self.windows.remove(&id);
+                        return window::close(id)
+                    }
                     Drag if pinned => return window::drag(id),
                     Zoom(d) if pinned => return p.zoom(d),
                     Select(region) if !p.loading && p.sheet.is_none() => {
@@ -732,8 +777,8 @@ impl App {
                             }
                             ToPopup if !pinned => {
                                 let source = sheet.copy(CopySource);
-                                let close_old = self.close_window(id);
-                                return Task::batch([close_old, self.popup(source)])
+                                self.windows.remove(&id);
+                                return Task::batch([window::close(id), self.popup(source)])
                             }
                             Pin if !pinned => {
                                 let (pinned_pane, open) = p.clone_for_pin();
