@@ -197,6 +197,8 @@ enum Msg {
     Key(window::Id, keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
     OverlayReady,
     ResizeDrag(window::Id, window::Direction),
+    SplitCursor(window::Id, f32),
+    SplitRelease(window::Id),
     Rescaled(window::Id, f32),
     Closed(window::Id),
 }
@@ -403,6 +405,10 @@ fn events() -> Subscription<Msg> {
                             return Some(Msg::Rescaled(id, factor)),
                         Event::Window(window::Event::Closed) =>
                             return Some(Msg::Closed(id)),
+                        Event::Mouse(mouse::Event::CursorMoved { position }) =>
+                            return Some(Msg::SplitCursor(id, position.x)),
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) =>
+                            return Some(Msg::SplitRelease(id)),
                         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
                             => RightClose,
                         Event::Mouse(mouse::Event::WheelScrolled { delta }) =>
@@ -598,6 +604,7 @@ impl App {
     fn close_window(&mut self, id: window::Id) -> Task<Msg> {
         let removed = self.windows.remove(&id);
         let was_overlay = matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
+        let was_popup = matches!(removed, Some(WindowKind::Popup(_)));
         if let Some(WindowKind::Settings(s)) = removed
             && s.is_recording_hotkey()
         {
@@ -614,7 +621,12 @@ impl App {
         } else {
             Task::none()
         };
-        Task::batch([window::close(id), release])
+        let stop_tts = if was_popup {
+            Task::future(scano_platform::tts::stop()).discard()
+        } else {
+            Task::none()
+        };
+        Task::batch([window::close(id), release, stop_tts])
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -654,7 +666,11 @@ impl App {
             }
             Msg::Command(Quit) => {
                 release_selector();
-                return schedule_release_anim(0).chain(iced::exit())
+                return Task::batch([
+                    schedule_release_anim(0),
+                    Task::future(scano_platform::tts::stop()).discard(),
+                ])
+                .chain(iced::exit())
             }
             Msg::Command(c @ (CaptureTranslate | CaptureOcr)) => {
                 if !self.capturing &&
@@ -764,6 +780,23 @@ impl App {
             }
             Msg::OverlayReady => release_selector(),
             Msg::ResizeDrag(id, dir) => return window::drag_resize(id, dir),
+            Msg::SplitCursor(id, x) => {
+                if let Some(WindowKind::Popup(s)) = self.windows.get_mut(&id)
+                    && s.dragging_split
+                {
+                    let win_w = self.geometry.size.map_or(980.0, |sz| sz.width);
+                    let avail = (win_w - 58.0).max(200.0);
+                    let ratio = (x - 29.0) / avail;
+                    let _ = s.update(popup::Event::SplitMove(ratio), &self.cfg, &mut self.clipboard);
+                }
+            }
+            Msg::SplitRelease(id) => {
+                if let Some(WindowKind::Popup(s)) = self.windows.get_mut(&id)
+                    && s.dragging_split
+                {
+                    s.dragging_split = false;
+                }
+            }
             Msg::Captured(ocr, result) => {
                 self.capturing = false;
                 match result {

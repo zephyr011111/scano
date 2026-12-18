@@ -897,7 +897,7 @@ impl SettingsState {
         })
         .style(theme::sidebar);
 
-        let v_divider = rule::vertical(1).style(theme::rule_divider);
+        let v_divider = container(text("")).width(1).height(Fill).style(theme::v_divider_fade);
 
         let path = AppConfig::default_path().unwrap_or_default();
         let mut body = column![].spacing(12).width(Fill).padding(Padding {

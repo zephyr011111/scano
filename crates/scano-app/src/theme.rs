@@ -473,6 +473,22 @@ pub fn divider(_: &Theme) -> container::Style {
     }
 }
 
+/// Vertical 1px hairline that softly dissolves into the bottom tide glow.
+pub fn v_divider_fade(_: &Theme) -> container::Style {
+    let top = rgba(31, 30, 27, 0.11);
+    let mid = rgba(31, 30, 27, 0.08);
+    container::Style {
+        background: Some(Background::Gradient(Gradient::Linear(
+            gradient::Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, top)
+                .add_stop(0.62, mid)
+                .add_stop(0.88, Color::TRANSPARENT)
+                .add_stop(1.0, Color::TRANSPARENT),
+        ))),
+        ..Default::default()
+    }
+}
+
 pub fn rule_divider(_: &Theme) -> rule::Style {
     rule::Style {
         color: BORDER,

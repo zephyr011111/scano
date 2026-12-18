@@ -22,6 +22,7 @@ pub enum Icon {
     Minimize,
     Maximize,
     Volume,
+    Stop,
     History,
     Settings,
     Grip,
@@ -212,6 +213,12 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 w.move_to(p(12.8, 4.0));
                 w.quadratic_curve_to(p(15.0, 8.0), p(12.8, 12.0));
                 frame.stroke(&w.build(), stroke);
+            }
+            Icon::Stop => {
+                frame.fill(
+                    &Path::rounded_rectangle(p(4.0, 4.0), Size::new(8.0 * s, 8.0 * s), (1.8 * s).into()),
+                    self.color,
+                );
             }
             Icon::History => {
                 frame.stroke(&Path::circle(p(8.2, 8.2), 5.3 * s), stroke);

@@ -280,7 +280,7 @@ fn cached_google() -> Result<Arc<dyn Translator>, Error> {
     Ok(c)
 }
 
-fn cached_bing_raw() -> Result<Arc<BingFreeTranslator>, Error> {
+pub(crate) fn cached_bing_raw() -> Result<Arc<BingFreeTranslator>, Error> {
     static CLIENT: OnceLock<Arc<BingFreeTranslator>> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());

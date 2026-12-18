@@ -5,6 +5,7 @@ use tokio::sync::Mutex;
 
 const HOME: &str = "https://cn.bing.com/translator";
 const ENDPOINT: &str = "https://cn.bing.com/ttranslatev3";
+const TTS_ENDPOINT: &str = "https://cn.bing.com/tfettts";
 const INVALID: TranslateError = TranslateError::Invalid("Bing");
 
 pub struct BingFreeTranslator {
@@ -54,6 +55,53 @@ pub(super) fn parse(v: &Value) -> Result<(String,Option<String>),TranslateError>
         .and_then(Value::as_str).map(String::from)))
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && c != '\n' && c != '\t' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn split_tts_chunks(text: &str, max_chars: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    let mut last_break: Option<(usize, usize)> = None;
+    for (idx, ch) in text.char_indices() {
+        count += 1;
+        let next = idx + ch.len_utf8();
+        if matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '\n' | ';' | '；') {
+            last_break = Some((next, count));
+        }
+        if count >= max_chars {
+            let cut = last_break
+                .filter(|&(_, c)| c >= max_chars / 3)
+                .map_or(next, |(b, _)| b);
+            let piece = text[start..cut].trim();
+            if !piece.is_empty() {
+                chunks.push(piece);
+            }
+            start = cut;
+            count = text[start..next].chars().count();
+            last_break = None;
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        chunks.push(tail);
+    }
+    chunks
+}
+
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 impl BingFreeTranslator {
@@ -70,6 +118,66 @@ impl BingFreeTranslator {
 
     pub async fn warmup(&self) {
         let _ = self.ticket().await;
+    }
+
+    /// Synthesize speech into MP3 bytes using Microsoft Bing Translator's free
+    /// Azure Neural voice endpoint (`cn.bing.com/tfettts`), reusing the cached session.
+    pub async fn synthesize(&self, text: &str, lang_code: &str) -> Result<Vec<u8>, TranslateError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (xml_lang, voice) = match lang_code.trim().to_ascii_lowercase().as_str() {
+            s if s.starts_with("zh-tw") || s.starts_with("zh-hk") || s.starts_with("zh-cht") => {
+                ("zh-TW", "zh-TW-HsiaoChenNeural")
+            }
+            s if s.starts_with("zh") => ("zh-CN", "zh-CN-XiaoxiaoNeural"),
+            s if s.starts_with("ja") => ("ja-JP", "ja-JP-NanamiNeural"),
+            s if s.starts_with("ko") => ("ko-KR", "ko-KR-SunHiNeural"),
+            s if s.starts_with("fr") => ("fr-FR", "fr-FR-DeniseNeural"),
+            s if s.starts_with("de") => ("de-DE", "de-DE-KatjaNeural"),
+            s if s.starts_with("es") => ("es-ES", "es-ES-ElviraNeural"),
+            _ => ("en-US", "en-US-JennyNeural"),
+        };
+
+        let mut all_mp3 = Vec::new();
+        for chunk in split_tts_chunks(trimmed, 420) {
+            let escaped = xml_escape(chunk);
+            let ssml = format!(
+                "<speak version='1.0' xml:lang='{xml_lang}'><voice xml:lang='{xml_lang}' name='{voice}'><prosody rate='0%'>{escaped}</prosody></voice></speak>"
+            );
+            let mut got = None;
+            for _ in 0..2 {
+                let (ig, iid, key, token) = self.ticket().await?;
+                let reply = self
+                    .http
+                    .post(TTS_ENDPOINT)
+                    .header("Referer", HOME)
+                    .query(&[
+                        ("isVertical", "1"),
+                        ("IG", ig.as_str()),
+                        ("IID", iid.as_str()),
+                    ])
+                    .form(&[
+                        ("ssml", ssml.as_str()),
+                        ("token", token.as_str()),
+                        ("key", key.as_str()),
+                    ])
+                    .send()
+                    .await?;
+                if reply.status().is_success() {
+                    let bytes = reply.bytes().await?;
+                    if bytes.len() > 256 {
+                        got = Some(bytes);
+                        break;
+                    }
+                }
+                *self.session.lock().await = None;
+            }
+            let bytes = got.ok_or(INVALID)?;
+            all_mp3.extend_from_slice(&bytes);
+        }
+        Ok(all_mp3)
     }
 
     async fn ticket(&self) -> Result<(String, String, String, String), TranslateError> {

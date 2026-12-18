@@ -119,7 +119,12 @@ pub enum Event {
     Edit(text_editor::Action), Prefill(String), SelectTarget(TargetLang), Swap,
     #[allow(dead_code)]
     Fold(usize), Copy(String),
-    Speak(String, String, Option<String>),
+    Speak(String, String, String, Option<String>),
+    SpeakDone(String),
+    SplitStart,
+    SplitMove(f32),
+    SplitEnd,
+    SplitReset,
     Start(u64),
     Translation(u64, usize, Result<Arc<TranslateResponse>, String>),
     Dictionary(u64, Result<Arc<DictEntry>, String>),
@@ -158,6 +163,9 @@ pub struct PopupState {
     cleared_at: Option<u64>,
     show_history: bool,
     search: String,
+    speaking_key: Option<String>,
+    split_ratio: Option<f32>,
+    pub dragging_split: bool,
 }
 
 fn source_lang(input: &str) -> &'static str {
@@ -190,8 +198,19 @@ async fn speak(value: String, lang: String, url: Option<String>) {
     if let Some(url) = url
         && let Some(bytes) = fetch_audio(&url).await
         && tts::play_audio_bytes(&bytes).await.is_ok()
-    { return }
-    if let Err(e) = tts::speak_text(&value,&lang).await { eprintln!("{e}") }
+    {
+        return;
+    }
+    if let Ok(bing) = crate::pipeline::cached_bing_raw()
+        && let Ok(bytes) = bing.synthesize(&value, &lang).await
+        && !bytes.is_empty()
+        && tts::play_audio_bytes(&bytes).await.is_ok()
+    {
+        return;
+    }
+    if let Err(e) = tts::speak_text(&value, &lang).await {
+        eprintln!("{e}")
+    }
 }
 
 impl PopupState {
@@ -360,7 +379,30 @@ impl PopupState {
                 self.dict = Some(result.into());
                 if ok { self.record(cfg.general.history_limit) }
             }
-            Speak(value,lang,url) => return Task::future(speak(value,lang,url)).discard(),
+            Speak(key, value, lang, url) => {
+                if self.speaking_key.as_deref() == Some(key.as_str()) {
+                    self.speaking_key = None;
+                    return Task::future(tts::stop()).discard();
+                }
+                self.speaking_key = Some(key.clone());
+                return Task::perform(speak(value, lang, url), move |()| Event::SpeakDone(key));
+            }
+            SpeakDone(key) => {
+                if self.speaking_key.as_deref() == Some(key.as_str()) {
+                    self.speaking_key = None;
+                }
+            }
+            SplitStart => self.dragging_split = true,
+            SplitMove(ratio) => {
+                if self.dragging_split {
+                    self.split_ratio = Some(ratio.clamp(0.18, 0.65));
+                }
+            }
+            SplitEnd => self.dragging_split = false,
+            SplitReset => {
+                self.split_ratio = None;
+                self.dragging_split = false;
+            }
             Copy(value) => if let Some(c) = clipboard {
                 if let Err(e) = c.set_text(value) { eprintln!("{e}") }
             },
@@ -413,7 +455,7 @@ impl PopupState {
         let tide_height = if self.show_history { 115.0 } else { 220.0 };
 
         let h_divider = || container(text("")).width(Fill).height(1).style(theme::divider);
-        let v_divider = || container(text("")).width(1).height(Fill).style(theme::divider);
+        let v_divider = || container(text("")).width(1).height(Fill).style(theme::v_divider_fade);
         fn tip<'a>(el: Element<'a, Event>, label: &'static str) -> Element<'a, Event> {
             tooltip(
                 el,
@@ -739,24 +781,28 @@ impl PopupState {
         let n_right = (n_dict + self.cards.len()).max(1);
         let total_cols = 1 + n_right;
 
+        let speaking = self.speaking_key.clone();
+        let split_ratio = self.split_ratio;
         let make_workspace = move |avail: Size| -> Element<'_, Event> {
-            let min_col_w = 210.0_f32;
-            let fits_all = avail.width / (total_cols as f32) >= min_col_w;
-            let col_pad = if total_cols >= 4 { 16.0 } else { 24.0 };
-            let col_w = |is_left: bool| -> Length {
-                if fits_all {
-                    Fill
-                } else if is_left {
-                    Length::Fixed((avail.width * 0.28).clamp(210.0, 320.0))
-                } else {
-                    Length::Fixed(224.0)
-                }
+            let default_ratio = 1.0 / (total_cols as f32);
+            let ratio = split_ratio.unwrap_or(default_ratio).clamp(0.18, 0.65);
+            let split_w = 9.0_f32;
+            let left_px = (avail.width * ratio)
+                .max(180.0)
+                .min((avail.width - 200.0 - split_w).max(180.0));
+            let right_avail = (avail.width - left_px - split_w).max(180.0);
+            let fits_right = right_avail / (n_right as f32) >= 196.0;
+            let col_pad = if total_cols >= 4 { 14.0 } else { 20.0 };
+            let right_col_w = if fits_right {
+                Fill
+            } else {
+                Length::Fixed(216.0)
             };
 
-            let small_btn = |kind: Icon, label: &'static str, ev: Event| {
+            let small_btn = |kind: Icon, color: Color, label: &'static str, ev: Event| {
                 tip(
                     button(
-                        container(icon(kind, 13.5, theme::GLYPH))
+                        container(icon(kind, 13.5, color))
                             .width(26)
                             .height(26)
                             .center_x(26)
@@ -769,6 +815,16 @@ impl PopupState {
                     .on_press(ev)
                     .into(),
                     label,
+                )
+            };
+
+            let speak_btn = |key: &str, value: String, lang: String, url: Option<String>, tip_idle: &'static str| {
+                let active = speaking.as_deref() == Some(key);
+                small_btn(
+                    if active { Icon::Stop } else { Icon::Volume },
+                    if active { theme::INK } else { theme::GLYPH },
+                    if active { "停止朗读" } else { tip_idle },
+                    Speak(key.to_owned(), value, lang, url),
                 )
             };
 
@@ -796,12 +852,14 @@ impl PopupState {
             }
             if has_input {
                 left_hdr = left_hdr
-                    .push(small_btn(
-                        Icon::Volume,
+                    .push(speak_btn(
+                        "src",
+                        input.clone(),
+                        source_lang(&input).into(),
+                        None,
                         "朗读原文",
-                        Speak(input.clone(), source_lang(&input).into(), None),
                     ))
-                    .push(small_btn(Icon::Trash, "清空", ClearInput));
+                    .push(small_btn(Icon::Trash, theme::GLYPH, "清空", ClearInput));
             }
 
             let left_col = container(
@@ -836,11 +894,11 @@ impl PopupState {
                 .width(Fill)
                 .height(Fill),
             )
-            .width(col_w(true))
+            .width(Length::Fixed(left_px))
             .height(Fill)
             .padding(Padding {
                 top: 4.0,
-                right: col_pad,
+                right: col_pad - 4.0,
                 bottom: 0.0,
                 left: 0.0,
             });
@@ -933,10 +991,16 @@ impl PopupState {
                                 } else {
                                     format!("{label} /{phonetic}/")
                                 };
+                                let dkey = format!("dict:{label}");
+                                let dactive = speaking.as_deref() == Some(dkey.as_str());
                                 phones = phones.push(
                                     button(
                                         row![
-                                            icon(Icon::Volume, 12.5, theme::GLYPH),
+                                            icon(
+                                                if dactive { Icon::Stop } else { Icon::Volume },
+                                                12.5,
+                                                if dactive { theme::INK } else { theme::GLYPH },
+                                            ),
                                             text(caption).size(12.5).color(theme::SECONDARY),
                                         ]
                                         .spacing(4)
@@ -944,7 +1008,7 @@ impl PopupState {
                                     )
                                     .padding(Padding::from([3, 6]))
                                     .style(theme::btn_ghost)
-                                    .on_press(Speak(d.word.clone(), "en".into(), url.clone())),
+                                    .on_press(Speak(dkey, d.word.clone(), "en".into(), url.clone())),
                                 );
                             }
                             dict = dict.push(phones.wrap());
@@ -997,7 +1061,7 @@ impl PopupState {
                     );
                 }
 
-                for c in &self.cards {
+                for (idx, c) in self.cards.iter().enumerate() {
                     let label = match &c.status {
                         Status::Ready(r) => r.provider_name.as_str(),
                         _ => c.id.as_str(),
@@ -1019,13 +1083,21 @@ impl PopupState {
                     .align_y(Center);
 
                     if let Some(value) = &ready_text {
+                        let ckey = format!("card:{idx}");
                         hdr = hdr
-                            .push(small_btn(
-                                Icon::Volume,
+                            .push(speak_btn(
+                                &ckey,
+                                value.clone(),
+                                target.clone(),
+                                None,
                                 "朗读译文",
-                                Speak(value.clone(), target.clone(), None),
                             ))
-                            .push(small_btn(Icon::Copy, "复制译文", Copy(value.clone())));
+                            .push(small_btn(
+                                Icon::Copy,
+                                theme::GLYPH,
+                                "复制译文",
+                                Copy(value.clone()),
+                            ));
                     }
 
                     let body_text: Element<'_, Event> = match &c.status {
@@ -1071,48 +1143,57 @@ impl PopupState {
                 }
             }
 
-            if fits_all {
-                let mut grid = row![left_col].width(Fill).height(Fill);
-                let last = right_cols.len().saturating_sub(1);
-                for (i, col_el) in right_cols.into_iter().enumerate() {
-                    let wrapped = container(col_el).width(col_w(false)).height(Fill).padding(
-                        Padding {
-                            top: 4.0,
-                            right: if i == last { 0.0 } else { col_pad },
-                            bottom: 0.0,
-                            left: col_pad,
-                        },
-                    );
-                    grid = grid.push(v_divider()).push(wrapped);
-                }
-                grid.into()
-            } else {
-                let mut strip = row![].height(Fill);
-                let last = right_cols.len().saturating_sub(1);
-                for (i, col_el) in right_cols.into_iter().enumerate() {
-                    if i > 0 {
-                        strip = strip.push(v_divider());
-                    }
-                    let wrapped = container(col_el).width(col_w(false)).height(Fill).padding(
-                        Padding {
-                            top: 4.0,
-                            right: if i == last { 8.0 } else { col_pad },
-                            bottom: 0.0,
-                            left: col_pad,
-                        },
-                    );
-                    strip = strip.push(wrapped);
-                }
-                let h_scroll = scrollable(strip)
-                    .width(Fill)
+            // Draggable main split handle (source <-> translation area ONLY;
+            // double-click resets to automatic equal width).
+            let main_split = mouse_area(
+                container(v_divider())
+                    .width(Length::Fixed(split_w))
                     .height(Fill)
-                    .direction(theme::slim_h_scrollbar_dir())
-                    .style(theme::scrollable);
-                row![left_col, v_divider(), h_scroll]
+                    .center_x(Length::Fixed(split_w)),
+            )
+            .on_press(SplitStart)
+            .on_double_click(SplitReset)
+            .interaction(iced::mouse::Interaction::ResizingHorizontally);
+
+            let mut strip = row![].height(Fill);
+            let last = right_cols.len().saturating_sub(1);
+            for (i, col_el) in right_cols.into_iter().enumerate() {
+                if i > 0 {
+                    strip = strip.push(v_divider());
+                }
+                let wrapped = container(col_el).width(right_col_w).height(Fill).padding(
+                    Padding {
+                        top: 4.0,
+                        right: if i == last {
+                            if fits_right { 0.0 } else { 8.0 }
+                        } else {
+                            col_pad
+                        },
+                        bottom: 0.0,
+                        left: if i == 0 { col_pad - 4.0 } else { col_pad },
+                    },
+                );
+                strip = strip.push(wrapped);
+            }
+
+            let right_area: Element<'_, Event> = if fits_right {
+                container(strip.width(Fill))
                     .width(Fill)
                     .height(Fill)
                     .into()
-            }
+            } else {
+                scrollable(strip)
+                    .width(Fill)
+                    .height(Fill)
+                    .direction(theme::slim_h_scrollbar_dir())
+                    .style(theme::scrollable)
+                    .into()
+            };
+
+            row![left_col, main_split, right_area]
+                .width(Fill)
+                .height(Fill)
+                .into()
         };
 
         let body = container(
