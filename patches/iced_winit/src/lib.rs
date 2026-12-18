@@ -1495,6 +1495,12 @@ fn run_action<'a, P, C>(
                 let _ = interfaces.remove(&id);
 
                 if let Some(window) = window_manager.remove(id) {
+                    #[cfg(windows)]
+                    {
+                        win32_disable_transitions(&window.raw);
+                        win32_set_cloaked(&window.raw, true);
+                        window.raw.set_visible(false);
+                    }
                     if clipboard.window_id() == Some(window.raw.id()) {
                         *clipboard = window_manager
                             .first()
