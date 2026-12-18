@@ -888,9 +888,7 @@ impl App {
                 match a {
                     RightClose => return self.close_window(id),
                     Drag if pinned => return window::drag(id),
-                    Hover(h) if pinned => {
-                        p.hovered = h;
-                    }
+                    Hover(h) if pinned => return p.set_hovered(h),
                     Zoom(d) if pinned => return p.zoom(d),
                     Select(region) if !p.loading && p.sheet.is_none() => {
                         if let Some((screen, _)) = &p.screen {

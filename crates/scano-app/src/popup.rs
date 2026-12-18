@@ -645,33 +645,7 @@ impl PopupState {
 
         // ── Main Translator Surface (Ivory Tide + Desktop Dual-Pane) ────────
         let on_wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let pin_el: Element<'_, Event> = if on_wayland {
-            tip(
-                button(icon(Icon::Pin, 16.5, theme::TERTIARY))
-                    .padding(Padding::from([7, 7]))
-                    .style(theme::btn_ghost)
-                    .into(),
-                "Wayland 下请按 Alt+Space 选「总在最前」",
-            )
-        } else {
-            tip(
-                button(icon(
-                    Icon::Pin,
-                    16.5,
-                    if self.pinned {
-                        theme::INK
-                    } else {
-                        theme::GLYPH
-                    },
-                ))
-                .padding(Padding::from([7, 7]))
-                .style(theme::btn_ghost)
-                .on_press(Pin)
-                .into(),
-                if self.pinned { "取消置顶" } else { "窗口置顶" },
-            )
-        };
-        let top_bar = row![
+        let mut top_bar = row![
             tip(
                 button(icon(Icon::History, 18.0, theme::GLYPH))
                     .padding(Padding::from([8, 8]))
@@ -704,20 +678,38 @@ impl PopupState {
                 .style(theme::pick_list_plain)
                 .menu_style(theme::menu),
             drag_space(),
-            pin_el,
-            tip(
+        ]
+        .spacing(3)
+        .height(44)
+        .align_y(Center);
+        if !on_wayland {
+            top_bar = top_bar.push(tip(
+                button(icon(
+                    Icon::Pin,
+                    16.5,
+                    if self.pinned {
+                        theme::INK
+                    } else {
+                        theme::GLYPH
+                    },
+                ))
+                .padding(Padding::from([7, 7]))
+                .style(theme::btn_ghost)
+                .on_press(Pin)
+                .into(),
+                if self.pinned { "取消置顶" } else { "窗口置顶" },
+            ));
+        }
+        top_bar = top_bar
+            .push(tip(
                 button(icon(Icon::Settings, 17.5, theme::GLYPH))
                     .padding(Padding::from([7, 7]))
                     .style(theme::btn_ghost)
                     .on_press(OpenSettings)
                     .into(),
                 "设置",
-            ),
-            win_controls(),
-        ]
-        .spacing(3)
-        .height(44)
-        .align_y(Center);
+            ))
+            .push(win_controls());
 
         // Left: your words (semibold serif Ink, directly on ivory paper)
         let mut left_meta = row![

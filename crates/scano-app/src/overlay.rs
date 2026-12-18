@@ -232,6 +232,20 @@ impl Pane {
             hovered: false,
         }
     }
+    pub fn hits_text(&self, p: Point) -> bool {
+        let Some(sheet) = &self.sheet else { return false };
+        if sheet.original() {
+            return false;
+        }
+        let [x, y, _, _] = self.region.unwrap_or_default();
+        let (lx, ly) = (p.x - x as f32, p.y - y as f32);
+        sheet
+            .doc
+            .session
+            .paragraphs
+            .iter()
+            .any(|para| hit_test(para, lx, ly).is_some())
+    }
     pub fn pointer(&mut self, action: Action) -> bool {
         if self.loading { return false }
         let start = matches!(action,Down(_));
@@ -438,6 +452,19 @@ impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
     ) -> mouse::Interaction {
         if self.0.sheet.is_none() && !self.0.loading && cursor.is_over(layout.bounds()) {
             mouse::Interaction::Crosshair
+        } else if self.0.screen.is_none()
+            && let Some(pos) = cursor.position_in(layout.bounds())
+        {
+            let b = layout.bounds();
+            let pt = Point::new(
+                pos.x * self.0.size.width / b.width.max(1.0),
+                pos.y * self.0.size.height / b.height.max(1.0),
+            );
+            if self.0.hits_text(pt) {
+                mouse::Interaction::Text
+            } else {
+                mouse::Interaction::Grab
+            }
         } else {
             mouse::Interaction::default()
         }
@@ -615,7 +642,13 @@ impl canvas::Program<Msg> for Pane {
         }
         let a =
             match e {
-                ButtonPressed(Left) if c.is_over(b) => Down(p),
+                ButtonPressed(Left) if c.is_over(b) => {
+                    if self.screen.is_none() && !self.hits_text(p) {
+                        Drag
+                    } else {
+                        Down(p)
+                    }
+                }
                 CursorMoved { .. } if self.anchor.is_some() => Move(p),
                 ButtonReleased(Left) if self.anchor.is_some() => Up(p),
                 _ => return None,

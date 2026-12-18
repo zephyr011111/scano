@@ -7,8 +7,8 @@ use crate::{
     theme,
 };
 use iced::{
-    Alignment, Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task, mouse,
-    widget::{button, container, mouse_area, row, stack, text, tooltip},
+    Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task, mouse,
+    widget::{button, column, container, mouse_area, row, text, tooltip},
     window,
 };
 use image::RgbaImage;
@@ -18,6 +18,10 @@ use std::{
 };
 
 const BORDER_W: f32 = 2.;
+const BAR_GAP: f32 = 6.;
+const BAR_H: f32 = 34.;
+const BAR_SLOT: f32 = BAR_GAP + BAR_H;
+const MIN_BAR_W: f32 = 236.;
 
 fn image_frame_style(hovered: bool) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
@@ -98,9 +102,33 @@ impl Pane {
         self.scaled().width + BORDER_W
     }
 
+    fn show_bar_slot(&self) -> bool {
+        cfg!(not(windows)) || self.hovered
+    }
+
     fn window_size(&self) -> Size {
         let s = self.scaled();
-        Size::new((s.width + BORDER_W).ceil(), (s.height + BORDER_W).ceil())
+        let fw = (s.width + BORDER_W).ceil();
+        let fh = (s.height + BORDER_W).ceil();
+        if self.show_bar_slot() {
+            Size::new(fw.max(MIN_BAR_W), fh + BAR_SLOT)
+        } else {
+            Size::new(fw, fh)
+        }
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool) -> Task<Msg> {
+        if self.hovered == hovered {
+            return Task::none();
+        }
+        let prev = self.window_size();
+        self.hovered = hovered;
+        let next = self.window_size();
+        if next != prev && self.screen.is_none() {
+            resize_window(self.id, next)
+        } else {
+            Task::none()
+        }
     }
 
     pub fn refresh_scaled(&mut self) {
@@ -172,9 +200,13 @@ impl Pane {
         }
     }
 
-    /// Minimal pure-image pin view inspired by RustPin / LumineCapture:
-    /// no permanent bar above the screenshot; hovering reveals a compact
-    /// dark vector-icon capsule anchored inside the frame.
+    /// PixPin-style pin view:
+    /// - When unhovered, the screenshot floats cleanly with a 1px border (the reserved
+    ///   bottom slot is completely transparent on Linux Wayland, collapsed on Windows).
+    /// - Clicking/dragging any blank area of the image moves the window; dragging over
+    ///   translated text selects it.
+    /// - When hovered, a compact dark vector-icon capsule appears *below* the image
+    ///   so it never covers a single translated word.
     pub fn pin_view(&self) -> Element<'_, Msg> {
         let size = self.scaled();
         let frame_w = self.frame_width();
@@ -184,9 +216,7 @@ impl Pane {
             .padding(1)
             .style(image_frame_style(self.hovered));
 
-        let mut layers = stack![framed];
-
-        if self.hovered && frame_w >= 64.0 && size.height >= 28.0 {
+        let bar_slot: Element<'_, Msg> = if self.hovered {
             let is_original = self.sheet.as_ref().is_some_and(Sheet::original);
             let muted = Color::from_rgba(
                 theme::FLOAT_TEXT.r,
@@ -200,112 +230,69 @@ impl Pane {
             .on_press(Msg::Do(self.id, Drag))
             .interaction(mouse::Interaction::Grab);
 
-            let mut items = row![grip].spacing(2).align_y(Center);
+            let mut items = row![
+                grip,
+                pin_icon_btn(
+                    self.id,
+                    Icon::Eye,
+                    "对比原文 (Space)",
+                    Compare,
+                    is_original,
+                ),
+                pin_icon_btn(self.id, Icon::Copy, "复制译文", CopyText, false),
+                pin_icon_btn(self.id, Icon::Image, "复制图片", CopyImage, false),
+                pin_icon_btn(self.id, Icon::Save, "另存为 PNG", Save, false),
+            ]
+            .spacing(2)
+            .align_y(Center);
 
-            if frame_w >= 220.0 {
-                items = items
-                    .push(pin_icon_btn(
-                        self.id,
-                        Icon::Eye,
-                        "对比原文 (Space)",
-                        Compare,
-                        is_original,
-                    ))
-                    .push(pin_icon_btn(
-                        self.id,
-                        Icon::Copy,
-                        "复制译文",
-                        CopyText,
-                        false,
-                    ))
-                    .push(pin_icon_btn(
-                        self.id,
-                        Icon::Image,
-                        "复制图片",
-                        CopyImage,
-                        false,
-                    ))
-                    .push(pin_icon_btn(
-                        self.id,
-                        Icon::Save,
-                        "另存为 PNG",
-                        Save,
-                        false,
-                    ));
-                if (self.zoom - 1.0).abs() >= 0.01 {
-                    let pct = format!("{}%", (self.zoom * 100.0).round() as u32);
-                    items = items.push(capsule_sep()).push(
-                        container(text(pct).size(11).color(muted)).padding(Padding::from([0, 4])),
-                    );
-                }
-                items = items.push(capsule_sep()).push(pin_icon_btn(
-                    self.id,
-                    Icon::Close,
-                    "关闭 (Esc / 右键)",
-                    Close,
-                    false,
-                ));
-            } else if frame_w >= 118.0 {
-                items = items
-                    .push(pin_icon_btn(
-                        self.id,
-                        Icon::Eye,
-                        "对比原文 (Space)",
-                        Compare,
-                        is_original,
-                    ))
-                    .push(pin_icon_btn(
-                        self.id,
-                        Icon::Copy,
-                        "复制译文",
-                        CopyText,
-                        false,
-                    ))
-                    .push(pin_icon_btn(
-                        self.id,
-                        Icon::Close,
-                        "关闭 (Esc / 右键)",
-                        Close,
-                        false,
-                    ));
-            } else {
-                items = items.push(pin_icon_btn(
-                    self.id,
-                    Icon::Close,
-                    "关闭 (Esc / 右键)",
-                    Close,
-                    false,
-                ));
+            if (self.zoom - 1.0).abs() >= 0.01 {
+                let pct = format!("{}%", (self.zoom * 100.0).round() as u32);
+                items = items.push(capsule_sep()).push(
+                    container(text(pct).size(11).color(muted)).padding(Padding::from([0, 4])),
+                );
             }
+            items = items.push(capsule_sep()).push(pin_icon_btn(
+                self.id,
+                Icon::Close,
+                "关闭 (Esc / 右键)",
+                Close,
+                false,
+            ));
 
             let capsule = container(items)
-                .padding(Padding::from([2, 6]))
+                .padding(Padding::from([3, 8]))
                 .style(theme::floating_capsule);
 
-            let (pad, valign) = if size.height < 48.0 {
-                (Padding::ZERO, Alignment::Center)
-            } else {
-                (
-                    Padding {
-                        top: 0.0,
-                        right: 6.0,
-                        bottom: 8.0,
-                        left: 6.0,
-                    },
-                    Alignment::End,
-                )
-            };
-
-            let overlay = container(capsule)
+            container(capsule)
                 .width(Fill)
-                .height(Fill)
-                .padding(pad)
+                .height(BAR_SLOT)
+                .padding(Padding {
+                    top: BAR_GAP,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
                 .align_x(Center)
-                .align_y(valign);
-            layers = layers.push(overlay);
-        }
+                .align_y(Center)
+                .into()
+        } else {
+            container(text(""))
+                .width(Fill)
+                .height(if self.show_bar_slot() { BAR_SLOT } else { 0.0 })
+                .into()
+        };
 
-        mouse_area(layers)
+        let content = container(
+            column![framed, bar_slot]
+                .width(Fill)
+                .align_x(Center),
+        )
+        .width(Fill)
+        .height(Fill)
+        .align_x(Center);
+
+        mouse_area(content)
             .on_enter(Msg::Do(self.id, Hover(true)))
             .on_exit(Msg::Do(self.id, Hover(false)))
             .into()
@@ -336,16 +323,22 @@ mod tests {
         let img = Arc::new(RgbaImage::new(500, 400));
         let mut pane = Pane::new(window::Id::unique(), img, false, 0);
         pane.screen = None;
-        assert_eq!(pane.window_size(), Size::new(502., 402.));
+        let slot = if cfg!(windows) { 0. } else { BAR_SLOT };
+        assert_eq!(pane.window_size(), Size::new(502., 402. + slot));
 
         pane.zoom = 0.6;
         assert_eq!(pane.scaled(), Size::new(300., 240.));
-        assert_eq!(pane.window_size(), Size::new(302., 242.));
+        assert_eq!(pane.window_size(), Size::new(302., 242. + slot));
 
         let _ = pane.set_scale_factor(2.0);
         pane.zoom = 1.0;
         assert_eq!(pane.scaled(), Size::new(250., 200.));
-        assert_eq!(pane.window_size(), Size::new(252., 202.));
+        assert_eq!(pane.window_size(), Size::new(252., 202. + slot));
+
+        pane.zoom = 0.4;
+        assert_eq!(pane.scaled(), Size::new(100., 80.));
+        let min_w = if cfg!(windows) { 102. } else { MIN_BAR_W };
+        assert_eq!(pane.window_size(), Size::new(min_w, 82. + slot));
     }
 
     #[test]
