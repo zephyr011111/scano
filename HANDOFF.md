@@ -10,17 +10,19 @@
 
 ## 1. 下个会话可选目标
 
-钉屏贴图窗缩放布局与模糊问题、Windows 托盘/全局快捷键/黑框白块闪烁/异步自启/退出 panic 及双端截图识字可编辑弹窗均已修复（`e4aae37`，双平台 CI 全绿）。
+- **Linux 端已彻底解决黑屏与缩小动画**（`c2e7120`，实测通过）：借鉴 `Netflate/LumineCapture`，通过 `org.gnome.Mutter.ScreenCast` 的 `disable-animations` 会话在截图/框选/钉屏/关闭期间临时关闭 Mutter 动画（不改 `gsettings`、无录屏红点），关窗后延迟 90ms 释放；`_select` 交接等待缩至 120ms。
+- **Windows 端已切换原生 Win32/DXGI 架构**（`c2e7120`）：借鉴 `just4pepsi/RustPin` 新增 `crates/scano-win`（`DXGI + GDI` 自动回退抓屏 + 进程内 `CreateDIBSection` 脏区 `BitBlt` 框选 + 90ms 缓出淡入 + `DWMWA_TRANSITIONS_FORCEDISABLED` + `SW_HIDE` 关窗），`iced_winit` 关窗前补 cloak+hide。
 
-### 下一阶段核心方向（老板实测 `e4aae37` 无硬伤后启动）
-- **彻底重构 UX，对标商业翻译客户端：金山词霸 / 网易有道翻译 / DeepL**（绝不走「开源工具能用就行」或让用户自己配置工程参数的路线）：
+### 下一阶段核心方向（UX 全面重构）
+- **视觉质感参考**：`https://stringers.io/styles/`（`komako-workshop/stringers`，300+ 精致现代 App 风格，克制、有触感、去「AI 味」）的配色/留白/层次/质感，转译为桌面端设计系统；
+- **界面排布对标大厂商业翻译客户端：金山词霸 / 网易有道翻译 / DeepL**（绝不走「开源工具能用就行」路线）：
   - 主界面以 **DeepL / 有道翻译** 式左右双栏翻译对照为核心（打开即用，而非直接弹出 7 个工程配置页）。
   - **开箱即用零配置**：把 Provider ID、TOML 导入导出、模型目录、回落顺序、命令行/Portal 等工程项全部隐藏到次级「设置 / 高级」中。
-  - **截图翻译 / 截图识字 / 划词文本翻译 / 历史收藏** 一体化入口直达；快捷键采用按键录制而非手打字符串。
-  - 视觉克制、留白呼吸感强、响应丝滑无闪烁。
+  - **钉屏（Pin）与翻译结果功能栏重构**（并入本次 UX）：先拆解学习 `LumineCapture` / `RustPin` / `SnowShot` / `Snipaste` / `PixPin` 的成熟功能栏方案（如：默认极简悬停浮现或纯贴图无常驻宽文字条、高识别度图标化 + Tooltip、右键菜单承接低频操作、不撑宽小图），绝不自造简陋长文字栏。
+  - **截图翻译 / 截图识字 / 划词文本翻译 / 历史收藏** 一体化入口直达；快捷键采用按键录制（顺手补全 `Numpad0..=Numpad9`）。
 - 其他待办：
+  - 给 `.github/workflows/release.yml` 补 `Swatinem/rust-cache`，将 CI 从 ~25 分钟压到 ~5 分钟。
   - 清理 `extra.rs` 中 4 个失效的免 Key 源或按真实响应逐一修复。
-  - 升级 `iced` 至修复了 Wayland `request_inner_size` 同步返回值的版本后，可移除 `patches/iced_winit` 与根 `Cargo.toml` 中的 `[patch.crates-io]`。
 
 ---
 
@@ -46,7 +48,7 @@
 - **本机双显卡与运行规则**：
   - Intel UHD 610（Coffee Lake，Vulkan ICD 为 `intel_hasvk_icd.x86_64.json`）+ NVIDIA GTX 1650（`nvidia_icd.x86_64.json`）。GUI 绝不唤醒独显；`llama-server` 子进程才定向注入独显 ICD。
   - 沙盒内断网，新增依赖前需由用户在终端运行 `cargo fetch`。
-  - `#![forbid(unsafe_code)]` 全仓开启（禁止引入 `unsafe`）。
+  - `#![forbid(unsafe_code)]` 在 `scano-app` / `scano-platform` 保持开启；Windows 原生 Win32 `unsafe` 全部隔离在独立 crate `crates/scano-win` 中。
   - 替换运行中的 `/home/air/Applications/Scano/scano` 必须原子写入 `.new` 再 `mv -f`。
 - **用户当前配置**（`~/.config/scano/config.toml`）：`default_ocr_id = "youdao"`、`screenshot_default_id = "youdao"`、`popup_enabled_ids = ["bing", "bilibili"]`。
 - **已安装技能**：用户已安装 `ui-ux-pro-max` 至 `~/.gemini/config/skills/ui-ux-pro-max/`；用户明确偏好**原生极简克制桌面风格（拒绝 AI 味花哨渐变/大阴影/满屏药丸徽章）**。

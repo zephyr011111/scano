@@ -1,9 +1,12 @@
-use crate::theme;
+use crate::{
+    icons::{Icon, icon},
+    theme,
+};
 use iced::{
     Background, Border, Center, Color, Element, Fill, Font, Padding, Point, Size, Task, font,
     widget::{
         button, column, container, pick_list, row, scrollable, space, text, text_editor,
-        text_input,
+        text_input, tooltip,
     },
     window,
 };
@@ -98,10 +101,10 @@ pub struct Geometry {
 impl Geometry {
     pub fn settings(&self) -> window::Settings {
         window::Settings {
-            size: self.size.unwrap_or(Size::new(540.,560.)),
-            min_size: Some(Size::new(410.,360.)),
+            size: self.size.unwrap_or(Size::new(880., 540.)),
+            min_size: Some(Size::new(620., 380.)),
             position: self.position.map_or(window::Position::Centered, window::Position::Specific),
-            level: window::Level::AlwaysOnTop,
+            level: window::Level::Normal,
             ..Default::default()
         }
     }
@@ -110,6 +113,7 @@ impl Geometry {
 #[derive(Clone, Debug)]
 pub enum Event {
     Blur, Resize(Size), Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
+    CaptureTranslate, CaptureOcr, OpenSettings,
     Edit(text_editor::Action), Prefill(String), SelectTarget(TargetLang), Swap, Fold(usize), Copy(String),
     Speak(String, String, Option<String>),
     Start(u64),
@@ -353,134 +357,195 @@ impl PopupState {
         Task::none()
     }
 
-    pub fn view(&self) -> Element<'_,Event> {
+    pub fn view(&self) -> Element<'_, Event> {
         use Event::*;
         let input = self.editor.text();
         let trimmed = input.trim();
         let has_input = !trimmed.is_empty();
+        let char_count = input.chars().count();
         let target = smart_target_lang(&input, self.target.as_deref());
         let selected_target = TargetLang::from_code(self.target.as_deref());
-        let detected = self.primary()
+        let detected = self
+            .primary()
             .and_then(|r| r.detected_source_lang.as_deref())
             .filter(|s| !s.is_empty() && *s != "auto")
             .unwrap_or_else(|| source_lang(&input));
-        let detect_hint = if has_input {
-            format!("{} → {}", lang_label(detected), lang_label(&target))
+        let source_title = if has_input {
+            format!("{}（已检测）", lang_label(detected))
         } else {
-            format!("自动检测 → {}", lang_label(&target))
+            "自动检测".to_string()
         };
 
         let h_divider = || container(text("")).width(Fill).height(1).style(theme::divider);
+        let v_divider = || container(text("")).width(1).height(Fill).style(theme::divider);
+        fn tip<'a>(el: Element<'a, Event>, label: &'static str) -> Element<'a, Event> {
+            tooltip(
+                el,
+                container(text(label).size(11).color(theme::FLOAT_TEXT))
+                    .padding(Padding::from([3, 7]))
+                    .style(theme::tooltip_box),
+                tooltip::Position::Bottom,
+            )
+            .gap(5)
+            .into()
+        }
         let ghost_btn = |label: &'static str| {
             button(text(label).size(12))
                 .padding(Padding::from([4, 8]))
                 .style(theme::btn_ghost)
         };
 
-        let pin_btn = button(text(if self.pinned { "已钉住" } else { "钉住" }).size(12))
-            .padding(Padding::from([5, 9]))
-            .style(if self.pinned { theme::btn_secondary } else { theme::btn_ghost })
-            .on_press(Pin);
-        let history_btn = button(text("历史").size(12))
-            .padding(Padding::from([5, 9]))
-            .style(if self.show_history { theme::btn_secondary } else { theme::btn_ghost })
-            .on_press(History);
-        let close_btn = button(text("关闭").size(12))
-            .padding(Padding::from([5, 9]))
-            .style(theme::btn_ghost)
-            .on_press(Close);
+        // ── Quiet top header (Things 3 / DeepL) ─────────────────────────────
+        let capture_btn = button(
+            row![
+                icon(Icon::Camera, 14.0, theme::ACCENT),
+                text("截图翻译").size(13).font(bold_font()).color(theme::ACCENT),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding(Padding::from([6, 12]))
+        .style(theme::btn_soft_accent)
+        .on_press(CaptureTranslate);
 
-        let bar = row![
-            pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
-                .text_size(12)
-                .padding(Padding::from([5, 10]))
-                .style(theme::pick_list),
-            button(text("⇄").size(13))
-                .padding(Padding::from([5, 9]))
+        let ocr_btn = button(
+            row![
+                icon(Icon::ScanText, 14.0, theme::TEXT_SECONDARY),
+                text("截图识字").size(13).color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding(Padding::from([6, 11]))
+        .style(theme::btn_ghost)
+        .on_press(CaptureOcr);
+
+        let pin_btn = tip(
+            button(icon(
+                Icon::Pin,
+                14.5,
+                if self.pinned {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+            ))
+            .padding(Padding::from([6, 8]))
+            .style(if self.pinned {
+                theme::btn_soft_accent
+            } else {
+                theme::btn_ghost
+            })
+            .on_press(Pin)
+            .into(),
+            if self.pinned { "取消置顶" } else { "窗口置顶" },
+        );
+
+        let history_btn = tip(
+            button(icon(
+                Icon::History,
+                14.5,
+                if self.show_history {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+            ))
+            .padding(Padding::from([6, 8]))
+            .style(if self.show_history {
+                theme::btn_soft_accent
+            } else {
+                theme::btn_ghost
+            })
+            .on_press(History)
+            .into(),
+            "翻译历史",
+        );
+
+        let settings_btn = tip(
+            button(icon(Icon::Settings, 14.5, theme::TEXT_SECONDARY))
+                .padding(Padding::from([6, 8]))
                 .style(theme::btn_ghost)
-                .on_press_maybe(self.primary().map(|_| Swap)),
+                .on_press(OpenSettings)
+                .into(),
+            "设置",
+        );
+
+        let header = row![
+            text("Scano")
+                .size(16)
+                .font(bold_font())
+                .color(theme::TEXT_PRIMARY),
+            space::horizontal().width(10),
+            capture_btn,
+            ocr_btn,
             space::horizontal(),
             pin_btn,
             history_btn,
-            close_btn,
+            settings_btn,
         ]
         .spacing(4)
         .align_y(Center);
-
-        let input_footer = row![
-            text(detect_hint).size(12).color(theme::TEXT_MUTED),
-            space::horizontal(),
-            ghost_btn("朗读").on_press_maybe(has_input.then(|| Speak(input.clone(), source_lang(&input).into(), None))),
-            ghost_btn("清空").on_press_maybe(has_input.then_some(ClearInput)),
-        ]
-        .spacing(4)
-        .align_y(Center);
-
-        let input_card = container(
-            column![
-                scrollable(
-                    text_editor(&self.editor)
-                        .id("popup-input")
-                        .size(14)
-                        .padding(Padding::from([2, 2]))
-                        .placeholder("输入或粘贴文本，停顿后自动翻译")
-                        .style(editor_style)
-                        .on_action(Edit),
-                )
-                .width(Fill)
-                .height(112),
-                h_divider(),
-                input_footer,
-            ]
-            .spacing(8),
-        )
-        .width(Fill)
-        .padding(Padding::from([10, 12]))
-        .style(theme::card);
-
-        let mut body = column![bar, input_card].spacing(10).width(Fill).height(Fill);
 
         if self.show_history {
             let search_bar = row![
-                text_input("搜索原文或译文", &self.search)
+                text_input("搜索历史原文或译文…", &self.search)
                     .size(13)
-                    .padding(Padding::from([7, 10]))
+                    .padding(Padding::from([8, 12]))
                     .style(theme::input)
                     .on_input(Search),
-                button(text("清空历史").size(12))
-                    .padding(Padding::from([7, 10]))
-                    .style(theme::btn_ghost)
-                    .on_press(Clear),
+                button(
+                    row![
+                        icon(Icon::Trash, 13.5, theme::TEXT_SECONDARY),
+                        text("清空").size(12).color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(5)
+                    .align_y(Center),
+                )
+                .padding(Padding::from([8, 11]))
+                .style(theme::btn_ghost)
+                .on_press(Clear),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Center);
 
             let matches = self.history.search(&self.search);
-            let mut entries = column![].spacing(6).width(Fill);
+            let mut entries = column![].spacing(8).width(Fill);
             if matches.is_empty() {
                 entries = entries.push(
                     container(text("暂无匹配的历史记录").size(13).color(theme::TEXT_MUTED))
                         .width(Fill)
-                        .padding(Padding::from([20, 12]))
+                        .padding(Padding::from([36, 12]))
                         .center_x(Fill),
                 );
             } else {
                 for h in matches {
-                    let src_line = h.source_text.lines().next().unwrap_or("")
-                        .chars().take(58).collect::<String>();
-                    let preview = h.results.first()
+                    let src_line = h
+                        .source_text
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(90)
+                        .collect::<String>();
+                    let preview = h
+                        .results
+                        .first()
                         .and_then(|r| r.translated_text.lines().next())
-                        .map(|s| s.chars().take(64).collect::<String>());
+                        .map(|s| s.chars().take(100).collect::<String>());
                     let mut item = column![
-                        text(src_line).size(13).color(theme::TEXT_PRIMARY),
-                    ].spacing(3);
-                    if let Some(trans) = preview && !trans.is_empty() {
-                        item = item.push(text(trans).size(12).color(theme::TEXT_MUTED));
+                        text(src_line).size(14).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(4);
+                    if let Some(trans) = preview
+                        && !trans.is_empty()
+                    {
+                        item = item.push(text(trans).size(13).color(theme::TEXT_MUTED));
                     }
                     let row_card = container(
                         button(item)
                             .width(Fill)
-                            .padding(Padding::from([8, 12]))
+                            .padding(Padding::from([10, 14]))
                             .style(theme::btn_ghost)
                             .on_press(Prefill(h.source_text.clone())),
                     )
@@ -490,39 +555,170 @@ impl PopupState {
                 }
             }
 
-            body = body
-                .push(search_bar)
-                .push(scrollable(entries).height(Fill));
+            let body = column![header, search_bar, scrollable(entries).height(Fill)]
+                .spacing(12)
+                .width(Fill)
+                .height(Fill);
             return container(body)
                 .width(Fill)
                 .height(Fill)
-                .padding(12)
+                .padding(16)
                 .style(theme::canvas)
                 .into();
         }
 
-        let mut results = column![].spacing(10).width(Fill);
+        // ── Dual-pane unified card (DeepL / Youdao layout) ──────────────────
+        let lang_bar = row![
+            container(
+                text(source_title)
+                    .size(13)
+                    .font(bold_font())
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .width(Fill)
+            .padding(Padding::from([0, 4])),
+            tip(
+                button(icon(
+                    Icon::Swap,
+                    14.5,
+                    if self.primary().is_some() {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                ))
+                .padding(Padding::from([5, 8]))
+                .style(theme::btn_ghost)
+                .on_press_maybe(self.primary().map(|_| Swap))
+                .into(),
+                "互换语言",
+            ),
+            container(
+                row![
+                    pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
+                        .text_size(13)
+                        .padding(Padding::from([4, 10]))
+                        .style(theme::pick_list),
+                    space::horizontal(),
+                ]
+                .align_y(Center),
+            )
+            .width(Fill)
+            .padding(Padding::from([0, 4])),
+        ]
+        .spacing(8)
+        .padding(Padding::from([10, 14]))
+        .align_y(Center);
+
+        let left_footer = row![
+            text(if char_count > 0 {
+                format!("{char_count} 字")
+            } else {
+                String::new()
+            })
+            .size(12)
+            .color(theme::TEXT_MUTED),
+            space::horizontal(),
+            tip(
+                button(icon(
+                    Icon::Volume,
+                    14.5,
+                    if has_input {
+                        theme::TEXT_SECONDARY
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                ))
+                .padding(Padding::from([5, 7]))
+                .style(theme::btn_ghost)
+                .on_press_maybe(
+                    has_input.then(|| Speak(input.clone(), source_lang(&input).into(), None))
+                )
+                .into(),
+                "朗读原文",
+            ),
+            tip(
+                button(icon(
+                    Icon::Trash,
+                    14.0,
+                    if has_input {
+                        theme::TEXT_SECONDARY
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                ))
+                .padding(Padding::from([5, 7]))
+                .style(theme::btn_ghost)
+                .on_press_maybe(has_input.then_some(ClearInput))
+                .into(),
+                "清空",
+            ),
+        ]
+        .spacing(2)
+        .align_y(Center);
+
+        let left_pane = container(
+            column![
+                scrollable(
+                    text_editor(&self.editor)
+                        .id("popup-input")
+                        .size(16)
+                        .line_height(1.55)
+                        .padding(Padding::from([2, 2]))
+                        .placeholder("输入或粘贴文字，停顿后自动翻译…")
+                        .style(editor_style)
+                        .on_action(Edit),
+                )
+                .width(Fill)
+                .height(Fill),
+                left_footer,
+            ]
+            .spacing(10)
+            .width(Fill)
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .padding(Padding::from([14, 16]));
+
+        let mut right_content = column![].spacing(14).width(Fill);
+        if !has_input && self.dict.is_none() && self.cards.is_empty() {
+            right_content = right_content.push(
+                container(
+                    column![
+                        text("译文将在此显示")
+                            .size(15)
+                            .color(theme::TEXT_MUTED),
+                        text("支持中/英/日自动互译，也可点击上方「截图翻译」")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(6)
+                    .align_x(Center),
+                )
+                .width(Fill)
+                .padding(Padding::from([64, 12]))
+                .center_x(Fill),
+            );
+        }
+
         if let Some(status) = &self.dict {
             let mut dict = column![].spacing(8);
             match status {
                 Status::Loading => {
-                    dict = dict
-                        .push(text("词典").size(13).font(bold_font()).color(theme::TEXT_PRIMARY))
-                        .push(text("查词中…").size(13).color(theme::TEXT_MUTED));
+                    dict = dict.push(text("查词中…").size(13).color(theme::TEXT_MUTED));
                 }
                 Status::Error(e) => {
-                    dict = dict
-                        .push(text("词典").size(13).font(bold_font()).color(theme::TEXT_PRIMARY))
-                        .push(text(e).size(13).color(theme::DANGER));
+                    dict = dict.push(text(e).size(13).color(theme::DANGER));
                 }
                 Status::Ready(d) => {
                     dict = dict.push(
                         text(&d.word)
-                            .size(20)
+                            .size(22)
                             .font(bold_font())
                             .color(theme::TEXT_PRIMARY),
                     );
-                    let mut phones = row![].spacing(6).align_y(Center);
+                    let mut phones = row![].spacing(8).align_y(Center);
                     for (label, phone, url) in [
                         ("英", &d.uk_phone, &d.uk_speech_url),
                         ("美", &d.us_phone, &d.us_speech_url),
@@ -536,26 +732,25 @@ impl PopupState {
                         phones = phones.push(
                             button(
                                 row![
-                                    text(caption).size(12).color(theme::TEXT_MUTED),
-                                    text("▶").size(10).color(theme::TEXT_SECONDARY),
+                                    icon(Icon::Volume, 12.5, theme::ACCENT),
+                                    text(caption).size(12).color(theme::TEXT_SECONDARY),
                                 ]
                                 .spacing(5)
                                 .align_y(Center),
                             )
-                            .padding(Padding::from([3, 8]))
-                            .style(theme::btn_ghost)
+                            .padding(Padding::from([4, 9]))
+                            .style(theme::btn_soft_accent)
                             .on_press(Speak(d.word.clone(), "en".into(), url.clone())),
                         );
                     }
                     dict = dict.push(phones.wrap());
-                    dict = dict.push(h_divider());
                     let mut defs = column![].spacing(5);
                     for (pos, meaning) in &d.definitions {
                         let line = if pos.is_empty() {
                             row![text(meaning).size(14).color(theme::TEXT_PRIMARY)]
                         } else {
                             row![
-                                text(pos).size(13).color(theme::TEXT_MUTED),
+                                text(pos).size(13).font(bold_font()).color(theme::ACCENT),
                                 text(meaning).size(14).color(theme::TEXT_PRIMARY),
                             ]
                             .spacing(6)
@@ -564,8 +759,7 @@ impl PopupState {
                     }
                     dict = dict.push(defs);
                     if !d.examples.is_empty() {
-                        dict = dict.push(h_divider());
-                        let mut exs = column![].spacing(6);
+                        let mut exs = column![].spacing(6).padding(Padding::from([4, 0]));
                         for (a, b) in &d.examples {
                             exs = exs.push(
                                 column![
@@ -579,79 +773,116 @@ impl PopupState {
                     }
                 }
             }
-            results = results.push(
-                container(dict)
-                    .width(Fill)
-                    .padding(Padding::from([12, 14]))
-                    .style(theme::card),
-            );
+            right_content = right_content.push(dict);
+            if !self.cards.is_empty() {
+                right_content = right_content.push(h_divider());
+            }
         }
 
-        for (pair_index, pair) in self.cards.chunks(2).enumerate() {
-            let mut line = row![].spacing(10).width(Fill);
-            for (j, c) in pair.iter().enumerate() {
-                let idx = pair_index * 2 + j;
-                let label = match &c.status {
-                    Status::Ready(r) => &r.provider_name,
-                    _ => &c.id,
-                };
-                let ready_text = match &c.status {
-                    Status::Ready(r) => Some(r.translations.join("\n")),
-                    _ => None,
-                };
+        for (idx, c) in self.cards.iter().enumerate() {
+            let label = match &c.status {
+                Status::Ready(r) => &r.provider_name,
+                _ => &c.id,
+            };
+            let ready_text = match &c.status {
+                Status::Ready(r) => Some(r.translations.join("\n")),
+                _ => None,
+            };
 
-                let mut header = row![
-                    text(label).size(13).font(bold_font()).color(theme::TEXT_PRIMARY),
-                    space::horizontal(),
-                ]
-                .spacing(2)
-                .align_y(Center);
+            let mut row_hdr = row![
+                text(label)
+                    .size(12)
+                    .font(bold_font())
+                    .color(if idx == 0 {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                space::horizontal(),
+            ]
+            .spacing(2)
+            .align_y(Center);
 
-                if let Some(value) = &ready_text {
-                    if !c.folded {
-                        header = header.push(
-                            ghost_btn("朗读").on_press(Speak(value.clone(), target.clone(), None)),
-                        );
-                    }
-                    header = header.push(ghost_btn("复制").on_press(Copy(value.clone())));
+            if let Some(value) = &ready_text {
+                if !c.folded {
+                    row_hdr = row_hdr.push(tip(
+                        button(icon(Icon::Volume, 13.5, theme::TEXT_SECONDARY))
+                            .padding(Padding::from([4, 6]))
+                            .style(theme::btn_ghost)
+                            .on_press(Speak(value.clone(), target.clone(), None))
+                            .into(),
+                        "朗读译文",
+                    ));
                 }
-                header = header.push(
+                row_hdr = row_hdr.push(tip(
+                    button(icon(Icon::Copy, 13.5, theme::TEXT_SECONDARY))
+                        .padding(Padding::from([4, 6]))
+                        .style(theme::btn_ghost)
+                        .on_press(Copy(value.clone()))
+                        .into(),
+                    "复制译文",
+                ));
+            }
+            if idx > 0 {
+                row_hdr = row_hdr.push(
                     ghost_btn(if c.folded { "展开" } else { "收起" }).on_press(Fold(idx)),
                 );
-
-                let mut card = column![header].spacing(8);
-                if !c.folded {
-                    card = match &c.status {
-                        Status::Loading => card.push(text("翻译中…").size(13).color(theme::TEXT_MUTED)),
-                        Status::Error(e) => card.push(text(e).size(13).color(theme::DANGER)),
-                        Status::Ready(_) => {
-                            let value = ready_text.unwrap_or_default();
-                            card.push(
-                                text(value)
-                                    .size(15)
-                                    .line_height(1.5)
-                                    .color(theme::TEXT_PRIMARY),
-                            )
-                        }
-                    };
-                }
-                line = line.push(
-                    container(card)
-                        .width(Fill)
-                        .padding(Padding::from([10, 12]))
-                        .style(theme::card),
-                );
             }
-            results = results.push(line);
+
+            let mut block = column![row_hdr].spacing(8);
+            if !c.folded {
+                block = match &c.status {
+                    Status::Loading => block.push(text("翻译中…").size(14).color(theme::TEXT_MUTED)),
+                    Status::Error(e) => block.push(text(e).size(13).color(theme::DANGER)),
+                    Status::Ready(_) => block.push(
+                        text(ready_text.unwrap_or_default())
+                            .size(if idx == 0 { 16 } else { 14 })
+                            .line_height(1.6)
+                            .color(theme::TEXT_PRIMARY),
+                    ),
+                };
+            }
+            if idx > 0 {
+                right_content = right_content.push(h_divider());
+            }
+            right_content = right_content.push(block);
         }
 
-        body = body.push(scrollable(results).height(Fill));
-        container(body)
+        let right_pane = container(scrollable(right_content).width(Fill).height(Fill))
             .width(Fill)
             .height(Fill)
-            .padding(12)
-            .style(theme::canvas)
-            .into()
+            .padding(Padding::from([14, 16]))
+            .style(|_| container::Style {
+                background: Some(Background::Color(theme::SURFACE_MUTED)),
+                ..Default::default()
+            });
+
+        let workspace = container(
+            column![
+                lang_bar,
+                h_divider(),
+                row![left_pane, v_divider(), right_pane]
+                    .width(Fill)
+                    .height(Fill),
+            ]
+            .width(Fill)
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .style(theme::card);
+
+        container(
+            column![header, workspace]
+                .spacing(12)
+                .width(Fill)
+                .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .padding(16)
+        .style(theme::canvas)
+        .into()
     }
 }
 

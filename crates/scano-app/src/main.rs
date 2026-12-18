@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod settings;
 mod theme;
+mod icons;
 mod overlay;
 mod pin;
 mod popup;
@@ -38,7 +39,7 @@ fn parse(args: &[String]) -> Result<Option<IpcCommand>, &'static str> {
     Ok(match args.first().map(String::as_str) {
             None => {
                 #[cfg(windows)]
-                { Some(OpenSettings) }
+                { Some(ToggleTextPopup) }
                 #[cfg(not(windows))]
                 { None }
             }
@@ -173,6 +174,7 @@ enum Action {
     Switch,
     Pin,
     Drag,
+    Hover(bool),
     Zoom(f32),
     Select([u32; 4]),
     Down(Point),
@@ -560,6 +562,21 @@ impl App {
                         popup::Event::Blur => (),
                         popup::Event::Close =>
                             return self.update(Msg::Do(id, Close)),
+                        popup::Event::CaptureTranslate =>
+                            return self.update(Msg::Command(CaptureTranslate)),
+                        popup::Event::CaptureOcr =>
+                            return self.update(Msg::Command(CaptureOcr)),
+                        popup::Event::OpenSettings =>
+                            return self.update(Msg::Command(OpenSettings)),
+                        popup::Event::Pin => {
+                            state.pinned = !state.pinned;
+                            let level = if state.pinned {
+                                window::Level::AlwaysOnTop
+                            } else {
+                                window::Level::Normal
+                            };
+                            return window::set_level(id, level);
+                        }
                         _ => return state.update(event, &self.cfg, &mut self.clipboard)
                             .map(move |e| Msg::Popup(id,e)),
                     }
@@ -849,6 +866,9 @@ impl App {
                 match a {
                     RightClose => return self.close_window(id),
                     Drag if pinned => return window::drag(id),
+                    Hover(h) if pinned => {
+                        p.hovered = h;
+                    }
                     Zoom(d) if pinned => return p.zoom(d),
                     Select(region) if !p.loading && p.sheet.is_none() => {
                         if let Some((screen, _)) = &p.screen {
@@ -941,7 +961,7 @@ mod tests {
     #[test]
     fn commands() {
         #[cfg(windows)]
-        assert_eq!(parse(&[]), Ok(Some(OpenSettings)));
+        assert_eq!(parse(&[]), Ok(Some(ToggleTextPopup)));
         #[cfg(not(windows))]
         assert_eq!(parse(&[]), Ok(None));
         assert_eq!(parse(&["daemon".into()]),Ok(None));

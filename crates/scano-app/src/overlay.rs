@@ -1,4 +1,11 @@
-use crate::{Action, Action::*, Msg, pipeline::Document, theme};
+use crate::{
+    Action,
+    Action::*,
+    Msg,
+    icons::{Icon, icon},
+    pipeline::Document,
+    theme,
+};
 use iced::{
     *,
     advanced::{
@@ -11,7 +18,7 @@ use iced::{
     widget::{
         button, canvas, container,
         image::{FilterMethod, Handle, Image as WidgetImage},
-        pin, responsive, row, rule, stack, text,
+        pin, responsive, row, rule, stack, text, tooltip,
     },
 };
 use image::RgbaImage;
@@ -178,6 +185,7 @@ pub struct Pane {
     pub ocr: bool,
     pub zoom: f32,
     pub scale_factor: f32,
+    pub hovered: bool,
 }
 impl Pane {
     pub fn new(id: window::Id, img: Arc<RgbaImage>, ocr: bool, index: usize)
@@ -197,6 +205,7 @@ impl Pane {
             ocr,
             zoom: 1.,
             scale_factor: 1.,
+            hovered: false,
         }
     }
     pub fn empty_pinned(
@@ -220,6 +229,7 @@ impl Pane {
             ocr,
             zoom: 1.,
             scale_factor,
+            hovered: false,
         }
     }
     pub fn pointer(&mut self, action: Action) -> bool {
@@ -283,42 +293,66 @@ impl Pane {
             let r = self.rect(size);
             let bar: Element<Msg> = if self.loading {
                 let status = if self.ocr { "识别中…" } else { "识别翻译中…" };
-                container(text(status).size(13).color(theme::FLOAT_TEXT))
-                    .padding(Padding::from([7, 14]))
-                    .style(theme::floating_bar)
+                container(text(status).size(12).color(theme::FLOAT_TEXT))
+                    .padding(Padding::from([6, 14]))
+                    .style(theme::floating_capsule)
                     .into()
             } else if let Some(sheet) = &self.sheet {
-                let tb = |label: &'a str, action: Action, active: bool| {
-                    button(text(label).size(13))
-                        .padding(Padding::from([5, 9]))
-                        .style(theme::btn_toolbar(active))
-                        .on_press(Msg::Do(self.id, action))
+                let tb = |kind: Icon, label: &'a str, action: Action, active: bool| {
+                    let fg = if active { Color::WHITE } else { theme::FLOAT_TEXT };
+                    button(
+                        row![icon(kind, 13.5, fg), text(label).size(12).color(fg)]
+                            .spacing(5)
+                            .align_y(Center),
+                    )
+                    .padding(Padding::from([5, 9]))
+                    .style(theme::btn_icon_capsule(active))
+                    .on_press(Msg::Do(self.id, action))
                 };
                 let source = if sheet.doc.ocr_offline {
-                    format!("离线 OCR · {profile}")
+                    format!("离线 · {profile}")
                 } else {
                     profile.to_string()
                 };
+                let switch_btn = button(
+                    row![
+                        icon(Icon::Refresh, 13.0, theme::FLOAT_TEXT),
+                        text(source).size(12).color(theme::FLOAT_TEXT),
+                    ]
+                    .spacing(5)
+                    .align_y(Center),
+                )
+                .padding(Padding::from([5, 9]))
+                .style(theme::btn_icon_capsule(false))
+                .on_press(Msg::Do(self.id, Switch));
+                let close_btn = tooltip(
+                    button(icon(Icon::Close, 13.5, theme::FLOAT_TEXT))
+                        .padding(Padding::from([5, 6]))
+                        .style(theme::btn_icon_capsule(false))
+                        .on_press(Msg::Do(self.id, Close)),
+                    container(text("关闭 (Esc / 右键)").size(11).color(theme::FLOAT_TEXT))
+                        .padding(Padding::from([3, 7]))
+                        .style(theme::tooltip_box),
+                    tooltip::Position::Top,
+                )
+                .gap(6);
                 let content = row![
-                    tb("对比原文", Compare, sheet.original()),
-                    button(text(source).size(13))
-                        .padding(Padding::from([5, 9]))
-                        .style(theme::btn_toolbar(false))
-                        .on_press(Msg::Do(self.id, Switch)),
+                    tb(Icon::Eye, "原文", Compare, sheet.original()),
+                    switch_btn,
                     toolbar_sep(),
-                    tb("复制译文", CopyText, false),
-                    tb("复制原文", CopySource, false),
+                    tb(Icon::Copy, "译文", CopyText, false),
+                    tb(Icon::FileText, "原文", CopySource, false),
                     toolbar_sep(),
-                    tb("钉屏", Pin, false),
-                    tb("浮窗对比", ToPopup, false),
+                    tb(Icon::Pin, "钉屏", Pin, false),
+                    tb(Icon::ExternalLink, "双栏", ToPopup, false),
                     toolbar_sep(),
-                    tb("关闭", Close, false),
+                    close_btn,
                 ]
-                .spacing(4)
+                .spacing(3)
                 .align_y(Center);
                 container(content)
-                    .padding(Padding::from([5, 6]))
-                    .style(theme::floating_bar)
+                    .padding(Padding::from([4, 7]))
+                    .style(theme::floating_capsule)
                     .into()
             } else if let Some(e) = &self.error {
                 let content = row![

@@ -24,40 +24,40 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     }
 }
 
-// ── Neutral surfaces & borders ──────────────────────────────────────────────
-pub const CANVAS: Color = rgb(0xF5, 0xF6, 0xF8);
-pub const SIDEBAR: Color = rgb(0xEC, 0xEF, 0xF3);
+// ── Neutral surfaces & borders (Things 3 light-paper palette) ───────────────
+pub const CANVAS: Color = rgb(0xF6, 0xF7, 0xF9);
+pub const SIDEBAR: Color = rgb(0xF2, 0xF3, 0xF5);
 pub const SURFACE: Color = rgb(0xFF, 0xFF, 0xFF);
-pub const SURFACE_MUTED: Color = rgb(0xF9, 0xFA, 0xFB);
-pub const BORDER: Color = rgb(0xE2, 0xE6, 0xED);
-pub const BORDER_STRONG: Color = rgb(0xCB, 0xD5, 0xE1);
+pub const SURFACE_MUTED: Color = rgb(0xF8, 0xF9, 0xFB);
+pub const BORDER: Color = rgb(0xE6, 0xE7, 0xEA);
+pub const BORDER_STRONG: Color = rgb(0xD0, 0xD4, 0xDC);
 
 // ── Typography ──────────────────────────────────────────────────────────────
-pub const TEXT_PRIMARY: Color = rgb(0x11, 0x18, 0x27);
-pub const TEXT_SECONDARY: Color = rgb(0x4B, 0x55, 0x63);
-pub const TEXT_MUTED: Color = rgb(0x6B, 0x72, 0x80);
+pub const TEXT_PRIMARY: Color = rgb(0x26, 0x29, 0x2E);
+pub const TEXT_SECONDARY: Color = rgb(0x6E, 0x74, 0x80);
+pub const TEXT_MUTED: Color = rgb(0x8B, 0x90, 0x99);
 
-// ── Semantic accents ────────────────────────────────────────────────────────
-pub const ACCENT: Color = rgb(0x25, 0x63, 0xEB);
-pub const ACCENT_HOVER: Color = rgb(0x1D, 0x4E, 0xD8);
-pub const ACCENT_PRESSED: Color = rgb(0x1E, 0x40, 0xAF);
-pub const ACCENT_SOFT: Color = rgb(0xEF, 0xF6, 0xFF);
+// ── Semantic accents (Things 3 restrained blue) ─────────────────────────────
+pub const ACCENT: Color = rgb(0x2F, 0x7C, 0xF6);
+pub const ACCENT_HOVER: Color = rgb(0x23, 0x6C, 0xE0);
+pub const ACCENT_PRESSED: Color = rgb(0x1B, 0x5B, 0xC4);
+pub const ACCENT_SOFT: Color = rgb(0xE8, 0xF0, 0xFE);
 
-pub const SUCCESS: Color = rgb(0x15, 0x80, 0x3D);
-pub const SUCCESS_SOFT: Color = rgb(0xEC, 0xFD, 0xF5);
+pub const SUCCESS: Color = rgb(0x2E, 0x8B, 0x47);
+pub const SUCCESS_SOFT: Color = rgb(0xEB, 0xF7, 0xEE);
 
-pub const WARN: Color = rgb(0xB4, 0x53, 0x09);
-pub const WARN_SOFT: Color = rgb(0xFF, 0xFB, 0xEB);
+pub const WARN: Color = rgb(0xB5, 0x7C, 0x14);
+pub const WARN_SOFT: Color = rgb(0xFD, 0xF6, 0xE7);
 
-pub const DANGER: Color = rgb(0xDC, 0x26, 0x26);
-pub const DANGER_SOFT: Color = rgb(0xFE, 0xF2, 0xF2);
+pub const DANGER: Color = rgb(0xD6, 0x33, 0x5C);
+pub const DANGER_SOFT: Color = rgb(0xFD, 0xEC, 0xEF);
 
-// ── Floating dark toolbar (overlay / pin) ───────────────────────────────────
-// Use opaque colors and zero-blur shadows to avoid iced_tiny_skia dirty-rect artifacts.
-pub const FLOAT_BG: Color = rgb(0x18, 0x1C, 0x24);
-pub const FLOAT_BORDER: Color = rgb(0x33, 0x3A, 0x47);
-pub const FLOAT_TEXT: Color = rgb(0xF8, 0xFA, 0xFC);
-pub const FLOAT_HOVER: Color = rgb(0x2A, 0x31, 0x3D);
+// ── Floating dark capsule (overlay / pin) ───────────────────────────────────
+// Opaque colors and zero-blur shadows avoid iced_tiny_skia dirty-rect artifacts.
+pub const FLOAT_BG: Color = rgb(0x18, 0x1B, 0x20);
+pub const FLOAT_BORDER: Color = rgb(0x2E, 0x33, 0x3D);
+pub const FLOAT_TEXT: Color = rgb(0xF5, 0xF6, 0xF8);
+pub const FLOAT_HOVER: Color = rgb(0x2A, 0x2F, 0x3A);
 
 const SHADOW_SUBTLE: Shadow = Shadow {
     color: Color::TRANSPARENT,
@@ -137,10 +137,67 @@ pub fn card(_: &Theme) -> container::Style {
         border: Border {
             color: BORDER,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 12.0.into(),
         },
         shadow: SHADOW_SUBTLE,
         snap: true,
+    }
+}
+
+pub fn floating_capsule(_: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(FLOAT_TEXT),
+        background: Some(Background::Color(FLOAT_BG)),
+        border: Border {
+            color: FLOAT_BORDER,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: SHADOW_FLOAT,
+        snap: true,
+    }
+}
+
+pub fn tooltip_box(_: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(FLOAT_TEXT),
+        background: Some(Background::Color(FLOAT_BG)),
+        border: Border {
+            color: FLOAT_BORDER,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: SHADOW_FLOAT,
+        snap: true,
+    }
+}
+
+pub fn btn_icon_capsule(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (bg, text_color) = if active {
+            match status {
+                button::Status::Hovered => (Some(Background::Color(ACCENT_HOVER)), Color::WHITE),
+                button::Status::Pressed => (Some(Background::Color(ACCENT_PRESSED)), Color::WHITE),
+                _ => (Some(Background::Color(ACCENT)), Color::WHITE),
+            }
+        } else {
+            match status {
+                button::Status::Hovered => (Some(Background::Color(FLOAT_HOVER)), Color::WHITE),
+                button::Status::Pressed => (Some(Background::Color(rgba(255, 255, 255, 0.22))), Color::WHITE),
+                _ => (None, FLOAT_TEXT),
+            }
+        };
+        button::Style {
+            background: bg,
+            text_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
     }
 }
 
@@ -287,6 +344,26 @@ pub fn btn_secondary(_: &Theme, status: button::Status) -> button::Style {
             color: border_color,
             width: 1.0,
             radius: 7.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn btn_soft_accent(_: &Theme, status: button::Status) -> button::Style {
+    let (bg, text_color) = match status {
+        button::Status::Active => (ACCENT_SOFT, ACCENT),
+        button::Status::Hovered => (rgb(0xDB, 0xE7, 0xFD), ACCENT_HOVER),
+        button::Status::Pressed => (rgb(0xC9, 0xDC, 0xFC), ACCENT_PRESSED),
+        button::Status::Disabled => (SIDEBAR, TEXT_MUTED),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
         },
         shadow: Shadow::default(),
         snap: true,
