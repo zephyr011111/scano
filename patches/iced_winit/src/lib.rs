@@ -67,14 +67,14 @@ use std::sync::Arc;
 #[cfg(windows)]
 fn win32_hwnd(
     window: &winit::window::Window,
-) -> Option<*mut core::ffi::c_void> {
+) -> Option<*mut std::ffi::c_void> {
     use crate::runtime::window::raw_window_handle::{
         HasWindowHandle as _, RawWindowHandle,
     };
 
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => {
-            Some(handle.hwnd.get() as *mut core::ffi::c_void)
+            Some(handle.hwnd.get() as *mut std::ffi::c_void)
         }
         _ => None,
     }
@@ -97,8 +97,8 @@ fn win32_set_dwm_bool(
         let _ = DwmSetWindowAttribute(
             hwnd,
             attr,
-            (&raw const value).cast::<core::ffi::c_void>(),
-            core::mem::size_of::<i32>() as u32,
+            (&raw const value).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
         );
     }
 }
