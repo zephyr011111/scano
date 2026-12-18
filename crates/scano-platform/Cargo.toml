@@ -26,3 +26,4 @@ rustix = { version = "1", features = ["process"] }
 keyring = { version = "3.6", features = ["windows-native"] }
 xcap = "0.6"
 tray-icon = "0.20"
+global-hotkey = "0.7"

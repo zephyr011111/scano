@@ -721,6 +721,8 @@ mod tests {
             cfg: Arc::new(AppConfig { popup_enabled_ids: vec![], ..Default::default() }),
             #[cfg(windows)]
             _tray: None,
+            #[cfg(windows)]
+            hotkeys: None,
         };
         let _ = app.update(Msg::Do(id,Action::ToPopup));
         assert!(!app.windows.contains_key(&id));

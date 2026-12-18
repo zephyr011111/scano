@@ -42,12 +42,33 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
     pub capture_translate: String,
     pub capture_ocr: String,
     pub text_popup: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                capture_translate: "Alt+Q".into(),
+                capture_ocr: "Alt+W".into(),
+                text_popup: "Alt+E".into(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {
+                capture_translate: String::new(),
+                capture_ocr: String::new(),
+                text_popup: String::new(),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

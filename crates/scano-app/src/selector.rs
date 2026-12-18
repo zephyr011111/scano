@@ -171,6 +171,7 @@ struct SelectorApp {
     current: Option<(i32, i32)>,
     history: [Option<BoxRect>; 2],
     needs_full: bool,
+    shown: bool,
     result: Option<[u32; 4]>,
 }
 
@@ -226,6 +227,10 @@ impl SelectorApp {
             self.needs_full = false;
             self.history = [curr, self.history[0]];
             let _ = buf.present();
+            if !self.shown && let Some(window) = &self.window {
+                window.set_visible(true);
+                self.shown = true;
+            }
             return;
         }
         let mut dirty = curr;
@@ -271,6 +276,12 @@ impl ApplicationHandler for SelectorApp {
             use winit::platform::wayland::WindowAttributesExtWayland;
             attrs = attrs.with_name("scano", "scano");
         }
+        #[cfg(windows)]
+        {
+            // Keep hidden until the first dimmed frame is presented to avoid
+            // Win32 flashing an unpainted white rectangle before the overlay draws.
+            attrs = attrs.with_visible(false);
+        }
         let Ok(win) = event_loop.create_window(attrs) else {
             event_loop.exit();
             return;
@@ -289,6 +300,14 @@ impl ApplicationHandler for SelectorApp {
         self.surface = Some(surface);
         self.window = Some(win.clone());
         self.ensure_size(sz.width, sz.height);
+        #[cfg(windows)]
+        {
+            self.paint();
+            if !self.shown {
+                win.request_redraw();
+            }
+        }
+        #[cfg(not(windows))]
         win.request_redraw();
     }
 
@@ -395,6 +414,7 @@ pub fn run(path: &Path, img_w: u32, img_h: u32) -> Result<Option<[u32; 4]>, Box<
         current: None,
         history: [None, None],
         needs_full: true,
+        shown: !cfg!(windows),
         result: None,
     };
     event_loop.run_app(&mut app)?;

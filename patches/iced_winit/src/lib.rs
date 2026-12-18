@@ -149,6 +149,7 @@ where
         sender: mpsc::UnboundedSender<Event<Action<Message>>>,
         receiver: mpsc::UnboundedReceiver<Control>,
         error: Option<Error>,
+        finished: bool,
         system_theme: Option<oneshot::Sender<theme::Mode>>,
 
         #[cfg(target_arch = "wasm32")]
@@ -162,6 +163,7 @@ where
         sender: event_sender,
         receiver: control_receiver,
         error: None,
+        finished: false,
         system_theme: Some(system_theme_sender),
 
         #[cfg(target_arch = "wasm32")]
@@ -268,7 +270,7 @@ where
             event_loop: &winit::event_loop::ActiveEventLoop,
             event: Event<Action<Message>>,
         ) {
-            if event_loop.exiting() {
+            if self.finished || event_loop.exiting() {
                 return;
             }
 
@@ -415,6 +417,7 @@ where
                             }
                             Control::Exit => {
                                 self.process_event(event_loop, Event::Exit);
+                                self.finished = true;
                                 event_loop.exit();
                                 break;
                             }
@@ -438,6 +441,7 @@ where
                         }
                     },
                     task::Poll::Ready(_) => {
+                        self.finished = true;
                         event_loop.exit();
                         break;
                     }

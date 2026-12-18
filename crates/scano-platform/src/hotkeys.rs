@@ -61,3 +61,116 @@ pub async fn try_register_default_portal_shortcuts() -> Result<Vec<String>, Plat
 pub async fn try_register_default_portal_shortcuts() -> Result<Vec<String>, PlatformError> {
     Err(PlatformError::Unsupported)
 }
+
+/// Normalizes user-entered hotkey strings (e.g. `Win+Shift+S` -> `SUPER+Shift+S`).
+pub fn normalize_hotkey(raw: &str) -> String {
+    raw.split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| match t.to_ascii_uppercase().as_str() {
+            "WIN" | "WINDOWS" | "META" => "SUPER",
+            _ => t,
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+#[cfg(windows)]
+pub struct WindowsHotkeyManager {
+    manager: global_hotkey::GlobalHotKeyManager,
+    registered: Vec<global_hotkey::hotkey::HotKey>,
+    map: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, scano_core::ipc::IpcCommand>>>,
+}
+
+#[cfg(windows)]
+impl Drop for WindowsHotkeyManager {
+    fn drop(&mut self) {
+        if !self.registered.is_empty() {
+            let _ = self.manager.unregister_all(&self.registered);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WindowsHotkeyManager {
+    /// Replaces all active global hotkeys with those in `cfg`, returning human-readable errors.
+    pub fn reload(&mut self, cfg: &scano_core::config::HotkeyConfig) -> Vec<String> {
+        use global_hotkey::hotkey::HotKey;
+        use scano_core::ipc::IpcCommand;
+        use std::str::FromStr;
+
+        if !self.registered.is_empty() {
+            let _ = self.manager.unregister_all(&self.registered);
+            self.registered.clear();
+        }
+        let mut next_map = std::collections::HashMap::new();
+        let mut errors = Vec::new();
+        for (label, raw, cmd) in [
+            ("截图翻译", &cfg.capture_translate, IpcCommand::CaptureTranslate),
+            ("截图 OCR", &cfg.capture_ocr, IpcCommand::CaptureOcr),
+            ("文本浮窗", &cfg.text_popup, IpcCommand::ToggleTextPopup),
+        ] {
+            let normalized = normalize_hotkey(raw);
+            if normalized.is_empty() {
+                continue;
+            }
+            match HotKey::from_str(&normalized) {
+                Ok(hk) => match self.manager.register(hk) {
+                    Ok(()) => {
+                        next_map.insert(hk.id(), cmd);
+                        self.registered.push(hk);
+                    }
+                    Err(e) => errors.push(format!("{label} ({raw}) 注册失败：{e}")),
+                },
+                Err(e) => errors.push(format!("{label} ({raw}) 格式无效：{e}")),
+            }
+        }
+        if let Ok(mut guard) = self.map.lock() {
+            *guard = next_map;
+        }
+        errors
+    }
+}
+
+/// Initializes the Windows global hotkey manager on the caller's thread.
+///
+/// Must be called on the thread running the Win32 message loop (the main `iced`/`winit` thread).
+#[cfg(windows)]
+pub fn init_hotkeys(
+    tx: tokio::sync::mpsc::UnboundedSender<scano_core::ipc::IpcCommand>,
+    cfg: &scano_core::config::HotkeyConfig,
+) -> Result<(WindowsHotkeyManager, Vec<String>), PlatformError> {
+    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+    use std::sync::{Arc, Mutex};
+
+    let manager = GlobalHotKeyManager::new().map_err(|e| PlatformError::Hotkeys(e.to_string()))?;
+    let map = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let cb_map = map.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        if event.state == HotKeyState::Pressed
+            && let Ok(guard) = cb_map.lock()
+            && let Some(&cmd) = guard.get(&event.id)
+        {
+            let _ = tx.send(cmd);
+        }
+    }));
+    let mut handle = WindowsHotkeyManager {
+        manager,
+        registered: Vec::new(),
+        map,
+    };
+    let errors = handle.reload(cfg);
+    Ok((handle, errors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_hotkey_tokens() {
+        assert_eq!(normalize_hotkey(" Alt + Q "), "Alt+Q");
+        assert_eq!(normalize_hotkey("Win+Shift+S"), "SUPER+Shift+S");
+        assert_eq!(normalize_hotkey("   "), "");
+    }
+}

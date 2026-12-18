@@ -111,7 +111,6 @@ pub async fn spawn_tray(tx: UnboundedSender<TrayAction>) -> Result<ksni::Handle<
 #[cfg(windows)]
 pub struct WindowsTrayHandle {
     _icon: tray_icon::TrayIcon,
-    _shutdown: tokio::sync::oneshot::Sender<()>,
 }
 
 /// Initializes the Windows tray icon on the caller's thread.
@@ -121,7 +120,6 @@ pub struct WindowsTrayHandle {
 /// hidden `HWND` owned by `tray-icon` never dispatches click or menu messages.
 #[cfg(windows)]
 pub fn init_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, PlatformError> {
-    use std::{collections::HashMap, time::Duration};
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem},
@@ -130,19 +128,46 @@ pub fn init_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, P
     let icon = Icon::from_rgba(render_tray_rgba(24), 24, 24)
         .map_err(|e| PlatformError::Tray(e.to_string()))?;
     let menu = Menu::new();
-    let mut actions = HashMap::new();
-    for (label, action) in [
-        ("截图翻译", TrayAction::CaptureTranslate),
-        ("截图识字", TrayAction::CaptureOcr),
-        ("切换文本翻译窗口", TrayAction::ToggleTextPopup),
-        ("设置", TrayAction::OpenSettings),
-        ("退出", TrayAction::Quit),
+    for (id, label) in [
+        ("capture", "截图翻译"),
+        ("ocr", "截图识字"),
+        ("popup", "切换文本翻译窗口"),
+        ("settings", "设置"),
+        ("quit", "退出"),
     ] {
-        let item = MenuItem::new(label, true, None);
-        actions.insert(item.id().clone(), action);
+        let item = MenuItem::with_id(id, label, true, None);
         menu.append(&item)
             .map_err(|e| PlatformError::Tray(e.to_string()))?;
     }
+
+    let menu_tx = tx.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let action = match event.id().0.as_str() {
+            "capture" => TrayAction::CaptureTranslate,
+            "ocr" => TrayAction::CaptureOcr,
+            "popup" => TrayAction::ToggleTextPopup,
+            "settings" => TrayAction::OpenSettings,
+            "quit" => TrayAction::Quit,
+            _ => return,
+        };
+        let _ = menu_tx.send(action);
+    }));
+
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+        | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => {
+            let _ = tx.send(TrayAction::OpenSettings);
+        }
+        _ => {}
+    }));
+
     let tray_icon = TrayIconBuilder::new()
         .with_tooltip("Scano")
         .with_icon(icon)
@@ -151,48 +176,7 @@ pub fn init_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, P
         .build()
         .map_err(|e| PlatformError::Tray(e.to_string()))?;
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    std::thread::Builder::new()
-        .name("scano-tray".into())
-        .spawn(move || {
-            let menu_rx = MenuEvent::receiver();
-            let tray_rx = TrayIconEvent::receiver();
-            loop {
-                while let Ok(event) = menu_rx.try_recv() {
-                    if let Some(&action) = actions.get(event.id())
-                        && tx.send(action).is_err()
-                    {
-                        return;
-                    }
-                }
-                while let Ok(event) = tray_rx.try_recv() {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                        && tx.send(TrayAction::OpenSettings).is_err()
-                    {
-                        return;
-                    }
-                }
-                if tx.is_closed()
-                    || !matches!(
-                        shutdown_rx.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    )
-                {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        })
-        .map_err(|e| PlatformError::Tray(e.to_string()))?;
-
-    Ok(WindowsTrayHandle {
-        _icon: tray_icon,
-        _shutdown: shutdown_tx,
-    })
+    Ok(WindowsTrayHandle { _icon: tray_icon })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

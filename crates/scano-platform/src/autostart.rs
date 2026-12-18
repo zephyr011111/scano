@@ -17,7 +17,14 @@ const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
-    return std::process::Command::new("reg").args(["query", RUN, "/v", "Scano"]).output().is_ok_and(|o| o.status.success());
+    {
+        use std::os::windows::process::CommandExt;
+        return std::process::Command::new("reg")
+            .args(["query", RUN, "/v", "Scano"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
     #[cfg(not(windows))]
     autostart_entry_path().is_some_and(|path| entry_enabled(&path))
 }
@@ -38,7 +45,9 @@ pub fn set_autostart(enabled: bool, exec_path: &Path) -> Result<(), PlatformErro
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut reg = std::process::Command::new("reg");
+        reg.creation_flags(0x0800_0000);
         if enabled {
             let mut value = std::ffi::OsString::from("\"");
             value.push(std::path::absolute(exec_path)?);

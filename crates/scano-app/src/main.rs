@@ -5,6 +5,7 @@ mod theme;
 mod overlay;
 mod pin;
 mod popup;
+mod ocr_popup;
 mod selector;
 use popup::PopupState;
 
@@ -12,6 +13,7 @@ enum WindowKind {
     Settings(settings::SettingsState),
     Pane(Pane),
     Popup(PopupState),
+    Ocr(ocr_popup::OcrState),
 }
 mod pipeline;
 use iced::{
@@ -94,6 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = mpsc::unbounded_channel();
     if let Some(c) = cmd { tx.send(c)? }
     let ipc = tx.clone();
+    let cmd_tx = tx.clone();
     rt.spawn(async move
             {
             if let Err(e) = server.accept_loop(ipc).await {
@@ -134,7 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     iced::daemon(
-        move || boot(rx.clone(), tray_tx.clone()),
+        move || boot(rx.clone(), tray_tx.clone(), cmd_tx.clone()),
         App::update,
         App::view,
     )
@@ -143,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .title(|app: &App, id: window::Id| match app.windows.get(&id) {
             Some(WindowKind::Settings(_)) => "Scano Settings".into(),
             Some(WindowKind::Popup(_)) => "Scano Translate".into(),
+            Some(WindowKind::Ocr(_)) => "Scano OCR".into(),
             _ => "Scano".into(),
         })
         .theme(|app: &App, id: window::Id| match app.windows.get(&id) {
@@ -182,6 +186,7 @@ enum Msg {
     Done(window::Id, Result<Output, String>),
     Do(window::Id, Action),
     Popup(window::Id, popup::Event),
+    Ocr(window::Id, ocr_popup::Event),
     Rescaled(window::Id, f32),
     Closed(window::Id),
 }
@@ -308,11 +313,14 @@ struct App {
     capturing: bool,
     #[cfg(windows)]
     _tray: Option<scano_platform::tray::WindowsTrayHandle>,
+    #[cfg(windows)]
+    hotkeys: Option<scano_platform::hotkeys::WindowsHotkeyManager>,
 }
 
 fn boot(
     rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>,
     #[allow(unused_variables)] tray_tx: mpsc::UnboundedSender<TrayAction>,
+    #[allow(unused_variables)] cmd_tx: mpsc::UnboundedSender<IpcCommand>,
 ) -> (App, Task<Msg>) {
     std::thread::spawn(pipeline::warmup);
     let cfg =
@@ -332,6 +340,19 @@ fn boot(
     let _tray = scano_platform::tray::init_tray(tray_tx)
         .inspect_err(|e| eprintln!("警告：托盘不可用 {e}"))
         .ok();
+    #[cfg(windows)]
+    let hotkeys = match scano_platform::hotkeys::init_hotkeys(cmd_tx, &cfg.hotkeys) {
+        Ok((hm, errs)) => {
+            for e in errs {
+                eprintln!("警告：{e}");
+            }
+            Some(hm)
+        }
+        Err(e) => {
+            eprintln!("警告：全局快捷键不可用 {e}");
+            None
+        }
+    };
     (App {
             windows: HashMap::new(),
             geometry: Default::default(),
@@ -341,6 +362,8 @@ fn boot(
             capturing: false,
             #[cfg(windows)]
             _tray,
+            #[cfg(windows)]
+            hotkeys,
         }, Task::run(commands, Msg::Command))
 }
 
@@ -349,6 +372,7 @@ impl App {
         let p = match self.windows.get(&id) {
             Some(WindowKind::Settings(s)) => return s.view(&self.cfg).map(move |e| Msg::Settings(id,e)),
             Some(WindowKind::Popup(state)) => return state.view().map(move |e| Msg::Popup(id,e)),
+            Some(WindowKind::Ocr(state)) => return state.view().map(move |e| Msg::Ocr(id, e)),
             Some(WindowKind::Pane(p)) => p,
             None => return iced::widget::text("").into(),
         };
@@ -417,7 +441,10 @@ impl App {
             }
             Msg::Command(OpenSettings) => {
                 if let Some((&id,_)) = self.windows.iter().find(|(_,w)| matches!(w, WindowKind::Settings(_))) {
-                    return window::minimize(id,false).chain(window::gain_focus(id))
+                    return window::minimize(id, false)
+                        .chain(window::set_level(id, window::Level::AlwaysOnTop))
+                        .chain(window::gain_focus(id))
+                        .chain(window::set_level(id, window::Level::Normal));
                 }
                 let (id,open) = window::open(window::Settings {
                     #[cfg(target_os="linux")]
@@ -430,12 +457,31 @@ impl App {
                     ..Default::default()
                 });
                 self.windows.insert(id,WindowKind::Settings(settings::SettingsState::new(&self.cfg)));
-                return open.discard()
+                let sync_auto = Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(scano_platform::autostart::is_autostart_enabled)
+                            .await
+                            .ok()
+                    },
+                    move |res| res.map(|on| Msg::Settings(id, settings::Event::AutoSynced(on))),
+                )
+                .and_then(Task::done);
+                return Task::batch([open.discard(), sync_auto])
             }
             Msg::Settings(id,event) => {
                 if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
                     let task = s.update(event,&mut self.cfg,AppConfig::default_path());
-                    if std::mem::take(&mut s.cleared) {
+                    let cleared = std::mem::take(&mut s.cleared);
+                    if std::mem::take(&mut s.hotkeys_changed) {
+                        #[cfg(windows)]
+                        if let Some(hm) = &mut self.hotkeys {
+                            let errs = hm.reload(&self.cfg.hotkeys);
+                            if !errs.is_empty() {
+                                s.set_status(format!("部分快捷键注册失败：{}", errs.join("；")));
+                            }
+                        }
+                    }
+                    if cleared {
                         for w in self.windows.values_mut() {
                             if let WindowKind::Popup(p) = w { p.clear_history() }
                         }
@@ -485,20 +531,82 @@ impl App {
                 }
             }
             Msg::Closed(id) => { self.windows.remove(&id); }
+            Msg::Ocr(id, event) => {
+                match event {
+                    ocr_popup::Event::Edit(action) => {
+                        if let Some(WindowKind::Ocr(st)) = self.windows.get_mut(&id) {
+                            let edited = action.is_edit();
+                            st.content.perform(action);
+                            if edited {
+                                st.status = "已修改（点击「复制」更新剪贴板）".into();
+                            }
+                        }
+                    }
+                    ocr_popup::Event::Copy => {
+                        if let Some(WindowKind::Ocr(st)) = self.windows.get_mut(&id) {
+                            let text = st.content.text();
+                            st.status = match self
+                                .clipboard
+                                .as_mut()
+                                .ok_or("剪贴板不可用".to_string())
+                                .and_then(|c| c.set_text(text).map_err(|e| e.to_string()))
+                            {
+                                Ok(()) => "已复制到剪贴板".into(),
+                                Err(e) => format!("复制失败：{e}"),
+                            };
+                        }
+                    }
+                    ocr_popup::Event::Translate => {
+                        let text = if let Some(WindowKind::Ocr(st)) = self.windows.remove(&id) {
+                            st.content.text()
+                        } else {
+                            return Task::none();
+                        };
+                        return Task::batch([window::close(id), self.popup(Some(text))]);
+                    }
+                    ocr_popup::Event::Close => {
+                        self.windows.remove(&id);
+                        return window::close(id);
+                    }
+                }
+            }
             Msg::Done(id, result) => {
                 let Some(WindowKind::Pane(p)) =
                     self.windows.get_mut(&id) else { return Task::none() };
                 p.loading = false;
                 match result {
                     Ok(Output::Text(t)) => {
-                        match self.clipboard.as_mut().ok_or("剪贴板不可用".to_string()).and_then(|c|
-                                    c.set_text(t).map_err(|e| e.to_string())) {
-                            Ok(()) => {
-                                self.windows.remove(&id);
-                                return window::close(id)
-                            }
-                            Err(e) => p.error = Some(e),
-                        }
+                        let status = match self
+                            .clipboard
+                            .as_mut()
+                            .ok_or("剪贴板不可用".to_string())
+                            .and_then(|c| c.set_text(t.clone()).map_err(|e| e.to_string()))
+                        {
+                            Ok(()) => "已自动复制到剪贴板，可直接编辑".into(),
+                            Err(e) => format!("自动复制失败：{e}"),
+                        };
+                        self.windows.remove(&id);
+                        let (ocr_id, open) = window::open(window::Settings {
+                            #[cfg(target_os = "linux")]
+                            platform_specific: window::settings::PlatformSpecific {
+                                application_id: "scano".into(),
+                                ..Default::default()
+                            },
+                            size: iced::Size::new(520., 360.),
+                            min_size: Some(iced::Size::new(360., 220.)),
+                            position: window::Position::Centered,
+                            level: window::Level::AlwaysOnTop,
+                            ..Default::default()
+                        });
+                        self.windows.insert(
+                            ocr_id,
+                            WindowKind::Ocr(ocr_popup::OcrState::new(&t, status)),
+                        );
+                        return Task::batch([
+                            window::close(id),
+                            open.discard()
+                                .chain(iced::widget::operation::focus("ocr-output")),
+                        ]);
                     }
                     Ok(Output::Image(doc)) => {
                         p.sheet = Some(Sheet::new(doc));

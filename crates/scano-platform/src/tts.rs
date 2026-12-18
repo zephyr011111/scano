@@ -40,8 +40,10 @@ pub async fn speak_text(text: &str, lang: &str) -> Result<(), PlatformError> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         // Keep user input entirely outside the PowerShell source.
         let status = Command::new("powershell")
+            .creation_flags(0x0800_0000)
             .args(["-NoProfile", "-NonInteractive", "-Command", r#"
                 $ErrorActionPreference = 'Stop'
                 Add-Type -AssemblyName System.Speech

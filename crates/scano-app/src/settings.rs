@@ -17,6 +17,9 @@ const PAGES: [&str; 7] =
             "关于"];
 const PAGE_SUBTITLES: [&str; 7] = [
     "管理启动行为、历史记录上限与配置导入导出",
+    #[cfg(windows)]
+    "配置全局快捷键（如 Alt+Q、Ctrl+Shift+A），保存后立即生效",
+    #[cfg(not(windows))]
     "配置桌面快捷键与 Wayland 截屏及 Portal 权限",
     "管理截图翻译默认源、回落顺序与浮窗并排源",
     "管理文字识别引擎默认源与失败回落顺序",
@@ -54,14 +57,25 @@ const OCR: [O; 5] =
 pub enum Event {
     Page(usize),
     Auto(bool),
+    AutoSynced(bool),
+    AutoDone(std::result::Result<bool, String>),
     Limit(String),
     SaveLimit,
     Open(PathBuf),
     Export(bool),
     Import,
+    #[allow(dead_code)]
     CopyCommand(String),
+    #[allow(dead_code)]
     Portal,
+    #[allow(dead_code)]
     AuthorizeScreenshot,
+    #[allow(dead_code)]
+    HotkeyInput(usize, String),
+    #[allow(dead_code)]
+    SaveHotkeys,
+    #[allow(dead_code)]
+    ResetHotkeys,
     Search(String),
     Clear,
     Action(usize, Op),
@@ -104,6 +118,10 @@ pub struct SettingsState {
     history: HistoryStore,
     query: String,
     pub cleared: bool,
+    pub hotkeys_changed: bool,
+    hk_capture: String,
+    hk_ocr: String,
+    hk_popup: String,
     local_ocr: scano_ocr::LocalOcrStatus,
     local_llm: scano_translate::LocalLlmEnv,
     downloading_ocr: bool,
@@ -252,12 +270,16 @@ impl SettingsState {
         Self {
             page: 0,
             limit: cfg.general.history_limit.to_string(),
-            auto: autostart::is_autostart_enabled(),
+            auto: cfg.general.autostart,
             form: Form::default(),
             status: String::new(),
             history: HistoryStore::default(),
             query: String::new(),
             cleared: false,
+            hotkeys_changed: false,
+            hk_capture: cfg.hotkeys.capture_translate.clone(),
+            hk_ocr: cfg.hotkeys.capture_ocr.clone(),
+            hk_popup: cfg.hotkeys.text_popup.clone(),
             local_ocr: scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()),
             local_llm: scano_translate::inspect_local_llm(&scano_translate::default_llm_models_dir()),
             downloading_ocr: false,
@@ -307,7 +329,29 @@ impl SettingsState {
                         HistoryStore::load(HistoryStore::default_history_path()?)?
                 }
             }
-            Auto(on) => { c.general.autostart = on; save = true }
+            Auto(on) => {
+                self.status = "正在更新开机自启…".into();
+                let exe = std::env::current_exe()?;
+                return Ok(Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            autostart::set_autostart(on, &exe)
+                                .map(|()| on)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    AutoDone,
+                ));
+            }
+            AutoSynced(on) => self.auto = on,
+            AutoDone(Ok(on)) => {
+                self.auto = on;
+                c.general.autostart = on;
+                save = true;
+            }
+            AutoDone(Err(e)) => self.status = format!("设置开机自启失败：{e}"),
             Limit(s) => self.limit = s,
             SaveLimit => {
                 c.general.history_limit =
@@ -343,6 +387,10 @@ impl SettingsState {
                                 false).map_err(|_|
                                 "导入失败，请检查 TOML 格式和系统密钥环")?;
                 self.limit = c.general.history_limit.to_string();
+                self.hk_capture = c.hotkeys.capture_translate.clone();
+                self.hk_ocr = c.hotkeys.capture_ocr.clone();
+                self.hk_popup = c.hotkeys.text_popup.clone();
+                self.hotkeys_changed = true;
                 save = true
             }
             CopyCommand(s) => {
@@ -366,6 +414,26 @@ impl SettingsState {
                         Err(e) => format!("截屏授权失败：{e}"),
                     }
                 }, Status));
+            }
+            HotkeyInput(idx, val) => match idx {
+                0 => self.hk_capture = val,
+                1 => self.hk_ocr = val,
+                _ => self.hk_popup = val,
+            },
+            SaveHotkeys => {
+                c.hotkeys.capture_translate = self.hk_capture.trim().to_string();
+                c.hotkeys.capture_ocr = self.hk_ocr.trim().to_string();
+                c.hotkeys.text_popup = self.hk_popup.trim().to_string();
+                self.hotkeys_changed = true;
+                save = true;
+            }
+            ResetHotkeys => {
+                c.hotkeys = HotkeyConfig::default();
+                self.hk_capture = c.hotkeys.capture_translate.clone();
+                self.hk_ocr = c.hotkeys.capture_ocr.clone();
+                self.hk_popup = c.hotkeys.text_popup.clone();
+                self.hotkeys_changed = true;
+                save = true;
             }
             RefreshOffline => {
                 self.refresh_offline();
@@ -579,6 +647,10 @@ impl SettingsState {
         }
         Ok(Task::none())
     }
+    #[allow(dead_code)]
+    pub fn set_status(&mut self, msg: String) {
+        self.status = msg;
+    }
     pub fn view<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
         let card_wrap = |content: Element<'a, Event>| {
             container(content)
@@ -724,6 +796,64 @@ impl SettingsState {
 
                 body = body.push(behavior_card).push(backup_card);
             }
+            #[cfg(windows)]
+            1 => {
+                let mut rows = column![
+                    text("全局快捷键")
+                        .size(15)
+                        .color(theme::TEXT_PRIMARY),
+                    text("支持 Ctrl、Alt、Shift、Win 组合键及字母、数字、F1–F12；留空表示禁用")
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(12);
+
+                for (idx, (label, value, placeholder)) in [
+                    ("截图翻译", &self.hk_capture, "如 Alt+Q"),
+                    ("截图 OCR", &self.hk_ocr, "如 Alt+W"),
+                    ("文本浮窗", &self.hk_popup, "如 Alt+E"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    rows = rows.push(
+                        row![
+                            text(label).size(14).width(84).color(theme::TEXT_PRIMARY),
+                            text_input(placeholder, value)
+                                .size(13)
+                                .padding(Padding::from([7, 10]))
+                                .style(theme::input)
+                                .on_input(move |v| HotkeyInput(idx, v))
+                                .on_submit(SaveHotkeys),
+                        ]
+                        .spacing(10)
+                        .align_y(Center),
+                    );
+                }
+
+                rows = rows.push(
+                    row![
+                        button(text("保存并生效").size(13))
+                            .padding(Padding::from([8, 16]))
+                            .style(theme::btn_primary)
+                            .on_press(SaveHotkeys),
+                        button(text("恢复默认").size(13))
+                            .padding(Padding::from([8, 14]))
+                            .style(theme::btn_secondary)
+                            .on_press(ResetHotkeys),
+                    ]
+                    .spacing(8),
+                );
+
+                rows = rows.push(
+                    text("提示：若与微信、QQ、系统快捷键等冲突，保存后会在底部提示失败项，换一个组合键即可。")
+                        .size(12)
+                        .color(theme::TEXT_SECONDARY),
+                );
+
+                body = body.push(card_wrap(rows.into()));
+            }
+            #[cfg(not(windows))]
             1 => {
                 let mut cmd_list = column![
                     text("GNOME 自定义快捷键命令")
@@ -1418,6 +1548,8 @@ mod tests {
                 capturing: false,
                 #[cfg(windows)]
                 _tray: None,
+                #[cfg(windows)]
+                hotkeys: None,
             };
         let _ =
             app.update(Msg::Command(scano_core::ipc::IpcCommand::OpenSettings));
