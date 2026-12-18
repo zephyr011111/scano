@@ -1,9 +1,12 @@
-use crate::theme;
+use crate::{
+    icons::{Icon, icon},
+    theme::{self, Tide},
+};
 use iced::{
-    Center, Element, Fill, Font, Padding, Task,
+    Alignment, Center, Element, Fill, Font, Padding, Task,
     widget::{
-        Space, button, checkbox, column, container, pick_list, row, rule, scrollable, text,
-        text_input,
+        Space, button, checkbox, column, container, mouse_area, pick_list, row, rule, scrollable,
+        space, text, text_input,
     },
 };
 use scano_core::{config::*, history::HistoryStore};
@@ -45,6 +48,7 @@ const TRANS: [T; 16] = [
     T::LocalLlama,
     T::LocalNmt,
 ];
+#[cfg(test)]
 const QUICK_FREE: [(&str, &str, T); 3] = [
     ("+ 哔哩哔哩翻译", "bilibili", T::BilibiliFree),
     ("+ 必应（国内直连）", "bing", T::BingFree),
@@ -61,6 +65,11 @@ pub enum Event {
     AutoDone(std::result::Result<bool, String>),
     Limit(String),
     SaveLimit,
+    FontSize(u8),
+    DragWindow,
+    MinimizeWindow,
+    MaximizeWindow,
+    CloseWindow,
     Open(PathBuf),
     Export(bool),
     Import,
@@ -91,6 +100,7 @@ pub enum Event {
     AddLocalOcr,
     AddLocalOllama,
     AddManagedLlama,
+    #[allow(dead_code)]
     AddQuickFree(&'static str, T),
 }
 #[derive(Clone,Copy,Debug)]
@@ -468,6 +478,12 @@ impl SettingsState {
                                 "请输入非负整数")?;
                 save = true
             }
+            FontSize(sz) => {
+                c.general.font_size = sz.clamp(14, 24);
+                save = true;
+                self.status = format!("字号已设为 {}px", c.general.font_size);
+            }
+            DragWindow | MinimizeWindow | MaximizeWindow | CloseWindow => {}
             Open(p) => {
                 fs::create_dir_all(&p)?;
                 desktop::open_path_in_system(&p)?;
@@ -897,6 +913,39 @@ impl SettingsState {
                         h_divider(),
                         row![
                             column![
+                                text("正文字号").size(14).color(theme::TEXT_PRIMARY),
+                                text("调整主翻译窗与截图识字的阅读字号")
+                                    .size(12)
+                                    .color(theme::TEXT_MUTED),
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            [
+                                ("小", 15u8),
+                                ("标准", 18u8),
+                                ("大", 21u8),
+                                ("特大", 24u8),
+                            ]
+                            .into_iter()
+                            .fold(row![].spacing(6), |r, (lbl, sz)| {
+                                let active = c.general.font_size == sz;
+                                r.push(
+                                    button(text(lbl).size(12.5))
+                                        .padding(Padding::from([6, 12]))
+                                        .style(if active {
+                                            theme::btn_primary
+                                        } else {
+                                            theme::btn_secondary
+                                        })
+                                        .on_press(FontSize(sz)),
+                                )
+                            }),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                        h_divider(),
+                        row![
+                            column![
                                 text("历史记录上限").size(14).color(theme::TEXT_PRIMARY),
                                 text("控制浮窗翻译保留的最大历史条数")
                                     .size(12)
@@ -1135,28 +1184,6 @@ impl SettingsState {
             }
             2 | 3 => {
                 let ocr = self.page == 3;
-                if !ocr {
-                    let mut quick_row = row![].spacing(6);
-                    for &(btn_label, id, kind) in &QUICK_FREE {
-                        quick_row = quick_row.push(
-                            button(text(btn_label).size(12))
-                                .padding(Padding::from([5, 10]))
-                                .style(theme::btn_secondary)
-                                .on_press(AddQuickFree(id, kind)),
-                        );
-                    }
-                    body = body.push(card_wrap(
-                        column![
-                            text("一键添加免 Key 热门源")
-                                .size(13)
-                                .color(theme::TEXT_SECONDARY),
-                            quick_row.wrap(),
-                        ]
-                        .spacing(8)
-                        .width(Fill)
-                        .into(),
-                    ));
-                }
 
                 let items: Vec<_> = if ocr {
                     c.ocr_profiles
@@ -1283,14 +1310,18 @@ impl SettingsState {
                     (!f.kind.is_empty()).then(|| ProviderOption(f.kind.clone()));
 
                 let mut form_col = column![
+                    h_divider(),
                     row![
                         text(if f.editing.is_some() {
-                            "编辑配置"
+                            if ocr { "编辑 OCR 配置" } else { "编辑翻译配置" }
+                        } else if ocr {
+                            "新增 OCR 配置"
                         } else {
-                            "新增配置"
+                            "新增翻译配置"
                         })
-                        .size(15)
-                        .color(theme::TEXT_PRIMARY)
+                        .size(18)
+                        .font(theme::serif_medium())
+                        .color(theme::INK)
                         .width(Fill),
                         button(text("新建空白").size(12))
                             .padding(Padding::from([5, 10]))
@@ -1299,19 +1330,21 @@ impl SettingsState {
                     ]
                     .align_y(Center),
                     row![
-                        text_input("名称（唯一）", &f.name)
+                        text_input("名称（唯一标识）", &f.name)
                             .style(theme::input)
-                            .padding(Padding::from([7, 10]))
+                            .padding(Padding::from([8, 12]))
                             .on_input(|s| Input(Field::Name, s))
                             .width(Fill),
                         pick_list(kinds, selected_kind, |opt| Provider(opt.0))
                             .style(theme::pick_list)
-                            .padding(Padding::from([7, 10]))
+                            .menu_style(theme::menu)
+                            .padding(Padding::from([8, 12]))
                             .width(240),
                     ]
-                    .spacing(8),
+                    .spacing(10)
+                    .align_y(Center),
                 ]
-                .spacing(10)
+                .spacing(12)
                 .width(Fill);
 
                 if !ocr {
@@ -1344,25 +1377,35 @@ impl SettingsState {
                         );
                 }
 
-                form_col = form_col
-                    .push(
+                let needs_key = !matches!(
+                    f.kind.as_str(),
+                    "YoudaoFree"
+                        | "BingFree"
+                        | "GoogleFree"
+                        | "BilibiliFree"
+                        | "LocalOar"
+                        | "LocalNmt"
+                        | "Ollama"
+                        | "ManagedLlama"
+                );
+                if needs_key {
+                    form_col = form_col.push(
                         text_input(
                             "API Key · 双凭据用 ID:Secret · 留空保留原密钥",
                             &f.key,
                         )
                         .style(theme::input)
-                        .padding(Padding::from([7, 10]))
+                        .padding(Padding::from([8, 12]))
                         .secure(true)
                         .on_input(|s| Input(Field::Key, s)),
-                    )
-                    .push(
-                        row![
-                            button(text("保存配置").size(13))
-                                .padding(Padding::from([8, 16]))
-                                .style(theme::btn_primary)
-                                .on_press(Save),
-                        ],
                     );
+                }
+                form_col = form_col.push(row![
+                    button(text("保存配置").size(13))
+                        .padding(Padding::from([8, 18]))
+                        .style(theme::btn_primary)
+                        .on_press(Save),
+                ]);
 
                 body = body
                     .push(card_wrap(list_col.into()))
@@ -1566,77 +1609,95 @@ impl SettingsState {
                 body = body.push(ocr_card).push(llm_card);
             }
             5 => {
-                let search_card = card_wrap(
-                    column![
-                        row![
-                            text("浮窗翻译历史")
-                                .size(15)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
-                            badge(
-                                format!("{} 条", self.history.entries.len()),
-                                theme::badge_neutral,
-                            ),
-                        ]
-                        .align_y(Center),
-                        text(
-                            HistoryStore::default_history_path()
-                                .unwrap_or_default()
-                                .display()
-                                .to_string()
-                        )
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_MUTED),
-                        row![
-                            text_input("搜索原文或译文", &self.query)
-                                .style(theme::input)
-                                .padding(Padding::from([7, 10]))
-                                .on_input(Search)
-                                .width(Fill),
-                            button(text("清空历史").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_danger)
-                                .on_press(Clear),
-                        ]
-                        .spacing(8),
-                    ]
-                    .spacing(10)
-                    .into(),
-                );
-                body = body.push(search_card);
-
                 let results = self.history.search(&self.query);
+                let top_row = row![
+                    text_input("搜索原文或译文…", &self.query)
+                        .style(theme::input)
+                        .size(14)
+                        .padding(Padding::from([9, 12]))
+                        .on_input(Search)
+                        .width(Fill),
+                    text(format!("{} 条", results.len()))
+                        .size(12.5)
+                        .color(theme::TERTIARY),
+                    button(text("清空全部").size(13).color(theme::SECONDARY))
+                        .padding(Padding::from([7, 12]))
+                        .style(theme::btn_ghost)
+                        .on_press(Clear),
+                ]
+                .spacing(10)
+                .align_y(Center);
+                body = body.push(top_row);
+
                 if results.is_empty() {
-                    body = body.push(card_wrap(
-                        text("暂无匹配的翻译历史记录")
-                            .size(13)
-                            .color(theme::TEXT_MUTED)
-                            .into(),
-                    ));
+                    body = body.push(
+                        container(
+                            text("暂无匹配的翻译历史记录。")
+                                .size(17)
+                                .font(theme::serif())
+                                .color(theme::SECONDARY),
+                        )
+                        .padding(Padding::from([32, 0])),
+                    );
                 } else {
-                    for h in results {
-                        let mut entry_col = column![
-                            text(&h.source_text).size(14).color(theme::TEXT_PRIMARY),
-                            h_divider(),
+                    let slivers = [Tide::Listening, Tide::Speaking, Tide::Idle];
+                    let mut list = column![].width(Fill);
+                    for (i, h) in results.iter().enumerate() {
+                        let flat_src: String = h
+                            .source_text
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let src = if flat_src.chars().count() > 78 {
+                            format!("{}…", flat_src.chars().take(78).collect::<String>())
+                        } else {
+                            flat_src
+                        };
+                        let sliver = container(text(""))
+                            .width(3)
+                            .height(34)
+                            .style(theme::tide_sliver(slivers[i % 3]));
+                        let mut col = column![
+                            text(src)
+                                .size(16.5)
+                                .font(theme::serif_medium())
+                                .color(theme::INK),
                         ]
-                        .spacing(8);
-                        for r in &h.results {
-                            entry_col = entry_col.push(
-                                row![
-                                    badge(r.provider_name.clone(), theme::badge_neutral),
-                                    text(&r.translated_text)
-                                        .size(13)
-                                        .color(theme::TEXT_SECONDARY)
-                                        .width(Fill),
-                                ]
-                                .spacing(8)
-                                .align_y(Center),
+                        .spacing(4)
+                        .width(Fill);
+                        if let Some(r) = h.results.first() {
+                            let flat_dst: String = r
+                                .translated_text
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let dst = if flat_dst.chars().count() > 96 {
+                                format!("{}…", flat_dst.chars().take(96).collect::<String>())
+                            } else {
+                                flat_dst
+                            };
+                            col = col.push(
+                                text(format!("{} · {}", r.provider_name, dst))
+                                    .size(13)
+                                    .color(theme::SECONDARY),
                             );
                         }
-                        body = body.push(card_wrap(entry_col.into()));
+                        list = list
+                            .push(
+                                container(
+                                    row![sliver, col]
+                                        .spacing(14)
+                                        .align_y(Center)
+                                        .width(Fill),
+                                )
+                                .width(Fill)
+                                .padding(Padding::from([14, 2])),
+                            )
+                            .push(h_divider());
                     }
+                    body = body.push(list);
                 }
+                body = body.push(container(text("")).height(60));
             }
             _ => {
                 let data_dir = data();
@@ -1689,16 +1750,34 @@ impl SettingsState {
             }
         }
 
-        let header = column![
-            text(PAGES[self.page])
-                .size(28)
-                .font(theme::serif_semibold())
-                .color(theme::INK),
-            text(PAGE_SUBTITLES[self.page])
-                .size(13)
-                .color(theme::SECONDARY),
+        let win_btn = |kind: Icon, ev: Event| {
+            button(icon(kind, 13.5, theme::GLYPH))
+                .padding(Padding::from([6, 8]))
+                .style(theme::btn_ghost)
+                .on_press(ev)
+        };
+        let header = row![
+            mouse_area(
+                column![
+                    text(PAGES[self.page])
+                        .size(26)
+                        .font(theme::serif_semibold())
+                        .color(theme::INK),
+                    text(PAGE_SUBTITLES[self.page])
+                        .size(13)
+                        .color(theme::SECONDARY),
+                ]
+                .spacing(4)
+                .width(Fill),
+            )
+            .on_press(DragWindow),
+            space::horizontal().width(8),
+            win_btn(Icon::Minimize, MinimizeWindow),
+            win_btn(Icon::Maximize, MaximizeWindow),
+            win_btn(Icon::Close, CloseWindow),
         ]
-        .spacing(4);
+        .spacing(1)
+        .align_y(Alignment::Start);
 
         let mut main_col = column![
             header,
@@ -1742,7 +1821,8 @@ impl SettingsState {
         ])
         .width(Fill)
         .height(Fill)
-        .style(theme::canvas)
+        .padding(1)
+        .style(theme::window_frame)
         .into()
     }
 }
@@ -1822,18 +1902,18 @@ mod tests {
             }
             send(Save)
         }
-        send(Action(4, Op::Up));
-        send(Action(3, Op::Default));
-        send(Action(3, Op::Popup));
-        send(Action(3, Op::Edit));
+        send(Action(5, Op::Up));
+        send(Action(4, Op::Default));
+        send(Action(4, Op::Popup));
+        send(Action(4, Op::Edit));
         send(Input(Field::Name, "renamed".into()));
         send(Save);
-        send(Action(3, Op::Down));
-        send(Action(3, Op::Delete));
+        send(Action(4, Op::Down));
+        send(Action(4, Op::Delete));
         assert_eq!(app.cfg.screenshot_default_id,"renamed");
         assert_eq!(app.cfg.popup_enabled_ids.last().unwrap(),"renamed");
-        assert_eq!(app.cfg.translate_profiles.len(),4);
-        assert_eq!(split_prompt(&app.cfg.translate_profiles[3]).1,"custom");
+        assert_eq!(app.cfg.translate_profiles.len(),5);
+        assert_eq!(split_prompt(&app.cfg.translate_profiles[4]).1,"custom");
         assert_eq!(keys.0["translate/renamed"],"private-two");
         assert_eq!(keys.0["translate/one"],"private-one");
         assert!(!fs::read_to_string(&path).unwrap().contains("private-"));

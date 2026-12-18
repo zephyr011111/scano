@@ -19,6 +19,8 @@ pub enum Icon {
     Pin,
     ExternalLink,
     Close,
+    Minimize,
+    Maximize,
     Volume,
     History,
     Settings,
@@ -187,6 +189,12 @@ impl<Message> canvas::Program<Message> for IconProgram {
             Icon::Close => {
                 line(&mut frame, 3.6, 3.6, 12.4, 12.4);
                 line(&mut frame, 12.4, 3.6, 3.6, 12.4);
+            }
+            Icon::Minimize => {
+                line(&mut frame, 3.2, 8.2, 12.8, 8.2);
+            }
+            Icon::Maximize => {
+                rect(&mut frame, 3.2, 3.2, 9.6, 9.6, 1.8);
             }
             Icon::Volume => {
                 let mut b = canvas::path::Builder::new();

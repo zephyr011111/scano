@@ -34,11 +34,17 @@ pub struct GeneralConfig {
     pub autostart: bool,
     pub history_limit: usize,
     pub language_direction: String,
+    pub font_size: u8,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { autostart: false, history_limit: 200, language_direction: "auto-zh-en".into() }
+        Self {
+            autostart: false,
+            history_limit: 200,
+            language_direction: "auto-zh-en".into(),
+            font_size: 18,
+        }
     }
 }
 
@@ -92,6 +98,7 @@ impl Default for AppConfig {
             default_ocr_id: "youdao".into(),
             translate_profiles: vec![
                 Profile::new("youdao", TranslateProviderKind::YoudaoFree),
+                Profile::new("bilibili", TranslateProviderKind::BilibiliFree),
                 Profile::new("bing", TranslateProviderKind::BingFree),
                 Profile::new("google", TranslateProviderKind::GoogleFree),
             ],

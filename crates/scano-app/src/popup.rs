@@ -5,8 +5,8 @@ use crate::{
 use iced::{
     Alignment, Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task,
     widget::{
-        button, column, container, pick_list, row, scrollable, space, stack, text, text_editor,
-        text_input, tooltip,
+        button, column, container, mouse_area, pick_list, row, scrollable, space, stack, text,
+        text_editor, text_input, tooltip,
     },
     window,
 };
@@ -94,9 +94,16 @@ pub struct Geometry {
 impl Geometry {
     pub fn settings(&self) -> window::Settings {
         window::Settings {
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "scano".into(),
+                ..Default::default()
+            },
             size: self.size.unwrap_or(Size::new(860., 560.)),
             min_size: Some(Size::new(600., 420.)),
             position: self.position.map_or(window::Position::Centered, window::Position::Specific),
+            decorations: false,
+            transparent: cfg!(not(windows)),
             level: window::Level::Normal,
             ..Default::default()
         }
@@ -107,6 +114,7 @@ impl Geometry {
 pub enum Event {
     Blur, Resize(Size), Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
     CaptureTranslate, CaptureOcr, OpenSettings,
+    DragWindow, MinimizeWindow, MaximizeWindow,
     Edit(text_editor::Action), Prefill(String), SelectTarget(TargetLang), Swap, Fold(usize), Copy(String),
     Speak(String, String, Option<String>),
     Start(u64),
@@ -350,8 +358,11 @@ impl PopupState {
         Task::none()
     }
 
-    pub fn view(&self) -> Element<'_, Event> {
+    pub fn view(&self, font_size: u8) -> Element<'_, Event> {
         use Event::*;
+        let body_sz = font_size.clamp(14, 26) as f32;
+        let sub_sz = (body_sz - 3.0).max(13.5);
+        let title_sz = (body_sz + 8.0).min(32.0);
         let input = self.editor.text();
         let trimmed = input.trim();
         let has_input = !trimmed.is_empty();
@@ -416,30 +427,56 @@ impl PopupState {
         .height(Fill)
         .align_y(Alignment::End);
 
+        let drag_space = || {
+            mouse_area(container(text("")).width(Fill).height(Fill)).on_press(DragWindow)
+        };
+        let win_controls = || {
+            let wb = |kind: Icon, ev: Event| {
+                button(icon(kind, 13.5, theme::GLYPH))
+                    .padding(Padding::from([6, 8]))
+                    .style(theme::btn_ghost)
+                    .on_press(ev)
+            };
+            row![
+                container(text(""))
+                    .width(1)
+                    .height(14)
+                    .style(theme::divider),
+                space::horizontal().width(2),
+                wb(Icon::Minimize, MinimizeWindow),
+                wb(Icon::Maximize, MaximizeWindow),
+                wb(Icon::Close, Close),
+            ]
+            .spacing(1)
+            .align_y(Center)
+        };
+
         // ── History View (Ivory Tide browsing surface) ──────────────────────
         if self.show_history {
             let top_bar = row![
                 tip(
-                    button(icon(Icon::Close, 18.0, theme::GLYPH))
+                    button(icon(Icon::Close, 17.5, theme::GLYPH))
                         .padding(Padding::from([8, 8]))
                         .style(theme::btn_ghost)
                         .on_press(History)
                         .into(),
                     "返回翻译",
                 ),
-                space::horizontal(),
+                drag_space(),
                 button(text("清空全部").size(13).color(theme::SECONDARY))
                     .padding(Padding::from([6, 10]))
                     .style(theme::btn_ghost)
                     .on_press(Clear),
+                win_controls(),
             ]
+            .spacing(4)
             .height(44)
             .align_y(Center);
 
             let matches = self.history.search(&self.search);
             let title_block = column![
                 text("历史记录")
-                    .size(30)
+                    .size(title_sz)
                     .font(theme::serif_semibold())
                     .color(theme::INK),
                 text(format!("{} 条记录", matches.len()))
@@ -459,7 +496,7 @@ impl PopupState {
                 entries = entries.push(
                     container(
                         text("还没有保存的翻译记录。")
-                            .size(19)
+                            .size(sub_sz)
                             .font(theme::serif())
                             .color(theme::SECONDARY),
                     )
@@ -469,31 +506,44 @@ impl PopupState {
             } else {
                 let slivers = [Tide::Listening, Tide::Speaking, Tide::Idle];
                 for (i, h) in matches.iter().enumerate() {
-                    let src_line = h
+                    let src_clean: String = h
                         .source_text
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(86)
-                        .collect::<String>();
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let src_line = if src_clean.chars().count() > 72 {
+                        format!("{}…", src_clean.chars().take(72).collect::<String>())
+                    } else {
+                        src_clean
+                    };
                     let preview = h
                         .results
                         .first()
-                        .and_then(|r| r.translated_text.lines().next())
-                        .map(|s| s.chars().take(100).collect::<String>())
+                        .map(|r| {
+                            let flat: String = r
+                                .translated_text
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let clipped = if flat.chars().count() > 86 {
+                                format!("{}…", flat.chars().take(86).collect::<String>())
+                            } else {
+                                flat
+                            };
+                            format!("{} · {}", r.provider_name, clipped)
+                        })
                         .unwrap_or_default();
                     let sliver = container(text(""))
                         .width(3)
-                        .height(38)
+                        .height(34)
                         .style(theme::tide_sliver(slivers[i % 3]));
                     let mut text_col = column![
                         text(src_line)
-                            .size(17.5)
+                            .size(sub_sz)
                             .font(theme::serif_medium())
                             .color(theme::INK),
                     ]
-                    .spacing(3)
+                    .spacing(4)
                     .width(Fill);
                     if !preview.is_empty() {
                         text_col =
@@ -508,8 +558,8 @@ impl PopupState {
                                     .width(Fill),
                             )
                             .width(Fill)
-                            .padding(Padding::from([16, 4]))
-                            .style(theme::btn_ghost)
+                            .padding(Padding::from([14, 10]))
+                            .style(theme::btn_row)
                             .on_press(Prefill(h.source_text.clone())),
                         )
                         .push(h_divider());
@@ -588,21 +638,49 @@ impl PopupState {
             return container(stack![tide_bg, content, pill])
                 .width(Fill)
                 .height(Fill)
-                .style(theme::canvas)
+                .padding(1)
+                .style(theme::window_frame)
                 .into();
         }
 
         // ── Main Translator Surface (Ivory Tide + Desktop Dual-Pane) ────────
+        let on_wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let pin_el: Element<'_, Event> = if on_wayland {
+            tip(
+                button(icon(Icon::Pin, 16.5, theme::TERTIARY))
+                    .padding(Padding::from([7, 7]))
+                    .style(theme::btn_ghost)
+                    .into(),
+                "Wayland 下请按 Alt+Space 选「总在最前」",
+            )
+        } else {
+            tip(
+                button(icon(
+                    Icon::Pin,
+                    16.5,
+                    if self.pinned {
+                        theme::INK
+                    } else {
+                        theme::GLYPH
+                    },
+                ))
+                .padding(Padding::from([7, 7]))
+                .style(theme::btn_ghost)
+                .on_press(Pin)
+                .into(),
+                if self.pinned { "取消置顶" } else { "窗口置顶" },
+            )
+        };
         let top_bar = row![
             tip(
-                button(icon(Icon::History, 18.5, theme::GLYPH))
+                button(icon(Icon::History, 18.0, theme::GLYPH))
                     .padding(Padding::from([8, 8]))
                     .style(theme::btn_ghost)
                     .on_press(History)
                     .into(),
                 "历史记录",
             ),
-            space::horizontal(),
+            drag_space(),
             text(source_title).size(13.5).color(theme::SECONDARY),
             tip(
                 button(icon(
@@ -623,35 +701,22 @@ impl PopupState {
             pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
                 .text_size(13.5)
                 .padding(Padding::from([4, 6]))
-                .style(theme::pick_list_plain),
-            space::horizontal(),
+                .style(theme::pick_list_plain)
+                .menu_style(theme::menu),
+            drag_space(),
+            pin_el,
             tip(
-                button(icon(
-                    Icon::Pin,
-                    17.5,
-                    if self.pinned {
-                        theme::INK
-                    } else {
-                        theme::GLYPH
-                    },
-                ))
-                .padding(Padding::from([8, 8]))
-                .style(theme::btn_ghost)
-                .on_press(Pin)
-                .into(),
-                if self.pinned { "取消置顶" } else { "窗口置顶" },
-            ),
-            tip(
-                button(icon(Icon::Settings, 18.5, theme::GLYPH))
-                    .padding(Padding::from([8, 8]))
+                button(icon(Icon::Settings, 17.5, theme::GLYPH))
+                    .padding(Padding::from([7, 7]))
                     .style(theme::btn_ghost)
                     .on_press(OpenSettings)
                     .into(),
                 "设置",
             ),
+            win_controls(),
         ]
-        .spacing(4)
-        .height(46)
+        .spacing(3)
+        .height(44)
         .align_y(Center);
 
         // Left: your words (semibold serif Ink, directly on ivory paper)
@@ -693,7 +758,7 @@ impl PopupState {
                     text_editor(&self.editor)
                         .id("popup-input")
                         .font(theme::serif_semibold())
-                        .size(21)
+                        .size(body_sz)
                         .line_height(1.42)
                         .padding(Padding::ZERO)
                         .placeholder("写下或粘贴你想翻译的句子…")
@@ -725,11 +790,11 @@ impl PopupState {
             right_col = right_col.push(
                 column![
                     text("在左侧开始输入，")
-                        .size(22)
+                        .size(body_sz)
                         .font(theme::serif_semibold())
                         .color(theme::SECONDARY),
                     text("或轻点下方胶囊，直接截图翻译。")
-                        .size(22)
+                        .size(body_sz)
                         .font(theme::serif_semibold())
                         .color(theme::TERTIARY),
                 ]
@@ -876,7 +941,7 @@ impl PopupState {
                     }
                     Status::Ready(_) => block.push(
                         text(ready_text.unwrap_or_default())
-                            .size(if idx == 0 { 21.0 } else { 17.5 })
+                            .size(if idx == 0 { body_sz } else { sub_sz })
                             .font(theme::serif())
                             .line_height(1.45)
                             .color(theme::REPLY),
@@ -1031,7 +1096,8 @@ impl PopupState {
         container(stack![tide_bg, content, bottom_dock])
             .width(Fill)
             .height(Fill)
-            .style(theme::canvas)
+            .padding(1)
+            .style(theme::window_frame)
             .into()
     }
 }

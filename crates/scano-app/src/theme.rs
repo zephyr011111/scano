@@ -7,7 +7,8 @@
 #![allow(dead_code)]
 
 use iced::{
-    Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector, font, gradient,
+    Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector, border, font,
+    gradient, overlay::menu,
     theme::Palette,
     widget::{
         button, checkbox as cb, container, pick_list as pl, rule,
@@ -220,7 +221,8 @@ impl Tide {
     }
 }
 
-/// Soft vertical gradient rising from the bottom edge into transparent ivory paper.
+/// Soft vertical gradient rising from the bottom edge into transparent ivory paper,
+/// matching the frameless window's bottom rounded corners.
 pub fn tide_layer(tide: Tide) -> impl Fn(&Theme) -> container::Style {
     let (crest, deep) = tide.pair();
     let mid = Color { a: 0.72, ..crest };
@@ -233,6 +235,16 @@ pub fn tide_layer(tide: Tide) -> impl Fn(&Theme) -> container::Style {
                 .add_stop(0.66, soft)
                 .add_stop(1.0, Color::TRANSPARENT),
         ))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: 13.0,
+                bottom_left: 13.0,
+            },
+        },
         ..Default::default()
     }
 }
@@ -256,6 +268,25 @@ pub fn tide_sliver(tide: Tide) -> impl Fn(&Theme) -> container::Style {
 }
 
 // ── Container Styles ────────────────────────────────────────────────────────
+/// Frameless rounded ivory window shell with a crisp 1px warm hairline border.
+pub fn window_frame(_: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(INK),
+        background: Some(Background::Color(PAPER)),
+        border: Border {
+            color: BORDER_STRONG,
+            width: 1.0,
+            radius: if cfg!(windows) {
+                0.0.into()
+            } else {
+                14.0.into()
+            },
+        },
+        shadow: SHADOW_NONE,
+        snap: true,
+    }
+}
+
 pub fn canvas(_: &Theme) -> container::Style {
     container::Style {
         text_color: Some(INK),
@@ -552,6 +583,27 @@ pub fn btn_soft_accent(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Subtle rectangular-rounded row button (8px radius) for multi-line list rows.
+pub fn btn_row(_: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Active => None,
+        button::Status::Hovered => Some(Background::Color(rgba(31, 30, 27, 0.04))),
+        button::Status::Pressed => Some(Background::Color(rgba(31, 30, 27, 0.08))),
+        button::Status::Disabled => None,
+    };
+    button::Style {
+        background: bg,
+        text_color: INK,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
+        },
+        shadow: SHADOW_NONE,
+        snap: true,
+    }
+}
+
 pub fn btn_ghost(_: &Theme, status: button::Status) -> button::Style {
     let (bg, text_color) = match status {
         button::Status::Active => (None, REPLY),
@@ -601,7 +653,7 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
-                    radius: 999.0.into(),
+                    radius: 8.0.into(),
                 },
                 shadow: SHADOW_NONE,
                 snap: true,
@@ -619,7 +671,7 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
-                    radius: 999.0.into(),
+                    radius: 8.0.into(),
                 },
                 shadow: SHADOW_NONE,
                 snap: true,
@@ -691,9 +743,9 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
 
 pub fn pick_list(_: &Theme, status: pl::Status) -> pl::Style {
     let (border_color, border_width) = match status {
-        pl::Status::Active => (BORDER, 1.0),
-        pl::Status::Hovered => (BORDER_STRONG, 1.0),
-        pl::Status::Opened { .. } => (INK, 1.0),
+        pl::Status::Active => (BORDER_STRONG, 1.0),
+        pl::Status::Hovered => (SECONDARY, 1.0),
+        pl::Status::Opened { .. } => (INK, 1.5),
     };
     pl::Style {
         text_color: INK,
@@ -703,8 +755,24 @@ pub fn pick_list(_: &Theme, status: pl::Status) -> pl::Style {
         border: Border {
             color: border_color,
             width: border_width,
-            radius: 999.0.into(),
+            radius: 8.0.into(),
         },
+    }
+}
+
+/// Ivory Tide dropdown menu style for `pick_list`.
+pub fn menu(_: &Theme) -> menu::Style {
+    menu::Style {
+        background: Background::Color(PAPER),
+        border: Border {
+            color: BORDER_STRONG,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        text_color: INK,
+        selected_text_color: INK,
+        selected_background: Background::Color(ACCENT_SOFT),
+        shadow: SHADOW_CAPSULE,
     }
 }
 

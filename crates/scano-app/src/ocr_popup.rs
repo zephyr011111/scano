@@ -4,7 +4,10 @@ use crate::{
 };
 use iced::{
     Alignment, Background, Border, Center, Color, Element, Fill, Padding,
-    widget::{button, column, container, row, scrollable, space, stack, text, text_editor, tooltip},
+    widget::{
+        button, column, container, mouse_area, row, scrollable, space, stack, text, text_editor,
+        tooltip,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -13,6 +16,9 @@ pub enum Event {
     Copy,
     Translate,
     Close,
+    DragWindow,
+    MinimizeWindow,
+    MaximizeWindow,
 }
 
 pub struct OcrState {
@@ -54,7 +60,8 @@ impl OcrState {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Event> {
+    pub fn view(&self, font_size: u8) -> Element<'_, Event> {
+        let body_sz = (font_size.clamp(14, 26) as f32).max(14.0);
         let tide_bg = container(
             container(text(""))
                 .width(Fill)
@@ -65,14 +72,33 @@ impl OcrState {
         .height(Fill)
         .align_y(Alignment::End);
 
+        let win_btn = |kind: Icon, ev: Event| {
+            button(icon(kind, 13.5, theme::GLYPH))
+                .padding(Padding::from([6, 8]))
+                .style(theme::btn_ghost)
+                .on_press(ev)
+        };
+
         let header = row![
-            text("截图识字")
-                .size(24)
-                .font(theme::serif_semibold())
-                .color(theme::INK),
-            space::horizontal(),
-            text(&self.status).size(12.5).color(theme::SECONDARY),
+            mouse_area(
+                row![
+                    text("截图识字")
+                        .size(22)
+                        .font(theme::serif_semibold())
+                        .color(theme::INK),
+                    space::horizontal().width(10),
+                    text(&self.status).size(12.5).color(theme::SECONDARY),
+                    space::horizontal(),
+                ]
+                .width(Fill)
+                .align_y(Center),
+            )
+            .on_press(Event::DragWindow),
+            win_btn(Icon::Minimize, Event::MinimizeWindow),
+            win_btn(Icon::Maximize, Event::MaximizeWindow),
+            win_btn(Icon::Close, Event::Close),
         ]
+        .spacing(2)
         .align_y(Center);
 
         let editor = scrollable(
@@ -80,7 +106,7 @@ impl OcrState {
                 text_editor(&self.content)
                     .id("ocr-output")
                     .font(theme::serif())
-                    .size(19)
+                    .size(body_sz)
                     .line_height(1.5)
                     .padding(Padding::ZERO)
                     .placeholder("未识别到文字，可在此手动输入…")
@@ -177,7 +203,8 @@ impl OcrState {
         container(stack![tide_bg, content, dock])
             .width(Fill)
             .height(Fill)
-            .style(theme::canvas)
+            .padding(1)
+            .style(theme::window_frame)
             .into()
     }
 }

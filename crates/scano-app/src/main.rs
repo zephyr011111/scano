@@ -153,6 +153,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 theme::pin_theme()
             }
             Some(WindowKind::Pane(_)) => theme::overlay_theme(),
+            #[cfg(not(windows))]
+            Some(WindowKind::Settings(_) | WindowKind::Popup(_) | WindowKind::Ocr(_)) => {
+                theme::pin_theme()
+            }
             _ => theme::app_theme(),
         })
         .subscription(|_| events())
@@ -481,8 +485,8 @@ impl App {
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
         let p = match self.windows.get(&id) {
             Some(WindowKind::Settings(s)) => return s.view(&self.cfg).map(move |e| Msg::Settings(id,e)),
-            Some(WindowKind::Popup(state)) => return state.view().map(move |e| Msg::Popup(id,e)),
-            Some(WindowKind::Ocr(state)) => return state.view().map(move |e| Msg::Ocr(id, e)),
+            Some(WindowKind::Popup(state)) => return state.view(self.cfg.general.font_size).map(move |e| Msg::Popup(id,e)),
+            Some(WindowKind::Ocr(state)) => return state.view(self.cfg.general.font_size).map(move |e| Msg::Ocr(id, e)),
             Some(WindowKind::Pane(p)) => p,
             None => return iced::widget::text("").into(),
         };
@@ -562,6 +566,9 @@ impl App {
                         popup::Event::Blur => (),
                         popup::Event::Close =>
                             return self.update(Msg::Do(id, Close)),
+                        popup::Event::DragWindow => return window::drag(id),
+                        popup::Event::MinimizeWindow => return window::minimize(id, true),
+                        popup::Event::MaximizeWindow => return window::toggle_maximize(id),
                         popup::Event::CaptureTranslate =>
                             return self.update(Msg::Command(CaptureTranslate)),
                         popup::Event::CaptureOcr =>
@@ -608,8 +615,11 @@ impl App {
                         application_id: "scano".into(),
                         ..Default::default()
                     },
-                    size: iced::Size::new(860., 620.),
+                    size: iced::Size::new(900., 640.),
+                    min_size: Some(iced::Size::new(680., 460.)),
                     position: window::Position::Centered,
+                    decorations: false,
+                    transparent: cfg!(not(windows)),
                     ..Default::default()
                 });
                 self.windows.insert(id,WindowKind::Settings(settings::SettingsState::new(&self.cfg)));
@@ -625,6 +635,13 @@ impl App {
                 return Task::batch([open.discard(), sync_auto])
             }
             Msg::Settings(id,event) => {
+                match event {
+                    settings::Event::DragWindow => return window::drag(id),
+                    settings::Event::MinimizeWindow => return window::minimize(id, true),
+                    settings::Event::MaximizeWindow => return window::toggle_maximize(id),
+                    settings::Event::CloseWindow => return self.close_window(id),
+                    _ => {}
+                }
                 if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
                     let was_rec = s.is_recording_hotkey();
                     let task = s.update(event,&mut self.cfg,AppConfig::default_path());
@@ -808,6 +825,9 @@ impl App {
                         };
                         return Task::batch([window::close(id), self.popup(Some(text))]);
                     }
+                    ocr_popup::Event::DragWindow => return window::drag(id),
+                    ocr_popup::Event::MinimizeWindow => return window::minimize(id, true),
+                    ocr_popup::Event::MaximizeWindow => return window::toggle_maximize(id),
                     ocr_popup::Event::Close => {
                         self.windows.remove(&id);
                         return window::close(id);
@@ -836,9 +856,11 @@ impl App {
                                 application_id: "scano".into(),
                                 ..Default::default()
                             },
-                            size: iced::Size::new(520., 360.),
-                            min_size: Some(iced::Size::new(360., 220.)),
+                            size: iced::Size::new(560., 400.),
+                            min_size: Some(iced::Size::new(380., 260.)),
                             position: window::Position::Centered,
+                            decorations: false,
+                            transparent: cfg!(not(windows)),
                             level: window::Level::AlwaysOnTop,
                             ..Default::default()
                         });

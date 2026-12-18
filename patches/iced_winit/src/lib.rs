@@ -104,15 +104,38 @@ fn win32_set_dwm_bool(
 }
 
 #[cfg(windows)]
+fn win32_set_dwm_i32(window: &winit::window::Window, attr: u32, value: i32) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+    let Some(hwnd) = win32_hwnd(window) else {
+        return;
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            (&raw const value).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(windows)]
 fn win32_disable_transitions(window: &winit::window::Window) {
     use windows_sys::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED;
-    win32_set_dwm_bool(window, DWMWA_TRANSITIONS_FORCEDISABLED as u32, true);
+    win32_set_dwm_i32(window, DWMWA_TRANSITIONS_FORCEDISABLED as u32, 1);
+}
+
+#[cfg(windows)]
+fn win32_round_corners(window: &winit::window::Window) {
+    // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (Windows 11; ignored on Win10).
+    win32_set_dwm_i32(window, 33, 2);
 }
 
 #[cfg(windows)]
 fn win32_set_cloaked(window: &winit::window::Window, cloaked: bool) {
     use windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAK;
-    win32_set_dwm_bool(window, DWMWA_CLOAK as u32, cloaked);
+    win32_set_dwm_i32(window, DWMWA_CLOAK as u32, i32::from(cloaked));
 }
 
 #[cfg(windows)]
@@ -762,6 +785,9 @@ async fn run_instance<P>(
                 #[cfg(windows)]
                 {
                     win32_disable_transitions(&window.raw);
+                    if settings.resizable && settings.level == window::Level::Normal {
+                        win32_round_corners(&window.raw);
+                    }
                     if make_visible {
                         win32_set_cloaked(&window.raw, true);
                         window.cloaked = true;

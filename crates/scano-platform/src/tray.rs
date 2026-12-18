@@ -63,7 +63,7 @@ pub struct ScanoTray {
 
 #[cfg(target_os = "linux")]
 impl ksni::Tray for ScanoTray {
-    const MENU_ON_ACTIVATE: bool = true;
+    const MENU_ON_ACTIVATE: bool = false;
     fn id(&self) -> String { "scano".into() }
     fn title(&self) -> String { "Scano".into() }
     fn icon_name(&self) -> String { "scano".into() }
@@ -81,7 +81,7 @@ impl ksni::Tray for ScanoTray {
         }]
     }
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.tx.send(TrayAction::OpenSettings);
+        let _ = self.tx.send(TrayAction::ToggleTextPopup);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -163,7 +163,7 @@ pub fn init_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, P
             button: MouseButton::Left,
             ..
         } => {
-            let _ = tx.send(TrayAction::OpenSettings);
+            let _ = tx.send(TrayAction::ToggleTextPopup);
         }
         _ => {}
     }));
