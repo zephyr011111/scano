@@ -3,10 +3,11 @@ use crate::{
     theme::{self, Tide},
 };
 use iced::{
-    Alignment, Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task,
+    Alignment, Background, Border, Center, Color, Element, Fill, Length, Padding, Point, Size,
+    Task,
     widget::{
-        button, column, container, mouse_area, pick_list, row, scrollable, space, stack, text,
-        text_editor, text_input, tooltip,
+        button, column, container, mouse_area, pick_list, responsive, row, scrollable, stack,
+        text, text_editor, text_input, tooltip,
     },
     window,
 };
@@ -99,8 +100,8 @@ impl Geometry {
                 application_id: "scano".into(),
                 ..Default::default()
             },
-            size: self.size.unwrap_or(Size::new(860., 560.)),
-            min_size: Some(Size::new(600., 420.)),
+            size: self.size.unwrap_or(Size::new(980., 560.)),
+            min_size: Some(Size::new(620., 420.)),
             position: self.position.map_or(window::Position::Centered, window::Position::Specific),
             decorations: false,
             transparent: cfg!(not(windows)),
@@ -115,7 +116,9 @@ pub enum Event {
     Blur, Resize(Size), Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
     CaptureTranslate, CaptureOcr, OpenSettings,
     DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
-    Edit(text_editor::Action), Prefill(String), SelectTarget(TargetLang), Swap, Fold(usize), Copy(String),
+    Edit(text_editor::Action), Prefill(String), SelectTarget(TargetLang), Swap,
+    #[allow(dead_code)]
+    Fold(usize), Copy(String),
     Speak(String, String, Option<String>),
     Start(u64),
     Translation(u64, usize, Result<Arc<TranslateResponse>, String>),
@@ -227,12 +230,28 @@ impl PopupState {
                 YoudaoDictClient::new()?.lookup(&input).await
             }, move |r| Event::Dictionary(seq,r.map(Arc::new).map_err(|e| e.to_string()))));
         }
-        let defaults;
-        let sources = if cfg.popup_enabled_ids.is_empty() {
-            defaults = AppConfig::default();
+        let defaults = AppConfig::default();
+        let is_text_supported = |cfg: &AppConfig, id: &str| {
+            cfg.translate_profiles
+                .iter()
+                .find(|p| p.id == id)
+                .map_or(true, |p| {
+                    p.provider != scano_core::config::TranslateProviderKind::YoudaoFree
+                })
+        };
+        let mut active_ids: Vec<String> = cfg
+            .popup_enabled_ids
+            .iter()
+            .filter(|id| is_text_supported(cfg, id))
+            .cloned()
+            .collect();
+        let sources = if active_ids.is_empty() {
+            active_ids = defaults.popup_enabled_ids.clone();
             &defaults
-        } else { cfg };
-        for (i,id) in sources.popup_enabled_ids.iter().enumerate() {
+        } else {
+            cfg
+        };
+        for (i, id) in active_ids.iter().enumerate() {
             let profile = sources.translate_profiles.iter().find(|p| p.id == *id).cloned();
             self.cards.push(Card { id: id.clone(), folded: false, status: Status::Loading });
             let req = request.clone();
@@ -715,274 +734,395 @@ impl PopupState {
         .height(42)
         .align_y(Center);
 
-        // Left: your words (semibold serif Ink, directly on ivory paper)
-        let mut left_meta = row![
-            text(if char_count > 0 {
-                format!("{char_count} 字")
-            } else {
-                String::new()
-            })
-            .size(12.5)
-            .color(theme::TERTIARY),
-            space::horizontal(),
-        ]
-        .spacing(2)
-        .align_y(Center);
-        if has_input {
-            left_meta = left_meta
-                .push(tip(
-                    button(icon(Icon::Volume, 14.5, theme::GLYPH))
-                        .padding(Padding::from([4, 6]))
-                        .style(theme::btn_ghost)
-                        .on_press(Speak(input.clone(), source_lang(&input).into(), None))
-                        .into(),
-                    "朗读原文",
-                ))
-                .push(tip(
-                    button(icon(Icon::Trash, 14.0, theme::GLYPH))
-                        .padding(Padding::from([4, 6]))
-                        .style(theme::btn_ghost)
-                        .on_press(ClearInput)
-                        .into(),
-                    "清空",
-                ));
-        }
+        // ── 1 + N Multi-Column Workspace (1 source left + N uniform engines right) ──
+        let n_dict = usize::from(self.dict.is_some());
+        let n_right = (n_dict + self.cards.len()).max(1);
+        let total_cols = 1 + n_right;
 
-        let left_pane = column![
-            scrollable(
-                column![
-                    text_editor(&self.editor)
-                        .id("popup-input")
-                        .font(theme::serif_semibold())
-                        .size(body_sz)
-                        .line_height(1.42)
-                        .padding(Padding::ZERO)
-                        .placeholder("写下或粘贴你想翻译的句子…")
-                        .style(editor_style)
-                        .on_action(Edit),
-                    left_meta,
-                    container(text("")).height(110),
-                ]
-                .spacing(12)
-                .width(Fill),
-            )
-            .width(Fill)
-            .height(Fill)
-            .direction(theme::slim_scrollbar_dir())
-            .style(theme::scrollable),
-        ]
-        .width(Fill)
-        .height(Fill)
-        .padding(Padding {
-            top: 16.0,
-            right: 28.0,
-            bottom: 0.0,
-            left: 0.0,
-        });
-
-        // Right: translation reply (regular serif Reply, directly on ivory paper)
-        let mut right_col = column![].spacing(18).width(Fill);
-        if !has_input && self.dict.is_none() && self.cards.is_empty() {
-            right_col = right_col.push(
-                column![
-                    text("在左侧开始输入，")
-                        .size(body_sz)
-                        .font(theme::serif_semibold())
-                        .color(theme::SECONDARY),
-                    text("或轻点下方胶囊，直接截图翻译。")
-                        .size(body_sz)
-                        .font(theme::serif_semibold())
-                        .color(theme::TERTIARY),
-                ]
-                .spacing(12),
-            );
-        }
-
-        if let Some(status) = &self.dict {
-            let mut dict = column![].spacing(8);
-            match status {
-                Status::Loading => {
-                    dict = dict.push(
-                        text("正在查阅词典")
-                            .size(18)
-                            .font(theme::serif())
-                            .color(theme::SECONDARY),
-                    );
+        let make_workspace = move |avail: Size| -> Element<'_, Event> {
+            let min_col_w = 210.0_f32;
+            let fits_all = avail.width / (total_cols as f32) >= min_col_w;
+            let col_pad = if total_cols >= 4 { 16.0 } else { 24.0 };
+            let col_w = |is_left: bool| -> Length {
+                if fits_all {
+                    Fill
+                } else if is_left {
+                    Length::Fixed((avail.width * 0.28).clamp(210.0, 320.0))
+                } else {
+                    Length::Fixed(224.0)
                 }
-                Status::Error(e) => {
-                    dict = dict.push(text(e).size(15).font(theme::serif()).color(theme::INK));
-                }
-                Status::Ready(d) => {
-                    dict = dict.push(
-                        text(&d.word)
-                            .size(28)
-                            .font(theme::serif_semibold())
-                            .color(theme::INK),
-                    );
-                    let mut phones = row![].spacing(10).align_y(Center);
-                    for (label, phone, url) in [
-                        ("英", &d.uk_phone, &d.uk_speech_url),
-                        ("美", &d.us_phone, &d.us_speech_url),
-                    ] {
-                        let phonetic = phone.as_deref().unwrap_or("");
-                        let caption = if phonetic.is_empty() {
-                            format!("{label} 朗读")
-                        } else {
-                            format!("{label} /{phonetic}/")
-                        };
-                        phones = phones.push(
-                            button(
-                                row![
-                                    icon(Icon::Volume, 13.0, theme::GLYPH),
-                                    text(caption).size(13).color(theme::SECONDARY),
-                                ]
-                                .spacing(5)
-                                .align_y(Center),
-                            )
-                            .padding(Padding::from([3, 6]))
-                            .style(theme::btn_ghost)
-                            .on_press(Speak(d.word.clone(), "en".into(), url.clone())),
-                        );
-                    }
-                    dict = dict.push(phones.wrap());
-                    for (pos, meaning) in &d.definitions {
-                        let line = if pos.is_empty() {
-                            row![text(meaning).size(17).font(theme::serif()).color(theme::REPLY)]
-                        } else {
-                            row![
-                                text(pos).size(13).color(theme::SECONDARY),
-                                text(meaning).size(17).font(theme::serif()).color(theme::REPLY),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::End)
-                        };
-                        dict = dict.push(line);
-                    }
-                    for (a, b) in &d.examples {
-                        dict = dict.push(
-                            column![
-                                text(a).size(15).font(theme::serif()).color(theme::REPLY),
-                                text(b).size(12.5).color(theme::SECONDARY),
-                            ]
-                            .spacing(2),
-                        );
-                    }
-                }
-            }
-            right_col = right_col.push(dict);
-            if !self.cards.is_empty() {
-                right_col = right_col.push(h_divider());
-            }
-        }
-
-        let slivers = [Tide::Speaking, Tide::Listening, Tide::Idle];
-        for (idx, c) in self.cards.iter().enumerate() {
-            let label = match &c.status {
-                Status::Ready(r) => &r.provider_name,
-                _ => &c.id,
-            };
-            let ready_text = match &c.status {
-                Status::Ready(r) => Some(r.translations.join("\n")),
-                _ => None,
             };
 
-            let mut meta = row![text(label).size(12.5).color(theme::SECONDARY), space::horizontal()]
-                .spacing(2)
-                .align_y(Center);
-
-            if let Some(value) = &ready_text {
-                if !c.folded {
-                    meta = meta.push(tip(
-                        button(icon(Icon::Volume, 13.5, theme::GLYPH))
-                            .padding(Padding::from([3, 6]))
-                            .style(theme::btn_ghost)
-                            .on_press(Speak(value.clone(), target.clone(), None))
-                            .into(),
-                        "朗读译文",
-                    ));
-                }
-                meta = meta.push(tip(
-                    button(icon(Icon::Copy, 13.5, theme::GLYPH))
-                        .padding(Padding::from([3, 6]))
-                        .style(theme::btn_ghost)
-                        .on_press(Copy(value.clone()))
-                        .into(),
-                    "复制译文",
-                ));
-            }
-            if idx > 0 {
-                meta = meta.push(
+            let small_btn = |kind: Icon, label: &'static str, ev: Event| {
+                tip(
                     button(
-                        text(if c.folded { "展开" } else { "收起" })
-                            .size(12)
-                            .color(theme::SECONDARY),
+                        container(icon(kind, 13.5, theme::GLYPH))
+                            .width(26)
+                            .height(26)
+                            .center_x(26)
+                            .center_y(26),
                     )
-                    .padding(Padding::from([2, 6]))
+                    .width(26)
+                    .height(26)
+                    .padding(0)
                     .style(theme::btn_ghost)
-                    .on_press(Fold(idx)),
+                    .on_press(ev)
+                    .into(),
+                    label,
+                )
+            };
+
+            // Leftmost column: Source input (semibold serif Ink)
+            let mut left_hdr = row![
+                text("原文")
+                    .size(13)
+                    .font(theme::ui_semibold())
+                    .color(theme::INK),
+                container(text("")).width(Fill),
+            ]
+            .spacing(2)
+            .height(32)
+            .align_y(Center);
+            if char_count > 0 {
+                left_hdr = left_hdr.push(
+                    container(text(format!("{char_count} 字")).size(12).color(theme::TERTIARY))
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 6.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        }),
                 );
             }
-
-            let mut block = column![].spacing(6).width(Fill);
-            if !c.folded {
-                block = match &c.status {
-                    Status::Loading => block.push(
-                        text("正在翻译")
-                            .size(20)
-                            .font(theme::serif())
-                            .color(theme::SECONDARY),
-                    ),
-                    Status::Error(e) => {
-                        block.push(text(e).size(16).font(theme::serif()).color(theme::INK))
-                    }
-                    Status::Ready(_) => block.push(
-                        text(ready_text.unwrap_or_default())
-                            .size(if idx == 0 { body_sz } else { sub_sz })
-                            .font(theme::serif())
-                            .line_height(1.45)
-                            .color(theme::REPLY),
-                    ),
-                };
+            if has_input {
+                left_hdr = left_hdr
+                    .push(small_btn(
+                        Icon::Volume,
+                        "朗读原文",
+                        Speak(input.clone(), source_lang(&input).into(), None),
+                    ))
+                    .push(small_btn(Icon::Trash, "清空", ClearInput));
             }
-            block = block.push(meta);
 
-            if idx > 0 {
-                right_col = right_col.push(h_divider());
-                let sliver = container(text(""))
-                    .width(3)
-                    .height(26)
-                    .style(theme::tide_sliver(slivers[idx % 3]));
-                right_col = right_col.push(row![sliver, block].spacing(12).align_y(Alignment::Start));
-            } else {
-                right_col = right_col.push(block);
-            }
-        }
-        right_col = right_col.push(container(text("")).height(120));
-
-        let right_pane = container(
-            scrollable(right_col)
-                .width(Fill)
-                .height(Fill)
-                .direction(theme::slim_scrollbar_dir())
-                .style(theme::scrollable),
-        )
-        .width(Fill)
-        .height(Fill)
-        .padding(Padding {
-            top: 16.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 28.0,
-        });
-
-        let dual_pane = row![left_pane, v_divider(), right_pane]
-            .width(Fill)
-            .height(Fill);
-
-        let body = container(
-            column![lang_bar, h_divider(), dual_pane]
+            let left_col = container(
+                column![
+                    left_hdr,
+                    h_divider(),
+                    scrollable(
+                        column![
+                            text_editor(&self.editor)
+                                .id("popup-input")
+                                .font(theme::serif_semibold())
+                                .size(body_sz)
+                                .line_height(1.48)
+                                .padding(Padding {
+                                    top: 12.0,
+                                    right: 0.0,
+                                    bottom: 0.0,
+                                    left: 0.0,
+                                })
+                                .placeholder("写下或粘贴你想翻译的句子…")
+                                .style(editor_style)
+                                .on_action(Edit),
+                            container(text("")).height(110),
+                        ]
+                        .width(Fill),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .direction(theme::slim_scrollbar_dir())
+                    .style(theme::scrollable),
+                ]
                 .width(Fill)
                 .height(Fill),
+            )
+            .width(col_w(true))
+            .height(Fill)
+            .padding(Padding {
+                top: 4.0,
+                right: col_pad,
+                bottom: 0.0,
+                left: 0.0,
+            });
+
+            // Build right-side columns (all 100% uniform header + hairline + body)
+            let mut right_cols: Vec<Element<'_, Event>> = Vec::with_capacity(n_right);
+
+            if !has_input && self.dict.is_none() && self.cards.is_empty() {
+                let empty_hdr = row![
+                    text("译文")
+                        .size(13)
+                        .font(theme::ui_semibold())
+                        .color(theme::SECONDARY),
+                ]
+                .height(32)
+                .align_y(Center);
+                let empty_body = container(
+                    column![
+                        text("在左侧开始输入，")
+                            .size(body_sz)
+                            .font(theme::serif())
+                            .color(theme::SECONDARY),
+                        text("或轻点下方胶囊，直接截图翻译。")
+                            .size(body_sz)
+                            .font(theme::serif())
+                            .color(theme::TERTIARY),
+                    ]
+                    .spacing(10),
+                )
+                .padding(Padding {
+                    top: 14.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                });
+                right_cols.push(
+                    column![empty_hdr, h_divider(), empty_body]
+                        .width(Fill)
+                        .height(Fill)
+                        .into(),
+                );
+            } else {
+                if let Some(status) = &self.dict {
+                    let dict_hdr = row![
+                        text("词典")
+                            .size(13)
+                            .font(theme::ui_semibold())
+                            .color(theme::SECONDARY),
+                    ]
+                    .height(32)
+                    .align_y(Center);
+                    let mut dict = column![].spacing(8).padding(Padding {
+                        top: 12.0,
+                        right: 0.0,
+                        bottom: 110.0,
+                        left: 0.0,
+                    });
+                    match status {
+                        Status::Loading => {
+                            dict = dict.push(
+                                text("正在查阅词典")
+                                    .size(body_sz)
+                                    .font(theme::serif())
+                                    .color(theme::SECONDARY),
+                            );
+                        }
+                        Status::Error(e) => {
+                            dict = dict.push(
+                                text(e.clone())
+                                    .size(15)
+                                    .font(theme::serif())
+                                    .color(theme::INK),
+                            );
+                        }
+                        Status::Ready(d) => {
+                            dict = dict.push(
+                                text(d.word.clone())
+                                    .size((body_sz + 4.0).min(28.0))
+                                    .font(theme::serif_semibold())
+                                    .color(theme::INK),
+                            );
+                            let mut phones = row![].spacing(8).align_y(Center);
+                            for (label, phone, url) in [
+                                ("英", &d.uk_phone, &d.uk_speech_url),
+                                ("美", &d.us_phone, &d.us_speech_url),
+                            ] {
+                                let phonetic = phone.as_deref().unwrap_or("");
+                                let caption = if phonetic.is_empty() {
+                                    format!("{label} 朗读")
+                                } else {
+                                    format!("{label} /{phonetic}/")
+                                };
+                                phones = phones.push(
+                                    button(
+                                        row![
+                                            icon(Icon::Volume, 12.5, theme::GLYPH),
+                                            text(caption).size(12.5).color(theme::SECONDARY),
+                                        ]
+                                        .spacing(4)
+                                        .align_y(Center),
+                                    )
+                                    .padding(Padding::from([3, 6]))
+                                    .style(theme::btn_ghost)
+                                    .on_press(Speak(d.word.clone(), "en".into(), url.clone())),
+                                );
+                            }
+                            dict = dict.push(phones.wrap());
+                            for (pos, meaning) in &d.definitions {
+                                let line = if pos.is_empty() {
+                                    row![text(meaning.clone())
+                                        .size(sub_sz)
+                                        .font(theme::serif())
+                                        .color(theme::REPLY)]
+                                } else {
+                                    row![
+                                        text(pos.clone()).size(12.5).color(theme::SECONDARY),
+                                        text(meaning.clone())
+                                            .size(sub_sz)
+                                            .font(theme::serif())
+                                            .color(theme::REPLY),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::End)
+                                };
+                                dict = dict.push(line);
+                            }
+                            for (a, b) in &d.examples {
+                                dict = dict.push(
+                                    column![
+                                        text(a.clone())
+                                            .size(14.0)
+                                            .font(theme::serif())
+                                            .color(theme::REPLY),
+                                        text(b.clone()).size(12.0).color(theme::SECONDARY),
+                                    ]
+                                    .spacing(2),
+                                );
+                            }
+                        }
+                    }
+                    right_cols.push(
+                        column![
+                            dict_hdr,
+                            h_divider(),
+                            scrollable(dict)
+                                .width(Fill)
+                                .height(Fill)
+                                .direction(theme::slim_scrollbar_dir())
+                                .style(theme::scrollable),
+                        ]
+                        .width(Fill)
+                        .height(Fill)
+                        .into(),
+                    );
+                }
+
+                for c in &self.cards {
+                    let label = match &c.status {
+                        Status::Ready(r) => r.provider_name.as_str(),
+                        _ => c.id.as_str(),
+                    };
+                    let ready_text = match &c.status {
+                        Status::Ready(r) => Some(r.translations.join("\n")),
+                        _ => None,
+                    };
+
+                    let mut hdr = row![
+                        text(label.to_string())
+                            .size(13)
+                            .font(theme::ui_semibold())
+                            .color(theme::SECONDARY),
+                        container(text("")).width(Fill),
+                    ]
+                    .spacing(2)
+                    .height(32)
+                    .align_y(Center);
+
+                    if let Some(value) = &ready_text {
+                        hdr = hdr
+                            .push(small_btn(
+                                Icon::Volume,
+                                "朗读译文",
+                                Speak(value.clone(), target.clone(), None),
+                            ))
+                            .push(small_btn(Icon::Copy, "复制译文", Copy(value.clone())));
+                    }
+
+                    let body_text: Element<'_, Event> = match &c.status {
+                        Status::Loading => text("正在翻译")
+                            .size(body_sz)
+                            .font(theme::serif())
+                            .color(theme::TERTIARY)
+                            .into(),
+                        Status::Error(e) => text(e.clone())
+                            .size(15)
+                            .font(theme::serif())
+                            .color(theme::INK)
+                            .into(),
+                        Status::Ready(_) => text(ready_text.unwrap_or_default())
+                            .size(body_sz)
+                            .font(theme::serif())
+                            .line_height(1.48)
+                            .color(theme::REPLY)
+                            .into(),
+                    };
+
+                    let col_body = container(body_text).width(Fill).padding(Padding {
+                        top: 12.0,
+                        right: 0.0,
+                        bottom: 110.0,
+                        left: 0.0,
+                    });
+
+                    right_cols.push(
+                        column![
+                            hdr,
+                            h_divider(),
+                            scrollable(col_body)
+                                .width(Fill)
+                                .height(Fill)
+                                .direction(theme::slim_scrollbar_dir())
+                                .style(theme::scrollable),
+                        ]
+                        .width(Fill)
+                        .height(Fill)
+                        .into(),
+                    );
+                }
+            }
+
+            if fits_all {
+                let mut grid = row![left_col].width(Fill).height(Fill);
+                let last = right_cols.len().saturating_sub(1);
+                for (i, col_el) in right_cols.into_iter().enumerate() {
+                    let wrapped = container(col_el).width(col_w(false)).height(Fill).padding(
+                        Padding {
+                            top: 4.0,
+                            right: if i == last { 0.0 } else { col_pad },
+                            bottom: 0.0,
+                            left: col_pad,
+                        },
+                    );
+                    grid = grid.push(v_divider()).push(wrapped);
+                }
+                grid.into()
+            } else {
+                let mut strip = row![].height(Fill);
+                let last = right_cols.len().saturating_sub(1);
+                for (i, col_el) in right_cols.into_iter().enumerate() {
+                    if i > 0 {
+                        strip = strip.push(v_divider());
+                    }
+                    let wrapped = container(col_el).width(col_w(false)).height(Fill).padding(
+                        Padding {
+                            top: 4.0,
+                            right: if i == last { 8.0 } else { col_pad },
+                            bottom: 0.0,
+                            left: col_pad,
+                        },
+                    );
+                    strip = strip.push(wrapped);
+                }
+                let h_scroll = scrollable(strip)
+                    .width(Fill)
+                    .height(Fill)
+                    .direction(theme::slim_h_scrollbar_dir())
+                    .style(theme::scrollable);
+                row![left_col, v_divider(), h_scroll]
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            }
+        };
+
+        let body = container(
+            column![
+                lang_bar,
+                h_divider(),
+                responsive(make_workspace),
+            ]
+            .width(Fill)
+            .height(Fill),
         )
         .width(Fill)
         .height(Fill)

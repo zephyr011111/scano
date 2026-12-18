@@ -836,22 +836,44 @@ pub fn slim_scrollbar_dir() -> Direction {
     Direction::Vertical(Scrollbar::new().width(6).scroller_width(4).margin(2))
 }
 
+/// Slim 4px overlay-feel horizontal scrollbar direction for multi-column overflow.
+pub fn slim_h_scrollbar_dir() -> Direction {
+    Direction::Horizontal(Scrollbar::new().width(6).scroller_width(4).margin(2))
+}
+
 /// Invisible-track slim scrollbar matching Ivory Tide's warm hairline aesthetic.
 pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
-    let thumb_alpha = match status {
+    let v_alpha = match status {
         sc::Status::Active { .. } => 0.0,
         sc::Status::Hovered {
             is_vertical_scrollbar_hovered: true,
             ..
         } => 0.58,
         sc::Status::Hovered { .. } => 0.28,
-        sc::Status::Dragged { .. } => 0.72,
+        sc::Status::Dragged {
+            is_vertical_scrollbar_dragged: true,
+            ..
+        } => 0.72,
+        sc::Status::Dragged { .. } => 0.28,
     };
-    let rail = Rail {
+    let h_alpha = match status {
+        sc::Status::Active { .. } => 0.0,
+        sc::Status::Hovered {
+            is_horizontal_scrollbar_hovered: true,
+            ..
+        } => 0.58,
+        sc::Status::Hovered { .. } => 0.28,
+        sc::Status::Dragged {
+            is_horizontal_scrollbar_dragged: true,
+            ..
+        } => 0.72,
+        sc::Status::Dragged { .. } => 0.28,
+    };
+    let mk_rail = |alpha: f32| Rail {
         background: None,
         border: Border::default(),
         scroller: Scroller {
-            background: Background::Color(rgba(138, 134, 126, thumb_alpha)),
+            background: Background::Color(rgba(138, 134, 126, alpha)),
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -861,15 +883,8 @@ pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
     };
     sc::Style {
         container: container::Style::default(),
-        vertical_rail: rail,
-        horizontal_rail: Rail {
-            background: None,
-            border: Border::default(),
-            scroller: Scroller {
-                background: Background::Color(Color::TRANSPARENT),
-                border: Border::default(),
-            },
-        },
+        vertical_rail: mk_rail(v_alpha),
+        horizontal_rail: mk_rail(h_alpha),
         gap: None,
         auto_scroll: sc::AutoScroll {
             background: Background::Color(CAPSULE_BTN),

@@ -3,10 +3,10 @@ use crate::{
     theme::{self, Tide},
 };
 use iced::{
-    Alignment, Center, Element, Fill, Font, Padding, Task,
+    Center, Element, Fill, Font, Padding, Task,
     widget::{
         Space, button, checkbox, column, container, mouse_area, pick_list, row, rule, scrollable,
-        space, text, text_input,
+        text, text_input,
     },
 };
 use scano_core::{config::*, history::HistoryStore};
@@ -1194,13 +1194,17 @@ impl SettingsState {
                 let items: Vec<_> = if ocr {
                     c.ocr_profiles
                         .iter()
-                        .map(|p| (&p.id, format!("{:?}", p.provider), p.id == c.default_ocr_id))
+                        .enumerate()
+                        .map(|(i, p)| (i, &p.id, format!("{:?}", p.provider), p.id == c.default_ocr_id))
                         .collect()
                 } else {
                     c.translate_profiles
                         .iter()
-                        .map(|p| {
+                        .enumerate()
+                        .filter(|(_, p)| p.provider != T::YoudaoFree)
+                        .map(|(i, p)| {
                             (
+                                i,
                                 &p.id,
                                 format!("{:?}", p.provider),
                                 p.id == c.screenshot_default_id,
@@ -1229,7 +1233,7 @@ impl SettingsState {
                 .spacing(10)
                 .width(Fill);
 
-                for (i, (name, kind, default)) in items.into_iter().enumerate() {
+                for (i, name, kind, default) in items {
                     let mut row1 = row![
                         text(name.as_str()).size(14).color(theme::TEXT_PRIMARY),
                         text(provider_label(&kind).to_string())
@@ -1309,6 +1313,7 @@ impl SettingsState {
                 } else {
                     TRANS
                         .iter()
+                        .filter(|&&k| k != T::YoudaoFree)
                         .map(|k| ProviderOption(format!("{k:?}")))
                         .collect()
                 };
