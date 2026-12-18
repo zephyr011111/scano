@@ -1,5 +1,5 @@
 use crate::{
-    icons::{Icon, icon},
+    icons::window_controls,
     theme::{self, Tide},
 };
 use iced::{
@@ -69,6 +69,7 @@ pub enum Event {
     DragWindow,
     MinimizeWindow,
     MaximizeWindow,
+    ShowWindowMenu,
     CloseWindow,
     Open(PathBuf),
     Export(bool),
@@ -483,7 +484,7 @@ impl SettingsState {
                 save = true;
                 self.status = format!("字号已设为 {}px", c.general.font_size);
             }
-            DragWindow | MinimizeWindow | MaximizeWindow | CloseWindow => {}
+            DragWindow | MinimizeWindow | MaximizeWindow | ShowWindowMenu | CloseWindow => {}
             Open(p) => {
                 fs::create_dir_all(&p)?;
                 desktop::open_path_in_system(&p)?;
@@ -886,9 +887,14 @@ impl SettingsState {
             .spacing(16)
             .width(Fill),
         )
-        .width(184)
+        .width(196)
         .height(Fill)
-        .padding(Padding::from([20, 12]))
+        .padding(Padding {
+            top: 20.0,
+            right: 14.0,
+            bottom: 20.0,
+            left: 16.0,
+        })
         .style(theme::sidebar);
 
         let v_divider = rule::vertical(1).style(theme::rule_divider);
@@ -1750,34 +1756,32 @@ impl SettingsState {
             }
         }
 
-        let win_btn = |kind: Icon, ev: Event| {
-            button(icon(kind, 13.5, theme::GLYPH))
-                .padding(Padding::from([6, 8]))
-                .style(theme::btn_ghost)
-                .on_press(ev)
-        };
-        let header = row![
-            mouse_area(
-                column![
-                    text(PAGES[self.page])
-                        .size(26)
-                        .font(theme::serif_semibold())
-                        .color(theme::INK),
-                    text(PAGE_SUBTITLES[self.page])
-                        .size(13)
-                        .color(theme::SECONDARY),
-                ]
-                .spacing(4)
-                .width(Fill),
-            )
-            .on_press(DragWindow),
-            space::horizontal().width(8),
-            win_btn(Icon::Minimize, MinimizeWindow),
-            win_btn(Icon::Maximize, MaximizeWindow),
-            win_btn(Icon::Close, CloseWindow),
+        let titlebar = row![
+            mouse_area(container(text("")).width(Fill).height(Fill))
+                .on_press(DragWindow)
+                .on_double_click(MaximizeWindow)
+                .on_right_press(ShowWindowMenu),
+            window_controls(MinimizeWindow, MaximizeWindow, CloseWindow, false),
         ]
-        .spacing(1)
-        .align_y(Alignment::Start);
+        .height(46)
+        .padding(Padding {
+            top: 8.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .align_y(Center);
+
+        let header = column![
+            text(PAGES[self.page])
+                .size(26)
+                .font(theme::serif_semibold())
+                .color(theme::INK),
+            text(PAGE_SUBTITLES[self.page])
+                .size(13)
+                .color(theme::SECONDARY),
+        ]
+        .spacing(4);
 
         let mut main_col = column![
             header,
@@ -1800,10 +1804,16 @@ impl SettingsState {
             );
         }
 
-        let main_pane = container(main_col)
+        let main_body = container(main_col)
             .width(Fill)
             .height(Fill)
-            .padding(Padding::from([24, 28]));
+            .padding(Padding {
+                top: 4.0,
+                right: 28.0,
+                bottom: 20.0,
+                left: 28.0,
+            });
+        let main_pane = column![titlebar, main_body].width(Fill).height(Fill);
 
         let sand_tide = container(
             container(text(""))

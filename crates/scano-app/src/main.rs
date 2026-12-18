@@ -631,6 +631,7 @@ impl App {
                         popup::Event::DragWindow => return window::drag(id),
                         popup::Event::MinimizeWindow => return window::minimize(id, true),
                         popup::Event::MaximizeWindow => return window::toggle_maximize(id),
+                        popup::Event::ShowWindowMenu => return window::show_system_menu(id),
                         popup::Event::CaptureTranslate =>
                             return self.update(Msg::Command(CaptureTranslate)),
                         popup::Event::CaptureOcr =>
@@ -701,6 +702,7 @@ impl App {
                     settings::Event::DragWindow => return window::drag(id),
                     settings::Event::MinimizeWindow => return window::minimize(id, true),
                     settings::Event::MaximizeWindow => return window::toggle_maximize(id),
+                    settings::Event::ShowWindowMenu => return window::show_system_menu(id),
                     settings::Event::CloseWindow => return self.close_window(id),
                     _ => {}
                 }
@@ -891,6 +893,7 @@ impl App {
                     ocr_popup::Event::DragWindow => return window::drag(id),
                     ocr_popup::Event::MinimizeWindow => return window::minimize(id, true),
                     ocr_popup::Event::MaximizeWindow => return window::toggle_maximize(id),
+                    ocr_popup::Event::ShowWindowMenu => return window::show_system_menu(id),
                     ocr_popup::Event::Close => {
                         self.windows.remove(&id);
                         return window::close(id);

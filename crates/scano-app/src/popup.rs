@@ -1,5 +1,5 @@
 use crate::{
-    icons::{Icon, icon},
+    icons::{Icon, bar_btn, icon, window_controls},
     theme::{self, Tide},
 };
 use iced::{
@@ -114,7 +114,7 @@ impl Geometry {
 pub enum Event {
     Blur, Resize(Size), Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
     CaptureTranslate, CaptureOcr, OpenSettings,
-    DragWindow, MinimizeWindow, MaximizeWindow,
+    DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
     Edit(text_editor::Action), Prefill(String), SelectTarget(TargetLang), Swap, Fold(usize), Copy(String),
     Speak(String, String, Option<String>),
     Start(u64),
@@ -428,62 +428,51 @@ impl PopupState {
         .align_y(Alignment::End);
 
         let drag_space = || {
-            mouse_area(container(text("")).width(Fill).height(Fill)).on_press(DragWindow)
+            mouse_area(container(text("")).width(Fill).height(Fill))
+                .on_press(DragWindow)
+                .on_double_click(MaximizeWindow)
+                .on_right_press(ShowWindowMenu)
         };
-        let win_controls = || {
-            let wb = |kind: Icon, ev: Event| {
-                button(icon(kind, 13.5, theme::GLYPH))
-                    .padding(Padding::from([6, 8]))
-                    .style(theme::btn_ghost)
-                    .on_press(ev)
-            };
-            row![
-                container(text(""))
-                    .width(1)
-                    .height(14)
-                    .style(theme::divider),
-                space::horizontal().width(2),
-                wb(Icon::Minimize, MinimizeWindow),
-                wb(Icon::Maximize, MaximizeWindow),
-                wb(Icon::Close, Close),
-            ]
-            .spacing(1)
-            .align_y(Center)
+        let win_ctrls = |with_sep: bool| {
+            window_controls(MinimizeWindow, MaximizeWindow, Close, with_sep)
         };
 
         // ── History View (Ivory Tide browsing surface) ──────────────────────
         if self.show_history {
-            let top_bar = row![
-                tip(
-                    button(icon(Icon::Close, 17.5, theme::GLYPH))
-                        .padding(Padding::from([8, 8]))
-                        .style(theme::btn_ghost)
-                        .on_press(History)
-                        .into(),
-                    "返回翻译",
-                ),
+            let titlebar = row![
+                tip(bar_btn(Icon::Close, 17.0, theme::GLYPH, Some(History)).into(), "返回翻译"),
                 drag_space(),
-                button(text("清空全部").size(13).color(theme::SECONDARY))
-                    .padding(Padding::from([6, 10]))
-                    .style(theme::btn_ghost)
-                    .on_press(Clear),
-                win_controls(),
+                win_ctrls(false),
             ]
             .spacing(4)
-            .height(44)
+            .height(46)
+            .padding(Padding {
+                top: 8.0,
+                right: 12.0,
+                bottom: 0.0,
+                left: 16.0,
+            })
             .align_y(Center);
 
             let matches = self.history.search(&self.search);
-            let title_block = column![
-                text("历史记录")
-                    .size(title_sz)
-                    .font(theme::serif_semibold())
-                    .color(theme::INK),
-                text(format!("{} 条记录", matches.len()))
-                    .size(13.5)
-                    .color(theme::SECONDARY),
+            let title_block = row![
+                column![
+                    text("历史记录")
+                        .size(title_sz)
+                        .font(theme::serif_semibold())
+                        .color(theme::INK),
+                    text(format!("{} 条记录", matches.len()))
+                        .size(13.5)
+                        .color(theme::SECONDARY),
+                ]
+                .spacing(4)
+                .width(Fill),
+                button(text("清空全部").size(13).color(theme::SECONDARY))
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::btn_ghost)
+                    .on_press(Clear),
             ]
-            .spacing(4);
+            .align_y(Alignment::End);
 
             let search_bar = text_input("搜索原文或译文…", &self.search)
                 .size(14)
@@ -567,9 +556,8 @@ impl PopupState {
             }
             entries = entries.push(container(text("")).height(90));
 
-            let content = container(
+            let body = container(
                 column![
-                    top_bar,
                     title_block,
                     search_bar,
                     scrollable(entries)
@@ -585,11 +573,12 @@ impl PopupState {
             .width(Fill)
             .height(Fill)
             .padding(Padding {
-                top: 14.0,
-                right: 26.0,
+                top: 8.0,
+                right: 28.0,
                 bottom: 0.0,
-                left: 26.0,
+                left: 28.0,
             });
+            let content = column![titlebar, body].width(Fill).height(Fill);
 
             let pill = container(
                 button(
@@ -644,72 +633,87 @@ impl PopupState {
         }
 
         // ── Main Translator Surface (Ivory Tide + Desktop Dual-Pane) ────────
+        // Row 1: Pure integrated titlebar (no business controls mixed with window buttons).
         let on_wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let mut top_bar = row![
-            tip(
-                button(icon(Icon::History, 18.0, theme::GLYPH))
-                    .padding(Padding::from([8, 8]))
-                    .style(theme::btn_ghost)
-                    .on_press(History)
-                    .into(),
-                "历史记录",
-            ),
+        let mut titlebar = row![
+            mouse_area(
+                container(
+                    text("Scano")
+                        .size(16)
+                        .font(theme::serif_semibold())
+                        .color(theme::INK),
+                )
+                .padding(Padding::from([0, 6])),
+            )
+            .on_press(DragWindow)
+            .on_double_click(MaximizeWindow)
+            .on_right_press(ShowWindowMenu),
             drag_space(),
-            text(source_title).size(13.5).color(theme::SECONDARY),
-            tip(
-                button(icon(
-                    Icon::Swap,
-                    14.5,
-                    if self.primary().is_some() {
-                        theme::INK
-                    } else {
-                        theme::TERTIARY
-                    },
-                ))
-                .padding(Padding::from([6, 8]))
-                .style(theme::btn_ghost)
-                .on_press_maybe(self.primary().map(|_| Swap))
-                .into(),
-                "互换语言",
-            ),
-            pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
-                .text_size(13.5)
-                .padding(Padding::from([4, 6]))
-                .style(theme::pick_list_plain)
-                .menu_style(theme::menu),
-            drag_space(),
+            tip(bar_btn(Icon::History, 17.5, theme::GLYPH, Some(History)).into(), "历史记录"),
         ]
-        .spacing(3)
-        .height(44)
+        .spacing(2)
+        .height(46)
+        .padding(Padding {
+            top: 8.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 22.0,
+        })
         .align_y(Center);
         if !on_wayland {
-            top_bar = top_bar.push(tip(
-                button(icon(
-                    Icon::Pin,
-                    16.5,
-                    if self.pinned {
-                        theme::INK
-                    } else {
-                        theme::GLYPH
-                    },
-                ))
-                .padding(Padding::from([7, 7]))
-                .style(theme::btn_ghost)
-                .on_press(Pin)
-                .into(),
+            let pin_color = if self.pinned { theme::INK } else { theme::GLYPH };
+            titlebar = titlebar.push(tip(
+                bar_btn(Icon::Pin, 16.5, pin_color, Some(Pin)).into(),
                 if self.pinned { "取消置顶" } else { "窗口置顶" },
             ));
         }
-        top_bar = top_bar
+        titlebar = titlebar
             .push(tip(
-                button(icon(Icon::Settings, 17.5, theme::GLYPH))
-                    .padding(Padding::from([7, 7]))
-                    .style(theme::btn_ghost)
-                    .on_press(OpenSettings)
-                    .into(),
+                bar_btn(Icon::Settings, 17.5, theme::GLYPH, Some(OpenSettings)).into(),
                 "设置",
             ))
-            .push(win_controls());
+            .push(container(text("")).width(4))
+            .push(win_ctrls(true));
+
+        // Row 2: Dedicated language bar, mathematically centered at exact 50% width
+        // directly above the vertical hairline divider.
+        let swap_color = if self.primary().is_some() {
+            theme::INK
+        } else {
+            theme::TERTIARY
+        };
+        let lang_bar = row![
+            container(text(source_title).size(14).color(theme::SECONDARY))
+                .width(Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 14.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .align_x(Alignment::End),
+            tip(
+                bar_btn(Icon::Swap, 15.5, swap_color, self.primary().map(|_| Swap)).into(),
+                "互换语言",
+            ),
+            container(
+                pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
+                    .text_size(14)
+                    .padding(Padding::from([4, 6]))
+                    .style(theme::pick_list_plain)
+                    .menu_style(theme::menu),
+            )
+            .width(Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 14.0,
+            })
+            .align_x(Alignment::Start),
+        ]
+        .height(42)
+        .align_y(Center);
 
         // Left: your words (semibold serif Ink, directly on ivory paper)
         let mut left_meta = row![
@@ -770,8 +774,8 @@ impl PopupState {
         .width(Fill)
         .height(Fill)
         .padding(Padding {
-            top: 10.0,
-            right: 22.0,
+            top: 16.0,
+            right: 28.0,
             bottom: 0.0,
             left: 0.0,
         });
@@ -965,30 +969,31 @@ impl PopupState {
         .width(Fill)
         .height(Fill)
         .padding(Padding {
-            top: 10.0,
+            top: 16.0,
             right: 0.0,
             bottom: 0.0,
-            left: 24.0,
+            left: 28.0,
         });
 
         let dual_pane = row![left_pane, v_divider(), right_pane]
             .width(Fill)
             .height(Fill);
 
-        let content = container(
-            column![top_bar, dual_pane]
-                .spacing(12)
+        let body = container(
+            column![lang_bar, h_divider(), dual_pane]
                 .width(Fill)
                 .height(Fill),
         )
         .width(Fill)
         .height(Fill)
         .padding(Padding {
-            top: 14.0,
-            right: 26.0,
+            top: 2.0,
+            right: 28.0,
             bottom: 0.0,
-            left: 26.0,
+            left: 28.0,
         });
+
+        let content = column![titlebar, body].width(Fill).height(Fill);
 
         // ── Floating Bottom Capsule (ONE solid ink circle in the middle) ────
         let caption = if is_loading {

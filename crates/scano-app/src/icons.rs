@@ -270,3 +270,52 @@ pub fn icon<'a, Message: 'a>(kind: Icon, size: f32, color: Color) -> Element<'a,
         .height(Length::Fixed(size))
         .into()
 }
+
+/// Uniform 34×34px square ghost icon button for integrated frameless titlebars.
+pub fn bar_btn<'a, Message: Clone + 'a>(
+    kind: Icon,
+    icon_size: f32,
+    color: Color,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    use iced::widget::{button, container};
+    button(
+        container(icon(kind, icon_size, color))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(34.0))
+    .height(Length::Fixed(34.0))
+    .padding(0)
+    .style(crate::theme::btn_ghost)
+    .on_press_maybe(on_press)
+}
+
+/// Standard frameless window control cluster (minimize / maximize / close),
+/// strictly sized at 34×34px each with 15px centered glyphs.
+pub fn window_controls<'a, Message: Clone + 'a>(
+    on_min: Message,
+    on_max: Message,
+    on_close: Message,
+    with_sep: bool,
+) -> Element<'a, Message> {
+    use iced::{Alignment::Center, widget::{container, row, text}};
+    let glyph = crate::theme::GLYPH;
+    let mut r = row![].spacing(2).align_y(Center);
+    if with_sep {
+        r = r
+            .push(
+                container(text(""))
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fixed(16.0))
+                    .style(crate::theme::divider),
+            )
+            .push(container(text("")).width(Length::Fixed(4.0)));
+    }
+    r.push(bar_btn(Icon::Minimize, 15.0, glyph, Some(on_min)))
+        .push(bar_btn(Icon::Maximize, 14.0, glyph, Some(on_max)))
+        .push(bar_btn(Icon::Close, 15.0, glyph, Some(on_close)))
+        .into()
+}

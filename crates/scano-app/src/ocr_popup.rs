@@ -1,5 +1,5 @@
 use crate::{
-    icons::{Icon, icon},
+    icons::{Icon, icon, window_controls},
     theme::{self, Tide},
 };
 use iced::{
@@ -19,6 +19,7 @@ pub enum Event {
     DragWindow,
     MinimizeWindow,
     MaximizeWindow,
+    ShowWindowMenu,
 }
 
 pub struct OcrState {
@@ -72,34 +73,47 @@ impl OcrState {
         .height(Fill)
         .align_y(Alignment::End);
 
-        let win_btn = |kind: Icon, ev: Event| {
-            button(icon(kind, 13.5, theme::GLYPH))
-                .padding(Padding::from([6, 8]))
-                .style(theme::btn_ghost)
-                .on_press(ev)
-        };
+        let drag_strip = mouse_area(container(text("")).width(Fill).height(Fill))
+            .on_press(Event::DragWindow)
+            .on_double_click(Event::MaximizeWindow)
+            .on_right_press(Event::ShowWindowMenu);
 
-        let header = row![
+        let titlebar = row![
             mouse_area(
                 row![
-                    text("截图识字")
-                        .size(22)
+                    text("Scano")
+                        .size(16)
                         .font(theme::serif_semibold())
                         .color(theme::INK),
                     space::horizontal().width(10),
                     text(&self.status).size(12.5).color(theme::SECONDARY),
-                    space::horizontal(),
                 ]
-                .width(Fill)
                 .align_y(Center),
             )
-            .on_press(Event::DragWindow),
-            win_btn(Icon::Minimize, Event::MinimizeWindow),
-            win_btn(Icon::Maximize, Event::MaximizeWindow),
-            win_btn(Icon::Close, Event::Close),
+            .on_press(Event::DragWindow)
+            .on_double_click(Event::MaximizeWindow)
+            .on_right_press(Event::ShowWindowMenu),
+            drag_strip,
+            window_controls(
+                Event::MinimizeWindow,
+                Event::MaximizeWindow,
+                Event::Close,
+                false,
+            ),
         ]
-        .spacing(2)
+        .height(44)
+        .padding(Padding {
+            top: 8.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 24.0,
+        })
         .align_y(Center);
+
+        let header = text("截图识字")
+            .size(24)
+            .font(theme::serif_semibold())
+            .color(theme::INK);
 
         let editor = scrollable(
             column![
@@ -121,15 +135,16 @@ impl OcrState {
         .direction(theme::slim_scrollbar_dir())
         .style(theme::scrollable);
 
-        let content = container(column![header, editor].spacing(14).width(Fill).height(Fill))
+        let body = container(column![header, editor].spacing(12).width(Fill).height(Fill))
             .width(Fill)
             .height(Fill)
             .padding(Padding {
-                top: 20.0,
+                top: 8.0,
                 right: 26.0,
                 bottom: 0.0,
                 left: 26.0,
             });
+        let content = column![titlebar, body].width(Fill).height(Fill);
 
         let capsule = container(
             row![
