@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/scano-core", "crates/scano-platform", "crates/scano-ocr", "crates/scano-translate", "crates/scano-app"]
+members = ["crates/scano-core", "crates/scano-platform", "crates/scano-ocr", "crates/scano-translate", "crates/scano-win", "crates/scano-app"]
 
 [workspace.package]
 edition = "2024"

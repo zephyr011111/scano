@@ -110,15 +110,12 @@ pub async fn capture_screen() -> Result<CapturedScreen, PlatformError> {
     return tokio::task::spawn_blocking(x11_capture).await?;
     #[cfg(windows)]
     return tokio::task::spawn_blocking(|| {
-        for monitor in xcap::Monitor::all().map_err(capture_error)? {
-            if monitor.is_primary().map_err(capture_error)? {
-                let scale = monitor.scale_factor().map_err(capture_error)?;
-                let image = monitor.capture_image().map_err(capture_error)?;
-                return Ok(CapturedScreen::new(image, scale));
-            }
-        }
-        Err(capture_error("no primary monitor"))
-    }).await?;
+        let screen = scano_win::capture::capture_primary().map_err(capture_error)?;
+        let image = RgbaImage::from_raw(screen.width, screen.height, screen.rgba)
+            .ok_or_else(|| capture_error("captured RGBA buffer size mismatch"))?;
+        Ok(CapturedScreen::new(image, screen.scale_factor))
+    })
+    .await?;
     #[cfg(not(any(target_os = "linux", windows)))]
     Err(PlatformError::Unsupported)
 }

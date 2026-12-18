@@ -19,3 +19,6 @@ cosmic-text = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+scano-win = { path = "../scano-win" }

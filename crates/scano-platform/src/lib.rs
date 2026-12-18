@@ -4,6 +4,8 @@ pub mod autostart;
 pub mod capture;
 pub mod clipboard;
 pub mod desktop;
+#[cfg(target_os = "linux")]
+pub mod gnome_anim;
 pub mod hotkeys;
 pub mod ipc;
 pub mod secrets;

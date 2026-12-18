@@ -23,9 +23,10 @@ use image::RgbaImage;
 use overlay::{Pane, Sheet};
 use pipeline::Output;
 use scano_core::{config::AppConfig, ipc::IpcCommand::{self, *}};
+#[cfg(not(windows))]
+use scano_platform::capture::capture_screen;
 use scano_platform::{
-    PlatformError, capture::capture_screen, clipboard::SystemClipboard,
-    ipc::*, tray::TrayAction,
+    PlatformError, clipboard::SystemClipboard, ipc::*, tray::TrayAction,
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::mpsc;
@@ -193,7 +194,12 @@ enum Msg {
     Closed(window::Id),
 }
 
-static SELECTOR_HOLD: std::sync::Mutex<Option<tokio::process::ChildStdin>> =
+#[cfg(not(windows))]
+type SelectorHold = tokio::process::ChildStdin;
+#[cfg(windows)]
+type SelectorHold = scano_win::selector::SelectorHold;
+
+static SELECTOR_HOLD: std::sync::Mutex<Option<SelectorHold>> =
     std::sync::Mutex::new(None);
 
 fn release_selector() {
@@ -202,7 +208,84 @@ fn release_selector() {
     }
 }
 
+#[cfg(target_os = "linux")]
+static ANIM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static ANIM_GUARD: std::sync::OnceLock<
+    tokio::sync::Mutex<Option<(u64, scano_platform::gnome_anim::MutterAnimGuard)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+async fn acquire_anim_guard() {
+    let token = ANIM_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let slot = ANIM_GUARD.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut locked = slot.lock().await;
+    if let Some((old_token, _)) = locked.as_mut() {
+        *old_token = token;
+        return;
+    }
+    if let Some(guard) = scano_platform::gnome_anim::MutterAnimGuard::acquire().await {
+        *locked = Some((token, guard));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn schedule_release_anim(delay_ms: u64) -> Task<Msg> {
+    let token = ANIM_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    Task::future(async move {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        if ANIM_GEN.load(std::sync::atomic::Ordering::SeqCst) != token {
+            return;
+        }
+        if let Some(slot) = ANIM_GUARD.get() {
+            let guard = {
+                let mut locked = slot.lock().await;
+                if locked.as_ref().is_some_and(|(t, _)| *t == token) {
+                    locked.take().map(|(_, g)| g)
+                } else {
+                    None
+                }
+            };
+            if let Some(g) = guard {
+                g.release().await;
+            }
+        }
+    })
+    .discard()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn schedule_release_anim(_delay_ms: u64) -> Task<Msg> {
+    Task::none()
+}
+
 async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32; 4]>)>, String> {
+    #[cfg(windows)]
+    {
+        return tokio::task::spawn_blocking(|| {
+            let frame = scano_win::capture::capture_primary_bgra()?;
+            let scale = frame.scale_factor.max(0.5);
+            let (region, hold) =
+                scano_win::selector::select_region(frame.bgra.clone(), frame.bounds)?;
+            let Some(region) = region else {
+                drop(hold);
+                return Ok(None);
+            };
+            let rgba = scano_win::color::bgra_to_rgba(&frame.bgra);
+            let image = RgbaImage::from_raw(frame.bounds.width, frame.bounds.height, rgba)
+                .ok_or_else(|| "captured RGBA buffer size mismatch".to_string())?;
+            if let Ok(mut guard) = SELECTOR_HOLD.lock() {
+                *guard = Some(hold);
+            }
+            Ok(Some((Arc::new(image), scale, Some(region))))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
     let screen = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
         capture_screen(),
@@ -215,15 +298,8 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32
     };
     let scale = screen.scale_factor.max(0.5);
     let img = Arc::new(screen.image);
-    // On Windows, keep selection, loading, and translated overlay inside one
-    // single wgpu window (like Snipaste/Flameshot) to avoid DWM borderless
-    // fullscreen handoff flicker and temp-file RGBA round-trips.
-    #[cfg(windows)]
-    {
-        return Ok(Some((img, scale, None)));
-    }
-    #[cfg(not(windows))]
-    {
+    #[cfg(target_os = "linux")]
+    acquire_anim_guard().await;
     let (w, h) = (screen.width, screen.height);
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -445,6 +521,34 @@ impl App {
         Task::batch([open.chain(iced::widget::operation::focus("popup-input")), query])
     }
 
+    fn has_overlay(&self) -> bool {
+        self.windows
+            .values()
+            .any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some()))
+    }
+
+    fn close_window(&mut self, id: window::Id) -> Task<Msg> {
+        let removed = self.windows.remove(&id);
+        let was_overlay = matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
+        if let Some(WindowKind::Settings(s)) = removed
+            && s.is_recording_hotkey()
+        {
+            #[cfg(windows)]
+            if let Some(hm) = &mut self.hotkeys {
+                let _ = hm.reload(&self.cfg.hotkeys);
+            }
+        }
+        release_selector();
+        let release = if was_overlay && !self.capturing && !self.has_overlay() {
+            // Let Mutter finish processing the destroy/unmap before re-enabling animations
+            // (matches Netflate/LumineCapture's close roundtrip ordering).
+            schedule_release_anim(90)
+        } else {
+            Task::none()
+        };
+        Task::batch([window::close(id), release])
+    }
+
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Command(ToggleTextPopup) => return self.popup(None),
@@ -463,7 +567,7 @@ impl App {
             }
             Msg::Command(Quit) => {
                 release_selector();
-                return iced::exit()
+                return schedule_release_anim(0).chain(iced::exit())
             }
             Msg::Command(c @ (CaptureTranslate | CaptureOcr)) => {
                 if !self.capturing &&
@@ -564,8 +668,13 @@ impl App {
             Msg::Captured(ocr, result) => {
                 self.capturing = false;
                 match result {
-                    Err(e) => eprintln!("截图失败 {e}"),
-                    Ok(None) => (),
+                    Err(e) => {
+                        eprintln!("截图失败 {e}");
+                        return schedule_release_anim(90);
+                    }
+                    Ok(None) => {
+                        return schedule_release_anim(90);
+                    }
                     Ok(Some((img, scale, region))) => {
                         let (id, open) =
                             window::open(window::Settings {
@@ -611,12 +720,16 @@ impl App {
                         };
                         self.windows.insert(id, WindowKind::Pane(pane));
                         let open = open.then(|id| {
+                            #[cfg(windows)]
+                            let ready = Task::done(Msg::OverlayReady);
+                            #[cfg(not(windows))]
+                            let ready = Task::perform(
+                                tokio::time::sleep(std::time::Duration::from_millis(120)),
+                                |()| Msg::OverlayReady,
+                            );
                             Task::batch([
                                 window::scale_factor(id).map(move |f| Msg::Rescaled(id, f)),
-                                Task::perform(
-                                    tokio::time::sleep(std::time::Duration::from_millis(250)),
-                                    |()| Msg::OverlayReady,
-                                ),
+                                ready,
                             ])
                         });
                         return Task::batch([open, task])
@@ -629,7 +742,10 @@ impl App {
                 }
             }
             Msg::Closed(id) => {
-                if let Some(WindowKind::Settings(s)) = self.windows.remove(&id)
+                let removed = self.windows.remove(&id);
+                let was_overlay =
+                    matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
+                if let Some(WindowKind::Settings(s)) = removed
                     && s.is_recording_hotkey()
                 {
                     #[cfg(windows)]
@@ -638,6 +754,9 @@ impl App {
                     }
                 }
                 release_selector();
+                if was_overlay && !self.capturing && !self.has_overlay() {
+                    return schedule_release_anim(90);
+                }
             }
             Msg::Ocr(id, event) => {
                 match event {
@@ -693,8 +812,7 @@ impl App {
                             Ok(()) => "已自动复制到剪贴板，可直接编辑".into(),
                             Err(e) => format!("自动复制失败：{e}"),
                         };
-                        self.windows.remove(&id);
-                        release_selector();
+                        let close_old = self.close_window(id);
                         let (ocr_id, open) = window::open(window::Settings {
                             #[cfg(target_os = "linux")]
                             platform_specific: window::settings::PlatformSpecific {
@@ -712,7 +830,7 @@ impl App {
                             WindowKind::Ocr(ocr_popup::OcrState::new(&t, status)),
                         );
                         return Task::batch([
-                            window::close(id),
+                            close_old,
                             open.discard()
                                 .chain(iced::widget::operation::focus("ocr-output")),
                         ]);
@@ -723,27 +841,13 @@ impl App {
                     Err(e) => { eprintln!("{e}"); p.error = Some(e) }
                 }
             }
-            Msg::Do(id, Close) => {
-                if let Some(WindowKind::Settings(s)) = self.windows.remove(&id)
-                    && s.is_recording_hotkey()
-                {
-                    #[cfg(windows)]
-                    if let Some(hm) = &mut self.hotkeys {
-                        let _ = hm.reload(&self.cfg.hotkeys);
-                    }
-                }
-                release_selector();
-                return window::close(id)
-            }
+            Msg::Do(id, Close) => return self.close_window(id),
             Msg::Do(id, a) => {
                 let Some(WindowKind::Pane(p)) =
                     self.windows.get_mut(&id) else { return Task::none() };
                 let pinned = p.screen.is_none();
                 match a {
-                    RightClose => {
-                        self.windows.remove(&id);
-                        return window::close(id)
-                    }
+                    RightClose => return self.close_window(id),
                     Drag if pinned => return window::drag(id),
                     Zoom(d) if pinned => return p.zoom(d),
                     Select(region) if !p.loading && p.sheet.is_none() => {
@@ -777,8 +881,7 @@ impl App {
                             }
                             ToPopup if !pinned => {
                                 let source = sheet.copy(CopySource);
-                                self.windows.remove(&id);
-                                return Task::batch([window::close(id), self.popup(source)])
+                                return Task::batch([self.close_window(id), self.popup(source)])
                             }
                             Pin if !pinned => {
                                 let (pinned_pane, open) = p.clone_for_pin();
