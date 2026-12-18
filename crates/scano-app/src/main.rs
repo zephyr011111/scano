@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => "Scano".into(),
         })
         .theme(|app: &App, id: window::Id| match app.windows.get(&id) {
-            Some(WindowKind::Pane(p)) if p.screen.is_none() => theme::pin_theme(),
+            Some(WindowKind::Pane(_)) => theme::pin_theme(),
             _ => theme::app_theme(),
         })
         .subscription(|_| events())
@@ -562,6 +562,7 @@ impl App {
                                     },
                                     fullscreen: true,
                                     decorations: false,
+                                    transparent: true,
                                     level: window::Level::AlwaysOnTop,
                                     ..Default::default()
                                 });
@@ -580,7 +581,7 @@ impl App {
                             Task::batch([
                                 window::scale_factor(id).map(move |f| Msg::Rescaled(id, f)),
                                 Task::perform(
-                                    tokio::time::sleep(std::time::Duration::from_millis(120)),
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)),
                                     |()| Msg::OverlayReady,
                                 ),
                             ])
@@ -660,6 +661,7 @@ impl App {
                             Err(e) => format!("自动复制失败：{e}"),
                         };
                         self.windows.remove(&id);
+                        release_selector();
                         let (ocr_id, open) = window::open(window::Settings {
                             #[cfg(target_os = "linux")]
                             platform_specific: window::settings::PlatformSpecific {
