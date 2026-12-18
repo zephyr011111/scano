@@ -857,7 +857,10 @@ impl SettingsState {
         let sidebar = container(
             column![
                 row![
-                    text("Scano").size(20).color(theme::TEXT_PRIMARY),
+                    text("Scano")
+                        .size(24)
+                        .font(theme::serif_semibold())
+                        .color(theme::INK),
                     badge(format!("v{}", env!("CARGO_PKG_VERSION")), theme::badge_neutral),
                 ]
                 .spacing(8)
@@ -1687,17 +1690,27 @@ impl SettingsState {
         }
 
         let header = column![
-            text(PAGES[self.page]).size(22).color(theme::TEXT_PRIMARY),
+            text(PAGES[self.page])
+                .size(28)
+                .font(theme::serif_semibold())
+                .color(theme::INK),
             text(PAGE_SUBTITLES[self.page])
                 .size(13)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::SECONDARY),
         ]
         .spacing(4);
 
-        let mut main_col = column![header, scrollable(body).width(Fill).height(Fill)]
-            .spacing(16)
-            .width(Fill)
-            .height(Fill);
+        let mut main_col = column![
+            header,
+            scrollable(body)
+                .width(Fill)
+                .height(Fill)
+                .direction(theme::slim_scrollbar_dir())
+                .style(theme::scrollable),
+        ]
+        .spacing(18)
+        .width(Fill)
+        .height(Fill);
 
         if !self.status.is_empty() {
             main_col = main_col.push(
@@ -1711,13 +1724,26 @@ impl SettingsState {
         let main_pane = container(main_col)
             .width(Fill)
             .height(Fill)
-            .padding(Padding::from([20, 24]));
+            .padding(Padding::from([24, 28]));
 
-        container(row![sidebar, v_divider, main_pane].width(Fill).height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .style(theme::canvas)
-            .into()
+        let sand_tide = container(
+            container(text(""))
+                .width(Fill)
+                .height(90.0)
+                .style(theme::tide_layer(theme::Tide::Idle)),
+        )
+        .width(Fill)
+        .height(Fill)
+        .align_y(iced::Alignment::End);
+
+        container(iced::widget::stack![
+            sand_tide,
+            row![sidebar, v_divider, main_pane].width(Fill).height(Fill),
+        ])
+        .width(Fill)
+        .height(Fill)
+        .style(theme::canvas)
+        .into()
     }
 }
 

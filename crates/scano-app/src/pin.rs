@@ -24,7 +24,7 @@ fn image_frame_style(hovered: bool) -> impl Fn(&iced::Theme) -> container::Style
         background: Some(Background::Color(theme::SURFACE)),
         border: Border {
             color: if hovered {
-                theme::ACCENT
+                theme::TIDE_LISTENING_DEEP
             } else {
                 theme::FLOAT_BORDER
             },
@@ -55,7 +55,7 @@ fn pin_icon_btn<'a>(
     action: Action,
     active: bool,
 ) -> Element<'a, Msg> {
-    let fg = if active { Color::WHITE } else { theme::FLOAT_TEXT };
+    let fg = if active { theme::INK } else { theme::FLOAT_TEXT };
     let btn = button(icon(kind, 13.5, fg))
         .padding(Padding::from([5, 6]))
         .style(theme::btn_icon_capsule(active))

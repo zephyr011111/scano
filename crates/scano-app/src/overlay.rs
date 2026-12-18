@@ -299,7 +299,7 @@ impl Pane {
                     .into()
             } else if let Some(sheet) = &self.sheet {
                 let tb = |kind: Icon, label: &'a str, action: Action, active: bool| {
-                    let fg = if active { Color::WHITE } else { theme::FLOAT_TEXT };
+                    let fg = if active { theme::INK } else { theme::FLOAT_TEXT };
                     button(
                         row![icon(kind, 13.5, fg), text(label).size(12).color(fg)]
                             .spacing(5)
