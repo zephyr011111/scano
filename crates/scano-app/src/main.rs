@@ -196,6 +196,7 @@ enum Msg {
     Ocr(window::Id, ocr_popup::Event),
     Key(window::Id, keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
     OverlayReady,
+    ResizeDrag(window::Id, window::Direction),
     Rescaled(window::Id, f32),
     Closed(window::Id),
 }
@@ -481,12 +482,73 @@ fn boot(
         }, Task::run(commands, Msg::Command))
 }
 
+fn resizable_frame<'a>(id: window::Id, content: Element<'a, Msg>) -> Element<'a, Msg> {
+    use iced::Length::Fill;
+    use iced::mouse::Interaction;
+    use iced::widget::{column, mouse_area, row, space, stack};
+    use iced::window::Direction::*;
+
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 10.0;
+
+    let handle = |dir: window::Direction, w: iced::Length, h: iced::Length, cursor: Interaction| {
+        mouse_area(space().width(w).height(h))
+            .on_press(Msg::ResizeDrag(id, dir))
+            .interaction(cursor)
+    };
+
+    let top = row![
+        handle(NorthWest, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyDown),
+        handle(North, Fill, EDGE.into(), Interaction::ResizingVertically),
+        handle(NorthEast, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyUp),
+    ]
+    .width(Fill)
+    .height(EDGE);
+
+    let mid = row![
+        handle(West, EDGE.into(), Fill, Interaction::ResizingHorizontally),
+        space().width(Fill).height(Fill),
+        handle(East, EDGE.into(), Fill, Interaction::ResizingHorizontally),
+    ]
+    .width(Fill)
+    .height(Fill);
+
+    let bot = row![
+        handle(SouthWest, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyUp),
+        handle(South, Fill, EDGE.into(), Interaction::ResizingVertically),
+        handle(SouthEast, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyDown),
+    ]
+    .width(Fill)
+    .height(EDGE);
+
+    stack![content, column![top, mid, bot].width(Fill).height(Fill)]
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
 impl App {
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
         let p = match self.windows.get(&id) {
-            Some(WindowKind::Settings(s)) => return s.view(&self.cfg).map(move |e| Msg::Settings(id,e)),
-            Some(WindowKind::Popup(state)) => return state.view(self.cfg.general.font_size).map(move |e| Msg::Popup(id,e)),
-            Some(WindowKind::Ocr(state)) => return state.view(self.cfg.general.font_size).map(move |e| Msg::Ocr(id, e)),
+            Some(WindowKind::Settings(s)) => {
+                return resizable_frame(id, s.view(&self.cfg).map(move |e| Msg::Settings(id, e)));
+            }
+            Some(WindowKind::Popup(state)) => {
+                return resizable_frame(
+                    id,
+                    state
+                        .view(self.cfg.general.font_size)
+                        .map(move |e| Msg::Popup(id, e)),
+                );
+            }
+            Some(WindowKind::Ocr(state)) => {
+                return resizable_frame(
+                    id,
+                    state
+                        .view(self.cfg.general.font_size)
+                        .map(move |e| Msg::Ocr(id, e)),
+                );
+            }
             Some(WindowKind::Pane(p)) => p,
             None => return iced::widget::text("").into(),
         };
@@ -699,6 +761,7 @@ impl App {
                 return self.update(Msg::Do(id, a));
             }
             Msg::OverlayReady => release_selector(),
+            Msg::ResizeDrag(id, dir) => return window::drag_resize(id, dir),
             Msg::Captured(ocr, result) => {
                 self.capturing = false;
                 match result {
