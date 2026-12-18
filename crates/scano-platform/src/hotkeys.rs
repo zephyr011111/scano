@@ -93,6 +93,14 @@ impl Drop for WindowsHotkeyManager {
 
 #[cfg(windows)]
 impl WindowsHotkeyManager {
+    /// Temporarily unregisters all hotkeys (e.g. while recording a new shortcut).
+    pub fn pause(&mut self) {
+        if !self.registered.is_empty() {
+            let _ = self.manager.unregister_all(&self.registered);
+            self.registered.clear();
+        }
+    }
+
     /// Replaces all active global hotkeys with those in `cfg`, returning human-readable errors.
     pub fn reload(&mut self, cfg: &scano_core::config::HotkeyConfig) -> Vec<String> {
         use global_hotkey::hotkey::HotKey;

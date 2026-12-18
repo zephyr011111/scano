@@ -58,11 +58,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         };
         let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
-        if let Some([x, y, rw, rh]) = selector::run(std::path::Path::new(path), w, h)? {
-            println!("{x} {y} {rw} {rh}");
-            return Ok(());
-        }
-        std::process::exit(1);
+        selector::run(std::path::Path::new(path), w, h)?;
+        return Ok(());
     }
     let cmd = parse(&args)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -187,8 +184,19 @@ enum Msg {
     Do(window::Id, Action),
     Popup(window::Id, popup::Event),
     Ocr(window::Id, ocr_popup::Event),
+    Key(window::Id, keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
+    OverlayReady,
     Rescaled(window::Id, f32),
     Closed(window::Id),
+}
+
+static SELECTOR_HOLD: std::sync::Mutex<Option<tokio::process::ChildStdin>> =
+    std::sync::Mutex::new(None);
+
+fn release_selector() {
+    if let Ok(mut guard) = SELECTOR_HOLD.lock() {
+        guard.take();
+    }
 }
 
 async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, [u32; 4])>, String> {
@@ -225,23 +233,40 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, [u32; 4])>, Stri
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let out = tokio::process::Command::new(exe)
+    let mut child = tokio::process::Command::new(exe)
         .args(["_select", &tmp.to_string_lossy(), &w.to_string(), &h.to_string()])
-        .output()
-        .await;
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or("selector stdout unavailable")?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut line = String::new();
+    use tokio::io::AsyncBufReadExt;
+    let read_res = reader.read_line(&mut line).await;
     let _ = tokio::fs::remove_file(&tmp).await;
-    let out = out.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let nums: Vec<u32> = text
+    let nums: Vec<u32> = line
         .split_whitespace()
         .filter_map(|s| s.parse().ok())
         .collect();
-    if nums.len() == 4 {
+    if read_res.is_ok() && nums.len() == 4 {
+        // Keep stdin open so the selector keeps covering the desktop until our
+        // fullscreen overlay has rendered its first frame.
+        if let Ok(mut guard) = SELECTOR_HOLD.lock() {
+            *guard = stdin;
+        }
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
         Ok(Some((img, [nums[0], nums[1], nums[2], nums[3]])))
     } else {
+        drop(stdin);
+        let _ = child.kill().await;
         Ok(None)
     }
 }
@@ -267,7 +292,6 @@ fn system_ui_font() -> iced::Font {
 }
 
 fn events() -> Subscription<Msg> {
-    use keyboard::{Key, key::Named};
     iced::event::listen_with(|event, _, id|
             {
                 let a =
@@ -291,14 +315,8 @@ fn events() -> Subscription<Msg> {
                                 _ => return None,
                             },
                         Event::Keyboard(keyboard::Event::KeyPressed {
-                            key, modifiers, repeat: false, .. }) =>
-                            match key.as_ref() {
-                                Key::Named(Named::Escape) => Close,
-                                Key::Named(Named::Space) => Compare,
-                                Key::Character("c" | "C") if modifiers.control() =>
-                                    CopySelection,
-                                _ => return None,
-                            },
+                            key, physical_key, modifiers, repeat: false, .. }) =>
+                            return Some(Msg::Key(id, key, physical_key, modifiers)),
                         _ => return None,
                     };
                 Some(Msg::Do(id, a))
@@ -429,7 +447,10 @@ impl App {
                     }
                 }
             }
-            Msg::Command(Quit) => return iced::exit(),
+            Msg::Command(Quit) => {
+                release_selector();
+                return iced::exit()
+            }
             Msg::Command(c @ (CaptureTranslate | CaptureOcr)) => {
                 if !self.capturing &&
                         !self.windows.values().any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some())) {
@@ -470,17 +491,24 @@ impl App {
             }
             Msg::Settings(id,event) => {
                 if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
+                    let was_rec = s.is_recording_hotkey();
                     let task = s.update(event,&mut self.cfg,AppConfig::default_path());
+                    let now_rec = s.is_recording_hotkey();
                     let cleared = std::mem::take(&mut s.cleared);
-                    if std::mem::take(&mut s.hotkeys_changed) {
-                        #[cfg(windows)]
-                        if let Some(hm) = &mut self.hotkeys {
+                    let changed = std::mem::take(&mut s.hotkeys_changed);
+                    #[cfg(windows)]
+                    if let Some(hm) = &mut self.hotkeys {
+                        if !was_rec && now_rec {
+                            hm.pause();
+                        } else if (was_rec && !now_rec) || changed {
                             let errs = hm.reload(&self.cfg.hotkeys);
                             if !errs.is_empty() {
                                 s.set_status(format!("部分快捷键注册失败：{}", errs.join("；")));
                             }
                         }
                     }
+                    #[cfg(not(windows))]
+                    let _ = (was_rec, now_rec, changed);
                     if cleared {
                         for w in self.windows.values_mut() {
                             if let WindowKind::Popup(p) = w { p.clear_history() }
@@ -489,6 +517,36 @@ impl App {
                     return task.map(move |e| Msg::Settings(id,e))
                 }
             }
+            Msg::Key(id, key, physical, modifiers) => {
+                if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id)
+                    && s.is_recording_hotkey()
+                {
+                    s.record_hotkey(physical, modifiers, &mut self.cfg, AppConfig::default_path());
+                    let done = !s.is_recording_hotkey();
+                    let changed = std::mem::take(&mut s.hotkeys_changed);
+                    #[cfg(windows)]
+                    if (done || changed)
+                        && let Some(hm) = &mut self.hotkeys
+                    {
+                        let errs = hm.reload(&self.cfg.hotkeys);
+                        if !errs.is_empty() {
+                            s.set_status(format!("部分快捷键注册失败：{}", errs.join("；")));
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    let _ = (done, changed);
+                    return Task::none();
+                }
+                use keyboard::{Key, key::Named};
+                let a = match key.as_ref() {
+                    Key::Named(Named::Escape) => Close,
+                    Key::Named(Named::Space) => Compare,
+                    Key::Character("c" | "C") if modifiers.control() => CopySelection,
+                    _ => return Task::none(),
+                };
+                return self.update(Msg::Do(id, a));
+            }
+            Msg::OverlayReady => release_selector(),
             Msg::Captured(ocr, result) => {
                 self.capturing = false;
                 match result {
@@ -519,7 +577,13 @@ impl App {
                             move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
                         );
                         let open = open.then(|id| {
-                            window::scale_factor(id).map(move |f| Msg::Rescaled(id, f))
+                            Task::batch([
+                                window::scale_factor(id).map(move |f| Msg::Rescaled(id, f)),
+                                Task::perform(
+                                    tokio::time::sleep(std::time::Duration::from_millis(120)),
+                                    |()| Msg::OverlayReady,
+                                ),
+                            ])
                         });
                         return Task::batch([open, task])
                     }
@@ -530,7 +594,17 @@ impl App {
                     return p.set_scale_factor(factor);
                 }
             }
-            Msg::Closed(id) => { self.windows.remove(&id); }
+            Msg::Closed(id) => {
+                if let Some(WindowKind::Settings(s)) = self.windows.remove(&id)
+                    && s.is_recording_hotkey()
+                {
+                    #[cfg(windows)]
+                    if let Some(hm) = &mut self.hotkeys {
+                        let _ = hm.reload(&self.cfg.hotkeys);
+                    }
+                }
+                release_selector();
+            }
             Msg::Ocr(id, event) => {
                 match event {
                     ocr_popup::Event::Edit(action) => {
@@ -615,7 +689,15 @@ impl App {
                 }
             }
             Msg::Do(id, Close) => {
-                self.windows.remove(&id);
+                if let Some(WindowKind::Settings(s)) = self.windows.remove(&id)
+                    && s.is_recording_hotkey()
+                {
+                    #[cfg(windows)]
+                    if let Some(hm) = &mut self.hotkeys {
+                        let _ = hm.reload(&self.cfg.hotkeys);
+                    }
+                }
+                release_selector();
                 return window::close(id)
             }
             Msg::Do(id, a) => {

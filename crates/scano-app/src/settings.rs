@@ -18,7 +18,7 @@ const PAGES: [&str; 7] =
 const PAGE_SUBTITLES: [&str; 7] = [
     "管理启动行为、历史记录上限与配置导入导出",
     #[cfg(windows)]
-    "配置全局快捷键（如 Alt+Q、Ctrl+Shift+A），保存后立即生效",
+    "点击快捷键框并直接按下组合键即可录制，松手即生效",
     #[cfg(not(windows))]
     "配置桌面快捷键与 Wayland 截屏及 Portal 权限",
     "管理截图翻译默认源、回落顺序与浮窗并排源",
@@ -71,9 +71,9 @@ pub enum Event {
     #[allow(dead_code)]
     AuthorizeScreenshot,
     #[allow(dead_code)]
-    HotkeyInput(usize, String),
+    StartRecordHotkey(usize),
     #[allow(dead_code)]
-    SaveHotkeys,
+    ClearHotkey(usize),
     #[allow(dead_code)]
     ResetHotkeys,
     Search(String),
@@ -119,9 +119,7 @@ pub struct SettingsState {
     query: String,
     pub cleared: bool,
     pub hotkeys_changed: bool,
-    hk_capture: String,
-    hk_ocr: String,
-    hk_popup: String,
+    recording_hotkey: Option<usize>,
     local_ocr: scano_ocr::LocalOcrStatus,
     local_llm: scano_translate::LocalLlmEnv,
     downloading_ocr: bool,
@@ -177,6 +175,118 @@ impl std::fmt::Display for ProviderOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(provider_label(&self.0))
     }
+}
+
+fn is_modifier_code(code: iced::keyboard::key::Code) -> bool {
+    use iced::keyboard::key::Code;
+    matches!(
+        code,
+        Code::ControlLeft
+            | Code::ControlRight
+            | Code::AltLeft
+            | Code::AltRight
+            | Code::ShiftLeft
+            | Code::ShiftRight
+            | Code::SuperLeft
+            | Code::SuperRight
+            | Code::Meta
+    )
+}
+
+fn format_recorded_hotkey(
+    code: iced::keyboard::key::Code,
+    mods: iced::keyboard::Modifiers,
+) -> Option<String> {
+    use iced::keyboard::key::Code;
+    let (name, allow_bare) = match code {
+        Code::KeyA => ("A", false),
+        Code::KeyB => ("B", false),
+        Code::KeyC => ("C", false),
+        Code::KeyD => ("D", false),
+        Code::KeyE => ("E", false),
+        Code::KeyF => ("F", false),
+        Code::KeyG => ("G", false),
+        Code::KeyH => ("H", false),
+        Code::KeyI => ("I", false),
+        Code::KeyJ => ("J", false),
+        Code::KeyK => ("K", false),
+        Code::KeyL => ("L", false),
+        Code::KeyM => ("M", false),
+        Code::KeyN => ("N", false),
+        Code::KeyO => ("O", false),
+        Code::KeyP => ("P", false),
+        Code::KeyQ => ("Q", false),
+        Code::KeyR => ("R", false),
+        Code::KeyS => ("S", false),
+        Code::KeyT => ("T", false),
+        Code::KeyU => ("U", false),
+        Code::KeyV => ("V", false),
+        Code::KeyW => ("W", false),
+        Code::KeyX => ("X", false),
+        Code::KeyY => ("Y", false),
+        Code::KeyZ => ("Z", false),
+        Code::Digit0 => ("0", false),
+        Code::Digit1 => ("1", false),
+        Code::Digit2 => ("2", false),
+        Code::Digit3 => ("3", false),
+        Code::Digit4 => ("4", false),
+        Code::Digit5 => ("5", false),
+        Code::Digit6 => ("6", false),
+        Code::Digit7 => ("7", false),
+        Code::Digit8 => ("8", false),
+        Code::Digit9 => ("9", false),
+        Code::F1 => ("F1", true),
+        Code::F2 => ("F2", true),
+        Code::F3 => ("F3", true),
+        Code::F4 => ("F4", true),
+        Code::F5 => ("F5", true),
+        Code::F6 => ("F6", true),
+        Code::F7 => ("F7", true),
+        Code::F8 => ("F8", true),
+        Code::F9 => ("F9", true),
+        Code::F10 => ("F10", true),
+        Code::F11 => ("F11", true),
+        Code::F12 => ("F12", true),
+        Code::PrintScreen => ("PrintScreen", true),
+        Code::Space => ("Space", false),
+        Code::Tab => ("Tab", false),
+        Code::Enter => ("Enter", false),
+        Code::Backquote => ("`", false),
+        Code::Minus => ("-", false),
+        Code::Equal => ("=", false),
+        Code::BracketLeft => ("[", false),
+        Code::BracketRight => ("]", false),
+        Code::Backslash => ("\\", false),
+        Code::Semicolon => (";", false),
+        Code::Quote => ("'", false),
+        Code::Comma => (",", false),
+        Code::Period => (".", false),
+        Code::Slash => ("/", false),
+        Code::Insert => ("Insert", true),
+        Code::Home => ("Home", false),
+        Code::End => ("End", false),
+        Code::PageUp => ("PageUp", false),
+        Code::PageDown => ("PageDown", false),
+        _ => return None,
+    };
+    let mut parts = Vec::with_capacity(5);
+    if mods.control() {
+        parts.push("Ctrl");
+    }
+    if mods.alt() {
+        parts.push("Alt");
+    }
+    if mods.shift() {
+        parts.push("Shift");
+    }
+    if mods.logo() {
+        parts.push("Win");
+    }
+    if parts.is_empty() && !allow_bare {
+        return None;
+    }
+    parts.push(name);
+    Some(parts.join("+"))
 }
 
 fn optional(s: &str) -> Option<String> {
@@ -277,9 +387,7 @@ impl SettingsState {
             query: String::new(),
             cleared: false,
             hotkeys_changed: false,
-            hk_capture: cfg.hotkeys.capture_translate.clone(),
-            hk_ocr: cfg.hotkeys.capture_ocr.clone(),
-            hk_popup: cfg.hotkeys.text_popup.clone(),
+            recording_hotkey: None,
             local_ocr: scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()),
             local_llm: scano_translate::inspect_local_llm(&scano_translate::default_llm_models_dir()),
             downloading_ocr: false,
@@ -320,6 +428,7 @@ impl SettingsState {
         match event {
             Page(i) => {
                 self.page = i;
+                self.recording_hotkey = None;
                 self.reset();
                 self.status.clear();
                 if i == 4 {
@@ -387,9 +496,7 @@ impl SettingsState {
                                 false).map_err(|_|
                                 "导入失败，请检查 TOML 格式和系统密钥环")?;
                 self.limit = c.general.history_limit.to_string();
-                self.hk_capture = c.hotkeys.capture_translate.clone();
-                self.hk_ocr = c.hotkeys.capture_ocr.clone();
-                self.hk_popup = c.hotkeys.text_popup.clone();
+                self.recording_hotkey = None;
                 self.hotkeys_changed = true;
                 save = true
             }
@@ -415,23 +522,31 @@ impl SettingsState {
                     }
                 }, Status));
             }
-            HotkeyInput(idx, val) => match idx {
-                0 => self.hk_capture = val,
-                1 => self.hk_ocr = val,
-                _ => self.hk_popup = val,
-            },
-            SaveHotkeys => {
-                c.hotkeys.capture_translate = self.hk_capture.trim().to_string();
-                c.hotkeys.capture_ocr = self.hk_ocr.trim().to_string();
-                c.hotkeys.text_popup = self.hk_popup.trim().to_string();
+            StartRecordHotkey(idx) => {
+                self.recording_hotkey = if self.recording_hotkey == Some(idx) {
+                    None
+                } else {
+                    Some(idx)
+                };
+                if self.recording_hotkey.is_some() {
+                    self.status = "请直接按下要绑定的组合键（Esc 取消，Backspace 清除）".into();
+                } else {
+                    self.status = "已取消录制".into();
+                }
+            }
+            ClearHotkey(idx) => {
+                self.recording_hotkey = None;
+                match idx {
+                    0 => c.hotkeys.capture_translate.clear(),
+                    1 => c.hotkeys.capture_ocr.clear(),
+                    _ => c.hotkeys.text_popup.clear(),
+                }
                 self.hotkeys_changed = true;
                 save = true;
             }
             ResetHotkeys => {
+                self.recording_hotkey = None;
                 c.hotkeys = HotkeyConfig::default();
-                self.hk_capture = c.hotkeys.capture_translate.clone();
-                self.hk_ocr = c.hotkeys.capture_ocr.clone();
-                self.hk_popup = c.hotkeys.text_popup.clone();
                 self.hotkeys_changed = true;
                 save = true;
             }
@@ -651,6 +766,68 @@ impl SettingsState {
     pub fn set_status(&mut self, msg: String) {
         self.status = msg;
     }
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.recording_hotkey.is_some()
+    }
+    pub fn record_hotkey(
+        &mut self,
+        physical: iced::keyboard::key::Physical,
+        mods: iced::keyboard::Modifiers,
+        cfg: &mut Arc<AppConfig>,
+        path: io::Result<PathBuf>,
+    ) {
+        use iced::keyboard::key::{Code, Physical};
+        let Some(idx) = self.recording_hotkey else {
+            return;
+        };
+        let Physical::Code(code) = physical else {
+            return;
+        };
+        match code {
+            Code::Escape => {
+                self.recording_hotkey = None;
+                self.status = "已取消快捷键录制".into();
+                return;
+            }
+            Code::Backspace | Code::Delete if mods.is_empty() => {
+                let _ = self.update(ClearHotkey(idx), cfg, path);
+                return;
+            }
+            _ => {}
+        }
+        let Some(formatted) = format_recorded_hotkey(code, mods) else {
+            if !is_modifier_code(code) {
+                self.status = "请搭配 Ctrl / Alt / Shift / Win 组合键，或直接使用 F1–F12".into();
+            }
+            return;
+        };
+        self.recording_hotkey = None;
+        let mut c = (**cfg).clone();
+        let label = match idx {
+            0 => {
+                c.hotkeys.capture_translate = formatted.clone();
+                "截图翻译"
+            }
+            1 => {
+                c.hotkeys.capture_ocr = formatted.clone();
+                "截图 OCR"
+            }
+            _ => {
+                c.hotkeys.text_popup = formatted.clone();
+                "文本浮窗"
+            }
+        };
+        match path.and_then(|p| c.save(p)) {
+            Ok(()) => {
+                *cfg = Arc::new(c);
+                self.hotkeys_changed = true;
+                self.status = format!("已将「{label}」快捷键设为 {formatted}");
+            }
+            Err(e) => {
+                self.status = format!("保存快捷键失败：{e}");
+            }
+        }
+    }
     pub fn view<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
         let card_wrap = |content: Element<'a, Event>| {
             container(content)
@@ -802,51 +979,75 @@ impl SettingsState {
                     text("全局快捷键")
                         .size(15)
                         .color(theme::TEXT_PRIMARY),
-                    text("支持 Ctrl、Alt、Shift、Win 组合键及字母、数字、F1–F12；留空表示禁用")
+                    text("点击快捷键框后直接按下组合键即可自动保存；按 Esc 取消，按 Backspace 清除")
                         .size(12)
                         .color(theme::TEXT_MUTED),
                 ]
                 .spacing(12);
 
-                for (idx, (label, value, placeholder)) in [
-                    ("截图翻译", &self.hk_capture, "如 Alt+Q"),
-                    ("截图 OCR", &self.hk_ocr, "如 Alt+W"),
-                    ("文本浮窗", &self.hk_popup, "如 Alt+E"),
+                for (idx, (label, value)) in [
+                    ("截图翻译", c.hotkeys.capture_translate.as_str()),
+                    ("截图 OCR", c.hotkeys.capture_ocr.as_str()),
+                    ("文本浮窗", c.hotkeys.text_popup.as_str()),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    rows = rows.push(
-                        row![
-                            text(label).size(14).width(84).color(theme::TEXT_PRIMARY),
-                            text_input(placeholder, value)
-                                .size(13)
-                                .padding(Padding::from([7, 10]))
-                                .style(theme::input)
-                                .on_input(move |v| HotkeyInput(idx, v))
-                                .on_submit(SaveHotkeys),
-                        ]
-                        .spacing(10)
-                        .align_y(Center),
-                    );
+                    let recording = self.recording_hotkey == Some(idx);
+                    let display = if recording {
+                        "请按下组合键…（Esc 取消）"
+                    } else if value.is_empty() {
+                        "未设置（点击录制）"
+                    } else {
+                        value
+                    };
+                    let rec_btn = button(
+                        text(display)
+                            .size(13)
+                            .color(if recording {
+                                iced::Color::WHITE
+                            } else if value.is_empty() {
+                                theme::TEXT_MUTED
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }),
+                    )
+                    .width(240)
+                    .padding(Padding::from([8, 12]))
+                    .style(if recording {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(StartRecordHotkey(idx));
+
+                    let mut line = row![
+                        text(label).size(14).width(84).color(theme::TEXT_PRIMARY),
+                        rec_btn,
+                    ]
+                    .spacing(10)
+                    .align_y(Center);
+
+                    if !value.is_empty() {
+                        line = line.push(
+                            button(text("清除").size(12))
+                                .padding(Padding::from([6, 10]))
+                                .style(theme::btn_ghost)
+                                .on_press(ClearHotkey(idx)),
+                        );
+                    }
+                    rows = rows.push(line);
                 }
 
                 rows = rows.push(
-                    row![
-                        button(text("保存并生效").size(13))
-                            .padding(Padding::from([8, 16]))
-                            .style(theme::btn_primary)
-                            .on_press(SaveHotkeys),
-                        button(text("恢复默认").size(13))
-                            .padding(Padding::from([8, 14]))
-                            .style(theme::btn_secondary)
-                            .on_press(ResetHotkeys),
-                    ]
-                    .spacing(8),
+                    button(text("恢复默认").size(13))
+                        .padding(Padding::from([8, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press(ResetHotkeys),
                 );
 
                 rows = rows.push(
-                    text("提示：若与微信、QQ、系统快捷键等冲突，保存后会在底部提示失败项，换一个组合键即可。")
+                    text("提示：支持 Ctrl、Alt、Shift、Win 组合键及 F1–F12；录制期间会临时暂停现有快捷键，避免误触发。")
                         .size(12)
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -1535,6 +1736,19 @@ mod tests {
             self.0.insert(k.into(), v.into());
             Ok(())
         }
+    }
+
+    #[test]
+    fn formats_recorded_hotkeys() {
+        use iced::keyboard::{Modifiers, key::Code};
+        assert_eq!(format_recorded_hotkey(Code::KeyQ, Modifiers::ALT).as_deref(), Some("Alt+Q"));
+        assert_eq!(
+            format_recorded_hotkey(Code::KeyA, Modifiers::CTRL | Modifiers::SHIFT).as_deref(),
+            Some("Ctrl+Shift+A")
+        );
+        assert_eq!(format_recorded_hotkey(Code::F4, Modifiers::empty()).as_deref(), Some("F4"));
+        assert_eq!(format_recorded_hotkey(Code::KeyQ, Modifiers::empty()), None);
+        assert!(is_modifier_code(Code::AltLeft));
     }
 
     #[test]

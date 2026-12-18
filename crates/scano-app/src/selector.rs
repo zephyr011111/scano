@@ -1,6 +1,7 @@
 use softbuffer::{Context, Rect, Surface};
 use std::{
     error::Error,
+    io::{Read, Write},
     num::NonZeroU32,
     path::Path,
     sync::Arc,
@@ -8,7 +9,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     event::{ElementState, KeyEvent, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
     window::{CursorIcon, Fullscreen, Window, WindowId, WindowLevel},
 };
@@ -169,10 +170,11 @@ struct SelectorApp {
     dim: Vec<u32>,
     anchor: Option<(i32, i32)>,
     current: Option<(i32, i32)>,
+    frozen: Option<BoxRect>,
     history: [Option<BoxRect>; 2],
     needs_full: bool,
     shown: bool,
-    result: Option<[u32; 4]>,
+    proxy: EventLoopProxy<()>,
 }
 
 impl SelectorApp {
@@ -206,10 +208,11 @@ impl SelectorApp {
         if buf.len() != self.dim.len() {
             return;
         }
-        let curr = self
-            .anchor
-            .zip(self.current)
-            .and_then(|(a, b)| BoxRect::from_points(a, b, self.win_w, self.win_h));
+        let curr = self.frozen.or_else(|| {
+            self.anchor
+                .zip(self.current)
+                .and_then(|(a, b)| BoxRect::from_points(a, b, self.win_w, self.win_h))
+        });
         let age = buf.age();
         let full = self.needs_full || age == 0 || age > 2;
         if full {
@@ -259,7 +262,11 @@ impl SelectorApp {
     }
 }
 
-impl ApplicationHandler for SelectorApp {
+impl ApplicationHandler<()> for SelectorApp {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
+        event_loop.exit();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -314,7 +321,6 @@ impl ApplicationHandler for SelectorApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.result = None;
                 event_loop.exit();
             }
             WindowEvent::Resized(sz) => {
@@ -323,7 +329,7 @@ impl ApplicationHandler for SelectorApp {
                     w.request_redraw();
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::CursorMoved { position, .. } if self.frozen.is_none() => {
                 let pt = (position.x.round() as i32, position.y.round() as i32);
                 if self.current != Some(pt) {
                     self.current = Some(pt);
@@ -338,7 +344,7 @@ impl ApplicationHandler for SelectorApp {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => {
+            } if self.frozen.is_none() => {
                 if self.current.is_some() {
                     self.anchor = self.current;
                     if let Some(w) = &self.window {
@@ -350,13 +356,27 @@ impl ApplicationHandler for SelectorApp {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } => {
+            } if self.frozen.is_none() => {
                 if let (Some(a), Some(b)) = (self.anchor.take(), self.current) {
-                    if let Some(region) =
+                    if let Some([x, y, rw, rh]) =
                         map_region_to_image([a.0, a.1, b.0, b.1], (self.win_w, self.win_h), (self.img_w, self.img_h))
                     {
-                        self.result = Some(region);
-                        event_loop.exit();
+                        // Emit coordinates immediately and keep the dimmed overlay alive
+                        // until the parent closes stdin (after its own overlay is visible)
+                        // so the desktop does not flash between windows.
+                        println!("{x} {y} {rw} {rh}");
+                        let _ = std::io::stdout().flush();
+                        self.frozen = BoxRect::from_points(a, b, self.win_w, self.win_h);
+                        if let Some(w) = &self.window {
+                            w.set_cursor(CursorIcon::Default);
+                            w.request_redraw();
+                        }
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 1];
+                            let _ = std::io::stdin().read(&mut buf);
+                            let _ = proxy.send_event(());
+                        });
                     } else if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -367,7 +387,6 @@ impl ApplicationHandler for SelectorApp {
                 button: MouseButton::Right,
                 ..
             } => {
-                self.result = None;
                 event_loop.exit();
             }
             WindowEvent::KeyboardInput {
@@ -379,7 +398,6 @@ impl ApplicationHandler for SelectorApp {
                     },
                 ..
             } => {
-                self.result = None;
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.paint(),
@@ -388,7 +406,7 @@ impl ApplicationHandler for SelectorApp {
     }
 }
 
-pub fn run(path: &Path, img_w: u32, img_h: u32) -> Result<Option<[u32; 4]>, Box<dyn Error>> {
+pub fn run(path: &Path, img_w: u32, img_h: u32) -> Result<(), Box<dyn Error>> {
     let expected = (img_w as usize)
         .checked_mul(img_h as usize)
         .and_then(|n| n.checked_mul(4))
@@ -397,8 +415,9 @@ pub fn run(path: &Path, img_w: u32, img_h: u32) -> Result<Option<[u32; 4]>, Box<
     if rgba.len() != expected {
         return Err("raw rgba length mismatch".into());
     }
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::<()>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
     let mut app = SelectorApp {
         rgba,
         img_w,
@@ -412,13 +431,14 @@ pub fn run(path: &Path, img_w: u32, img_h: u32) -> Result<Option<[u32; 4]>, Box<
         dim: Vec::new(),
         anchor: None,
         current: None,
+        frozen: None,
         history: [None, None],
         needs_full: true,
         shown: !cfg!(windows),
-        result: None,
+        proxy,
     };
     event_loop.run_app(&mut app)?;
-    Ok(app.result)
+    Ok(())
 }
 
 #[cfg(test)]
