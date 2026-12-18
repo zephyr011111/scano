@@ -63,6 +63,7 @@ fn crop(a: Point, b: Point, size: Size) -> Option<[u32; 4]> {
     Some([x, y, w, h])
 }
 
+#[derive(Clone)]
 pub struct Sheet {
     pub doc: Box<Document>,
     original: Handle,
@@ -196,6 +197,29 @@ impl Pane {
             ocr,
             zoom: 1.,
             scale_factor: 1.,
+        }
+    }
+    pub fn empty_pinned(
+        region: [u32; 4],
+        sheet: Option<Sheet>,
+        index: usize,
+        ocr: bool,
+        scale_factor: f32,
+    ) -> Self {
+        Self {
+            id: window::Id::unique(),
+            screen: None,
+            dimmed: None,
+            size: Size::new(region[2] as _, region[3] as _),
+            region: Some([0, 0, region[2], region[3]]),
+            anchor: None,
+            sheet,
+            loading: false,
+            error: None,
+            index,
+            ocr,
+            zoom: 1.,
+            scale_factor,
         }
     }
     pub fn pointer(&mut self, action: Action) -> bool {
@@ -368,6 +392,21 @@ impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
         limits: &layout::Limits,
     ) -> layout::Node {
         layout::atomic(limits, Fill, Fill)
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if self.0.sheet.is_none() && !self.0.loading && cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Crosshair
+        } else {
+            mouse::Interaction::default()
+        }
     }
 
     fn update(

@@ -147,7 +147,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => "Scano".into(),
         })
         .theme(|app: &App, id: window::Id| match app.windows.get(&id) {
-            Some(WindowKind::Pane(_)) => theme::pin_theme(),
+            Some(WindowKind::Pane(p)) if p.screen.is_none() => theme::pin_theme(),
+            Some(WindowKind::Pane(_)) => theme::overlay_theme(),
             _ => theme::app_theme(),
         })
         .subscription(|_| events())
@@ -179,7 +180,7 @@ enum Action {
 enum Msg {
     Settings(window::Id, settings::Event),
     Command(IpcCommand),
-    Captured(bool, Result<Option<(Arc<RgbaImage>, [u32; 4])>, String>),
+    Captured(bool, Result<Option<(Arc<RgbaImage>, Option<[u32; 4]>)>, String>),
     Done(window::Id, Result<Output, String>),
     Do(window::Id, Action),
     Popup(window::Id, popup::Event),
@@ -199,7 +200,7 @@ fn release_selector() {
     }
 }
 
-async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, [u32; 4])>, String> {
+async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, Option<[u32; 4]>)>, String> {
     let screen = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
         capture_screen(),
@@ -210,8 +211,17 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, [u32; 4])>, Stri
         Ok(Err(e)) => return Err(e.to_string()),
         Err(_) => return Err("截屏超时".into()),
     };
-    let (w, h) = (screen.width, screen.height);
     let img = Arc::new(screen.image);
+    // On Windows, keep selection, loading, and translated overlay inside one
+    // single wgpu window (like Snipaste/Flameshot) to avoid DWM borderless
+    // fullscreen handoff flicker and temp-file RGBA round-trips.
+    #[cfg(windows)]
+    {
+        return Ok(Some((img, None)));
+    }
+    #[cfg(not(windows))]
+    {
+    let (w, h) = (screen.width, screen.height);
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = {
@@ -263,11 +273,12 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, [u32; 4])>, Stri
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        Ok(Some((img, [nums[0], nums[1], nums[2], nums[3]])))
+        Ok(Some((img, Some([nums[0], nums[1], nums[2], nums[3]]))))
     } else {
         drop(stdin);
         let _ = child.kill().await;
         Ok(None)
+    }
     }
 }
 
@@ -562,7 +573,7 @@ impl App {
                                     },
                                     fullscreen: true,
                                     decorations: false,
-                                    transparent: true,
+                                    transparent: false,
                                     level: window::Level::AlwaysOnTop,
                                     ..Default::default()
                                 });
@@ -570,13 +581,17 @@ impl App {
                             self.cfg.translate_profiles.iter().position(|p|
                                         p.id == self.cfg.screenshot_default_id).unwrap_or(0);
                         let mut pane = Pane::new(id, img.clone(), ocr, index);
-                        pane.region = Some(region);
-                        pane.loading = true;
+                        let task = if let Some(region) = region {
+                            pane.region = Some(region);
+                            pane.loading = true;
+                            Task::perform(
+                                pipeline::process(img, region, ocr, self.cfg.clone(), index),
+                                move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
+                            )
+                        } else {
+                            Task::none()
+                        };
                         self.windows.insert(id, WindowKind::Pane(pane));
-                        let task = Task::perform(
-                            pipeline::process(img, region, ocr, self.cfg.clone(), index),
-                            move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
-                        );
                         let open = open.then(|id| {
                             Task::batch([
                                 window::scale_factor(id).map(move |f| Msg::Rescaled(id, f)),
@@ -748,14 +763,17 @@ impl App {
                                 return Task::batch([window::close(id), self.popup(source)])
                             }
                             Pin if !pinned => {
-                                let WindowKind::Pane(mut pane) = self.windows.remove(&id).unwrap() else { unreachable!() };
-                                let open = pane.pin();
-                                let pid = pane.id;
-                                self.windows.insert(pid, WindowKind::Pane(pane));
-                                let query_scale = open.chain(
+                                let (pinned_pane, open) = p.clone_for_pin();
+                                let pid = pinned_pane.id;
+                                self.windows.insert(pid, WindowKind::Pane(pinned_pane));
+                                let query_scale = open.chain(Task::batch([
                                     window::scale_factor(pid).map(move |f| Msg::Rescaled(pid, f)),
-                                );
-                                return Task::batch([query_scale, window::close(id)])
+                                    Task::perform(
+                                        tokio::time::sleep(std::time::Duration::from_millis(120)),
+                                        move |()| Msg::Do(id, Close),
+                                    ),
+                                ]));
+                                return query_scale
                             }
                             Switch if !pinned && !self.cfg.translate_profiles.is_empty()
                                 => {

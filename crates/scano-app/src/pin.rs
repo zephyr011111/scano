@@ -104,36 +104,34 @@ impl Pane {
             Task::none()
         }
     }
-    pub fn pin(&mut self) -> Task<Msg> {
-        let [x, y, w, h] = self.region.unwrap();
-        self.screen = None;
-        self.dimmed = None;
-        self.size = Size::new(w as _, h as _);
-        self.region = Some([0, 0, w, h]);
-        let sf = self.scale_factor.max(0.5);
-        let win = self.window_size();
-        let (id, open) =
-            window::open(window::Settings {
-                    #[cfg(target_os = "linux")]
-                    platform_specific: window::settings::PlatformSpecific {
-                        application_id: "scano".into(),
-                        ..Default::default()
-                    },
-                    decorations: false,
-                    transparent: true,
-                    resizable: true,
-                    level: window::Level::AlwaysOnTop,
-                    size: win,
-                    min_size: Some(win),
-                    max_size: Some(win),
-                    position: window::Position::Specific(Point::new(
-                        (x as f32 / sf).round(),
-                        (y as f32 / sf - BAR).round().max(0.),
-                    )),
-                    ..Default::default()
-                });
-        self.id = id;
-        open.discard()
+    pub fn clone_for_pin(&self) -> (Self, Task<Msg>) {
+        let region = self.region.unwrap();
+        let mut pinned =
+            Self::empty_pinned(region, self.sheet.clone(), self.index, self.ocr, self.scale_factor);
+        let [x, y, _, _] = region;
+        let sf = pinned.scale_factor.max(0.5);
+        let win = pinned.window_size();
+        let (id, open) = window::open(window::Settings {
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "scano".into(),
+                ..Default::default()
+            },
+            decorations: false,
+            transparent: true,
+            resizable: true,
+            level: window::Level::AlwaysOnTop,
+            size: win,
+            min_size: Some(win),
+            max_size: Some(win),
+            position: window::Position::Specific(Point::new(
+                (x as f32 / sf).round(),
+                (y as f32 / sf - BAR).round().max(0.),
+            )),
+            ..Default::default()
+        });
+        pinned.id = id;
+        (pinned, open.discard())
     }
     pub fn zoom(&mut self, delta: f32) -> Task<Msg> {
         let prev = self.window_size();

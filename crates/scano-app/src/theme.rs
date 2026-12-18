@@ -99,6 +99,20 @@ pub fn pin_theme() -> Theme {
     )
 }
 
+pub fn overlay_theme() -> Theme {
+    Theme::custom(
+        "ScanoOverlay",
+        Palette {
+            background: FLOAT_BG,
+            text: FLOAT_TEXT,
+            primary: ACCENT,
+            success: SUCCESS,
+            warning: WARN,
+            danger: DANGER,
+        },
+    )
+}
+
 // ── Container styles ────────────────────────────────────────────────────────
 pub fn canvas(_: &Theme) -> container::Style {
     container::Style {
