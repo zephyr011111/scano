@@ -153,8 +153,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 theme::pin_theme()
             }
             Some(WindowKind::Pane(_)) => theme::overlay_theme(),
-            #[cfg(not(windows))]
-            Some(WindowKind::Settings(_) | WindowKind::Popup(_) | WindowKind::Ocr(_)) => {
+            Some(WindowKind::Settings(_) | WindowKind::Popup(_) | WindowKind::Ocr(_))
+                if theme::uses_custom_window_chrome() =>
+            {
                 theme::pin_theme()
             }
             _ => theme::app_theme(),
@@ -797,7 +798,7 @@ impl App {
                     min_size: Some(iced::Size::new(680., 460.)),
                     position: window::Position::Centered,
                     decorations: false,
-                    transparent: cfg!(not(windows)),
+                    transparent: theme::uses_custom_window_chrome(),
                     ..Default::default()
                 });
                 self.windows.insert(id,WindowKind::Settings(settings::SettingsState::new(&self.cfg)));
@@ -1346,7 +1347,7 @@ impl App {
                             min_size: Some(iced::Size::new(380., 260.)),
                             position: window::Position::Centered,
                             decorations: false,
-                            transparent: cfg!(not(windows)),
+                            transparent: theme::uses_custom_window_chrome(),
                             level: window::Level::AlwaysOnTop,
                             ..Default::default()
                         });

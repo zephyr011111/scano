@@ -7,8 +7,9 @@
 #![allow(dead_code)]
 
 use iced::{
-    Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector, border, font,
-    gradient, overlay::menu,
+    Background, Border, Color, Element, Fill, Font, Gradient, Radians, Shadow, Theme, Vector,
+    border, font, gradient,
+    overlay::menu,
     theme::Palette,
     widget::{
         button, checkbox as cb, container, pick_list as pl, rule,
@@ -227,12 +228,37 @@ impl Tide {
     }
 }
 
+/// Whether frameless app windows should draw their own rounded border (and shadow on Win10)
+/// inside a transparent surface instead of relying on Windows 11 DWM rounded frames.
+pub fn uses_custom_window_chrome() -> bool {
+    #[cfg(windows)]
+    {
+        !scano_win::is_windows_11()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Whether the current OS needs outer transparent padding for a software drop shadow (Windows 10).
+pub fn uses_win10_shadow_pad() -> bool {
+    cfg!(windows) && uses_custom_window_chrome()
+}
+
 /// Soft vertical gradient rising from the bottom edge into transparent ivory paper,
 /// matching the frameless window's bottom rounded corners.
 pub fn tide_layer(tide: Tide) -> impl Fn(&Theme) -> container::Style {
     let (crest, deep) = tide.pair();
     let mid = Color { a: 0.72, ..crest };
     let soft = Color { a: 0.28, ..crest };
+    let bottom_r = if uses_win10_shadow_pad() {
+        11.0
+    } else if uses_custom_window_chrome() {
+        13.0
+    } else {
+        0.0
+    };
     move |_| container::Style {
         background: Some(Background::Gradient(Gradient::Linear(
             gradient::Linear::new(Radians(0.0))
@@ -247,8 +273,8 @@ pub fn tide_layer(tide: Tide) -> impl Fn(&Theme) -> container::Style {
             radius: border::Radius {
                 top_left: 0.0,
                 top_right: 0.0,
-                bottom_right: if cfg!(windows) { 0.0 } else { 13.0 },
-                bottom_left: if cfg!(windows) { 0.0 } else { 13.0 },
+                bottom_right: bottom_r,
+                bottom_left: bottom_r,
             },
         },
         ..Default::default()
@@ -274,26 +300,57 @@ pub fn tide_sliver(tide: Tide) -> impl Fn(&Theme) -> container::Style {
 }
 
 // ── Container Styles ────────────────────────────────────────────────────────
-/// Frameless rounded ivory window shell with a crisp 1px warm hairline border.
+/// Frameless rounded ivory window shell with a crisp 1px warm hairline border
+/// (and a soft drop shadow on Windows 10 where DWM does not draw rounded shadows).
 pub fn window_frame(_: &Theme) -> container::Style {
+    let custom = uses_custom_window_chrome();
+    let win10 = uses_win10_shadow_pad();
     container::Style {
         text_color: Some(INK),
         background: Some(Background::Color(PAPER)),
         border: Border {
-            color: if cfg!(windows) {
-                Color::TRANSPARENT
-            } else {
+            color: if custom {
                 BORDER_STRONG
-            },
-            width: if cfg!(windows) { 0.0 } else { 1.0 },
-            radius: if cfg!(windows) {
-                0.0.into()
             } else {
+                Color::TRANSPARENT
+            },
+            width: if custom { 1.0 } else { 0.0 },
+            radius: if win10 {
+                12.0.into()
+            } else if custom {
                 14.0.into()
+            } else {
+                0.0.into()
             },
         },
-        shadow: SHADOW_NONE,
+        shadow: if win10 {
+            Shadow {
+                color: rgba(20, 18, 15, 0.22),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 12.0,
+            }
+        } else {
+            SHADOW_NONE
+        },
         snap: true,
+    }
+}
+
+/// Wraps a frameless window root with the platform-appropriate chrome shell:
+/// - Win11: flush opaque frame (DWM provides native rounded corners, border & shadow).
+/// - Win10: 12px transparent outer gutter + rounded ivory card with 1px border & soft shadow.
+/// - Linux: 1px inset rounded ivory frame with hairline border.
+pub fn wrap_window_frame<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    let inner = container(content)
+        .width(Fill)
+        .height(Fill)
+        .padding(if uses_custom_window_chrome() { 1 } else { 0 })
+        .style(window_frame);
+
+    if uses_win10_shadow_pad() {
+        container(inner).width(Fill).height(Fill).padding(12).into()
+    } else {
+        inner.into()
     }
 }
 

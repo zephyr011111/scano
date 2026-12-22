@@ -1921,15 +1921,10 @@ impl SettingsState {
         .height(Fill)
         .align_y(iced::Alignment::End);
 
-        container(iced::widget::stack![
+        theme::wrap_window_frame(iced::widget::stack![
             sand_tide,
             row![sidebar, v_divider, main_pane].width(Fill).height(Fill),
         ])
-        .width(Fill)
-        .height(Fill)
-        .padding(if cfg!(windows) { 0 } else { 1 })
-        .style(theme::window_frame)
-        .into()
     }
 }
 

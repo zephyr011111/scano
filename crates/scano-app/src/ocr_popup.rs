@@ -214,11 +214,6 @@ impl OcrState {
             .align_x(Center)
             .align_y(Alignment::End);
 
-        container(stack![tide_bg, content, dock])
-            .width(Fill)
-            .height(Fill)
-            .padding(if cfg!(windows) { 0 } else { 1 })
-            .style(theme::window_frame)
-            .into()
+        theme::wrap_window_frame(stack![tide_bg, content, dock])
     }
 }

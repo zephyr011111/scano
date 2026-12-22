@@ -270,7 +270,7 @@ impl Geometry {
             min_size: Some(Size::new(620., 420.)),
             position: self.position.map_or(window::Position::Centered, window::Position::Specific),
             decorations: false,
-            transparent: cfg!(not(windows)),
+            transparent: theme::uses_custom_window_chrome(),
             level: window::Level::Normal,
             ..Default::default()
         }
@@ -1074,12 +1074,7 @@ impl PopupState {
             .align_x(Center)
             .align_y(Alignment::End);
 
-            return container(stack![tide_bg, content, pill])
-                .width(Fill)
-                .height(Fill)
-                .padding(if cfg!(windows) { 0 } else { 1 })
-                .style(theme::window_frame)
-                .into();
+            return theme::wrap_window_frame(stack![tide_bg, content, pill]);
         }
 
         // ── Main Translator Surface (Ivory Tide + Desktop Dual-Pane) ────────
@@ -1753,12 +1748,7 @@ impl PopupState {
         .align_x(Center)
         .align_y(Alignment::End);
 
-        container(stack![tide_bg, content, bottom_dock])
-            .width(Fill)
-            .height(Fill)
-            .padding(if cfg!(windows) { 0 } else { 1 })
-            .style(theme::window_frame)
-            .into()
+        theme::wrap_window_frame(stack![tide_bg, content, bottom_dock])
     }
 }
 
