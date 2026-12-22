@@ -689,7 +689,7 @@ impl PopupState {
             return container(stack![tide_bg, content, pill])
                 .width(Fill)
                 .height(Fill)
-                .padding(1)
+                .padding(if cfg!(windows) { 0 } else { 1 })
                 .style(theme::window_frame)
                 .into();
         }
@@ -1315,7 +1315,7 @@ impl PopupState {
         container(stack![tide_bg, content, bottom_dock])
             .width(Fill)
             .height(Fill)
-            .padding(1)
+            .padding(if cfg!(windows) { 0 } else { 1 })
             .style(theme::window_frame)
             .into()
     }
@@ -1359,7 +1359,7 @@ mod tests {
         assert_eq!(p.editor.text(),"你好");
         assert_eq!(p.target.as_deref(),Some("en"));
         assert!(p.dict.is_none());
-        assert_eq!(p.cards.len(),2);
+        assert_eq!(p.cards.len(),3);
         assert!(matches!(p.cards[0].status,Status::Loading));
     }
     #[test]
@@ -1396,7 +1396,7 @@ mod tests {
         let (&popup_id,WindowKind::Popup(p)) = app.windows.iter().next().unwrap() else { panic!() };
         assert!(p.pinned);
         assert_eq!(p.editor.text(),"first\nsecond");
-        assert_eq!(p.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),["bing","google"]);
+        assert_eq!(p.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),["volcengine","bing","google"]);
         assert!(p.cards.iter().all(|c| matches!(c.status,Status::Loading)));
         let _ = app.update(Msg::Popup(popup_id,Event::Blur));
         assert!(app.windows.contains_key(&popup_id));

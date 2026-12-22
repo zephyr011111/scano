@@ -4,8 +4,11 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 
 const HOME: &str = "https://cn.bing.com/translator";
-const ENDPOINT: &str = "https://cn.bing.com/ttranslatev3";
+const EDGE_ENDPOINT: &str = "https://edge.microsoft.com/translate/translatetext";
 const TTS_ENDPOINT: &str = "https://cn.bing.com/tfettts";
+const EDGE_MAJOR: &str = "151";
+const EDGE_VERSION: &str = "151.0.4129.59";
+const EDGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0";
 const INVALID: TranslateError = TranslateError::Invalid("Bing");
 
 pub struct BingFreeTranslator {
@@ -191,31 +194,58 @@ impl BingFreeTranslator {
         Ok((s.ig.clone(), format!("{}.{}", s.iid, s.counter), s.key.clone(), s.token.clone()))
     }
 
-    async fn fetch(&self,r: &TranslateRequest,text: &str)
-        -> Result<(String,Option<String>),TranslateError> {
-        for _ in 0..2 {
-            let (ig, iid, key, token) = self.ticket().await?;
-            let reply = self.http.post(ENDPOINT)
-                .header("Referer",HOME)
-                .query(&[("isVertical","1"),("IG",ig.as_str()),("IID",iid.as_str())])
-                .form(&[("fromLang",lang(&r.from)),("to",lang(&r.to)),("text",text),
-                    ("key",key.as_str()),("token",token.as_str())])
-                .send().await?;
-            let status = reply.status();
-            let body = reply.text().await?;
-            if body.contains("ShowCaptcha") {
-                *self.session.lock().await = None;
-                return Err(TranslateError::Captcha);
-            }
-            let data = serde_json::from_str::<Value>(&body);
-            if status.as_u16()==401 || data.as_ref().is_ok_and(|v|v["statusCode"]==401) {
-                *self.session.lock().await = None;
-                continue;
-            }
-            if !status.is_success() { return Err(INVALID); }
-            return parse(&data.map_err(|_|INVALID)?);
+    async fn fetch(&self, r: &TranslateRequest, text: &str)
+        -> Result<(String, Option<String>), TranslateError>
+    {
+        let mut query: Vec<(&str, &str)> = Vec::with_capacity(3);
+        let from_norm = r.from.trim();
+        if !from_norm.is_empty() && from_norm != "auto" {
+            query.push(("from", lang(from_norm)));
         }
-        Err(INVALID)
+        let to_code = lang(r.to.trim());
+        query.push(("to", to_code));
+        query.push(("isEnterpriseClient", "false"));
+
+        let reply = self
+            .http
+            .post(EDGE_ENDPOINT)
+            .query(&query)
+            .header("Accept", "*/*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6")
+            .header("Content-Type", "application/json")
+            .header(
+                "Sec-CH-UA",
+                format!(r#""Not=A?Brand";v="99", "Microsoft Edge";v="{EDGE_MAJOR}", "Chromium";v="{EDGE_MAJOR}""#),
+            )
+            .header("Sec-CH-UA-Mobile", "?0")
+            .header("Sec-CH-UA-Platform", r#""Windows""#)
+            .header("Sec-Mesh-Client-Arch", "x86_64")
+            .header("Sec-Mesh-Client-Edge-Channel", "stable")
+            .header("Sec-Mesh-Client-Edge-Version", EDGE_VERSION)
+            .header("Sec-Mesh-Client-OS", "Windows")
+            .header("Sec-Mesh-Client-OS-Version", "10.0.26200")
+            .header("Sec-Mesh-Client-WebView", "0")
+            .header("User-Agent", EDGE_UA)
+            .header("X-Edge-Shopping-Flag", "0")
+            .json(&[text])
+            .send()
+            .await?;
+        let status = reply.status();
+        let body = reply.text().await?;
+        if !status.is_success() {
+            let preview: String = body.trim().chars().take(180).collect();
+            return Err(TranslateError::Message(format!(
+                "Bing HTTP {}{}",
+                status.as_u16(),
+                if preview.is_empty() { String::new() } else { format!(": {preview}") }
+            )));
+        }
+        let data: Value = serde_json::from_str(&body).map_err(|_| INVALID)?;
+        if let Some(err) = data.get("error").and_then(Value::as_object) {
+            let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+            return Err(TranslateError::Message(format!("Bing: {msg}")));
+        }
+        parse(&data)
     }
 
     async fn translate_one(&self, r: &TranslateRequest, text: &str)
@@ -224,7 +254,7 @@ impl BingFreeTranslator {
         let mut detected = None;
         let mut rest = text;
         while !rest.is_empty() {
-            let end = rest.char_indices().nth(1000).map_or(rest.len(), |(i, _)| i);
+            let end = rest.char_indices().nth(4000).map_or(rest.len(), |(i, _)| i);
             let (part, tail) = rest.split_at(end);
             rest = tail;
             if part.trim().is_empty() {
@@ -241,11 +271,9 @@ impl BingFreeTranslator {
 
 #[async_trait]
 impl Translator for BingFreeTranslator {
-    async fn translate(&self,r: &TranslateRequest) -> Response {
-        let mut out = response("bing","Bing");
+    async fn translate(&self, r: &TranslateRequest) -> Response {
+        let mut out = response("bing", "Bing");
         if r.texts.is_empty() { return Ok(out); }
-        // Warm session once before fanning out concurrent per-paragraph POSTs (1 RTT total).
-        let _ = self.ticket().await?;
         let mut results = r.texts.clone();
         let mut futs: Vec<_> = r.texts.iter().enumerate()
             .filter(|(_, s)| !s.trim().is_empty())

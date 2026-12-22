@@ -30,13 +30,15 @@ const PAGE_SUBTITLES: [&str; 7] = [
     "检索与清理浮窗翻译历史记录",
     "版本信息、技术栈与本地运行目录",
 ];
-const TRANS: [T; 16] = [
-    T::BilibiliFree,
-    T::MicrosoftFree,
+const TRANS: [T; 18] = [
+    T::VolcengineFree,
     T::BingFree,
     T::GoogleFree,
-    T::YoudaoFree,
+    T::YoudaoWebFree,
     T::TransmartFree,
+    T::BilibiliFree,
+    T::MicrosoftFree,
+    T::YoudaoFree,
     T::IcibaFree,
     T::YandexFree,
     T::OpenAiCompat,
@@ -158,6 +160,8 @@ fn data() -> PathBuf {
 fn backup() -> PathBuf { home().join("scano-export.toml") }
 fn provider_label(kind: &str) -> &str {
     match kind {
+        "VolcengineFree" => "火山翻译 (免 Key)",
+        "YoudaoWebFree" => "有道翻译 (免 Key)",
         "BilibiliFree" => "哔哩哔哩翻译 (Index-Translate)",
         "MicrosoftFree" => "微软翻译 (免 Key)",
         "TransmartFree" => "腾讯交互翻译 (免 Key)",
@@ -1391,9 +1395,15 @@ impl SettingsState {
                 let needs_key = !matches!(
                     f.kind.as_str(),
                     "YoudaoFree"
+                        | "VolcengineFree"
+                        | "YoudaoWebFree"
+                        | "TransmartFree"
                         | "BingFree"
                         | "GoogleFree"
                         | "BilibiliFree"
+                        | "MicrosoftFree"
+                        | "IcibaFree"
+                        | "YandexFree"
                         | "LocalOar"
                         | "LocalNmt"
                         | "Ollama"
@@ -1836,7 +1846,7 @@ impl SettingsState {
         ])
         .width(Fill)
         .height(Fill)
-        .padding(1)
+        .padding(if cfg!(windows) { 0 } else { 1 })
         .style(theme::window_frame)
         .into()
     }
@@ -1917,18 +1927,18 @@ mod tests {
             }
             send(Save)
         }
-        send(Action(5, Op::Up));
-        send(Action(4, Op::Default));
-        send(Action(4, Op::Popup));
-        send(Action(4, Op::Edit));
+        send(Action(7, Op::Up));
+        send(Action(6, Op::Default));
+        send(Action(6, Op::Popup));
+        send(Action(6, Op::Edit));
         send(Input(Field::Name, "renamed".into()));
         send(Save);
-        send(Action(4, Op::Down));
-        send(Action(4, Op::Delete));
+        send(Action(6, Op::Down));
+        send(Action(6, Op::Delete));
         assert_eq!(app.cfg.screenshot_default_id,"renamed");
         assert_eq!(app.cfg.popup_enabled_ids.last().unwrap(),"renamed");
-        assert_eq!(app.cfg.translate_profiles.len(),5);
-        assert_eq!(split_prompt(&app.cfg.translate_profiles[4]).1,"custom");
+        assert_eq!(app.cfg.translate_profiles.len(),7);
+        assert_eq!(split_prompt(&app.cfg.translate_profiles[6]).1,"custom");
         assert_eq!(keys.0["translate/renamed"],"private-two");
         assert_eq!(keys.0["translate/one"],"private-one");
         assert!(!fs::read_to_string(&path).unwrap().contains("private-"));
@@ -2019,7 +2029,15 @@ mod tests {
 
     #[test]
     fn quick_add_free_providers_and_chinese_labels() {
-        assert_eq!(TRANS.len(), 16);
+        assert_eq!(TRANS.len(), 18);
+        assert_eq!(
+            ProviderOption("VolcengineFree".into()).to_string(),
+            "火山翻译 (免 Key)"
+        );
+        assert_eq!(
+            ProviderOption("YoudaoWebFree".into()).to_string(),
+            "有道翻译 (免 Key)"
+        );
         assert_eq!(
             ProviderOption("BilibiliFree".into()).to_string(),
             "哔哩哔哩翻译 (Index-Translate)"

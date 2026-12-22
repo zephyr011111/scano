@@ -64,16 +64,20 @@ fn response(id: &str, name: &str) -> TranslateResponse {
     }
 }
 
+const GOOGLE_RPC_URL: &str = "https://translate.google.com/_/TranslateWebserverUi/data/batchexecute";
+const GOOGLE_RPC_ID: &str = "MkEWBc";
+
 pub struct GoogleFreeTranslator(Client);
 
 fn google_lang(code: &str) -> &str {
     match code {
-        "zh-CHS" | "zh-Hans" => "zh-CN",
+        "zh-CHS" | "zh-Hans" | "zh" => "zh-CN",
         "zh-CHT" | "zh-Hant" => "zh-TW",
         other => other,
     }
 }
 
+#[cfg(test)]
 fn google_result(v: &Value) -> Result<(String, Option<String>), TranslateError> {
     let mut text = String::new();
     for segment in v[0].as_array().ok_or(TranslateError::Invalid("Google"))? {
@@ -81,6 +85,65 @@ fn google_result(v: &Value) -> Result<(String, Option<String>), TranslateError> 
     }
     if text.trim().is_empty() { return Err(TranslateError::Invalid("Google")); }
     Ok((text, v[2].as_str().map(String::from)))
+}
+
+fn google_rpc_result(raw: &str, target_lang: &str) -> Result<(String, Option<String>), TranslateError> {
+    let tl = target_lang.to_ascii_lowercase();
+    let sep = if tl.starts_with("zh") || tl.starts_with("ja") || tl.starts_with("yue") {
+        ""
+    } else {
+        " "
+    };
+    for line in raw.lines() {
+        let batch = line.trim();
+        if !batch.starts_with("[[") {
+            continue;
+        }
+        let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(batch) else {
+            continue;
+        };
+        let Some(reply) = entries.iter().find(|entry| {
+            entry.get(0).and_then(Value::as_str) == Some("wrb.fr")
+                && entry.get(1).and_then(Value::as_str) == Some(GOOGLE_RPC_ID)
+        }) else {
+            continue;
+        };
+        let Some(inner_str) = reply.get(2).and_then(Value::as_str) else {
+            continue;
+        };
+        let inner: Value = serde_json::from_str(inner_str).map_err(|_| TranslateError::Invalid("Google"))?;
+        let detected = inner
+            .pointer("/0/2")
+            .or_else(|| inner.pointer("/2"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let result = inner.pointer("/1/0/0").ok_or(TranslateError::Invalid("Google"))?;
+        let mut translated = String::new();
+        if let Some(segments) = result.get(5).and_then(Value::as_array) {
+            for seg in segments {
+                let Some(piece) = seg.get(0).and_then(Value::as_str) else {
+                    continue;
+                };
+                if piece.is_empty() {
+                    continue;
+                }
+                if !translated.is_empty()
+                    && !translated.chars().last().is_some_and(char::is_whitespace)
+                    && !piece.chars().next().is_some_and(char::is_whitespace)
+                {
+                    translated.push_str(sep);
+                }
+                translated.push_str(piece);
+            }
+        } else if let Some(s) = result.get(0).and_then(Value::as_str) {
+            translated.push_str(s);
+        }
+        let trimmed = translated.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_owned(), detected));
+        }
+    }
+    Err(TranslateError::Invalid("Google"))
 }
 
 impl GoogleFreeTranslator {
@@ -96,15 +159,23 @@ impl Translator for GoogleFreeTranslator {
         for (i, s) in r.texts.iter().enumerate() {
             if s.trim().is_empty() { continue; }
             let http = self.0.clone();
-            let from = google_lang(&r.from).to_owned();
-            let to = google_lang(&r.to).to_owned();
+            let from = if r.from.trim().is_empty() { "auto" } else { google_lang(r.from.trim()) }.to_owned();
+            let to = google_lang(r.to.trim()).to_owned();
             let text = s.clone();
             set.spawn(async move {
-                let data = http.get("https://translate.googleapis.com/translate_a/single")
-                    .query(&[("client","gtx"),("dt","t"),("sl",from.as_str()),
-                        ("tl",to.as_str()),("q",text.as_str())])
-                    .send().await?.error_for_status()?.json().await?;
-                let (translated, lang) = google_result(&data)?;
+                let inner = json!([[text, from, to, true], [Value::Null]]).to_string();
+                let freq = json!([[[GOOGLE_RPC_ID, inner, Value::Null, "generic"]]]).to_string();
+                let resp = http
+                    .post(GOOGLE_RPC_URL)
+                    .query(&[("rpcids", GOOGLE_RPC_ID), ("hl", "en"), ("rt", "c")])
+                    .form(&[("f.req", freq.as_str())])
+                    .send()
+                    .await?;
+                if resp.status().as_u16() == 429 {
+                    return Err(TranslateError::Message("Google 翻译请求被限流（HTTP 429），请稍后再试".into()));
+                }
+                let raw = resp.error_for_status()?.text().await?;
+                let (translated, lang) = google_rpc_result(&raw, &to)?;
                 Ok::<_, TranslateError>((i, translated, lang))
             });
         }

@@ -444,7 +444,7 @@ fn boot(
     #[allow(unused_variables)] cmd_tx: mpsc::UnboundedSender<IpcCommand>,
 ) -> (App, Task<Msg>) {
     std::thread::spawn(pipeline::warmup);
-    let cfg =
+    let mut cfg =
         AppConfig::default_path().and_then(AppConfig::load).unwrap_or_else(|e|
                 {
                     if e.kind() != std::io::ErrorKind::NotFound {
@@ -452,6 +452,22 @@ fn boot(
                     }
                     AppConfig::default()
                 });
+    // Ensure new built-in keyless providers from manggo-plugin-free-pack are
+    // available on existing user configs without touching custom profiles.
+    for (id, kind) in [
+        ("volcengine", scano_core::config::TranslateProviderKind::VolcengineFree),
+        ("youdao_web", scano_core::config::TranslateProviderKind::YoudaoWebFree),
+        ("transmart", scano_core::config::TranslateProviderKind::TransmartFree),
+    ] {
+        if !cfg.translate_profiles.iter().any(|p| p.provider == kind) {
+            cfg.translate_profiles.push(scano_core::config::Profile::new(id, kind));
+        }
+    }
+    for id in &mut cfg.popup_enabled_ids {
+        if id == "bilibili" {
+            *id = "volcengine".into();
+        }
+    }
     let commands =
         iced::futures::stream::unfold(rx,
             |rx|

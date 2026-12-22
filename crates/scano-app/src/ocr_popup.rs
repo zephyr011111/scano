@@ -218,7 +218,7 @@ impl OcrState {
         container(stack![tide_bg, content, dock])
             .width(Fill)
             .height(Fill)
-            .padding(1)
+            .padding(if cfg!(windows) { 0 } else { 1 })
             .style(theme::window_frame)
             .into()
     }

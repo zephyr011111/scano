@@ -356,6 +356,8 @@ pub fn secret(p: &TranslateProfile) -> std::io::Result<Option<String>> {
         GoogleFree
         | BingFree
         | YoudaoFree
+        | VolcengineFree
+        | YoudaoWebFree
         | BilibiliFree
         | MicrosoftFree
         | TransmartFree
@@ -413,12 +415,19 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
         };
         let is_free_race = matches!(
             selected.provider,
-            TranslateProviderKind::BingFree
+            TranslateProviderKind::VolcengineFree
+                | TranslateProviderKind::BingFree
                 | TranslateProviderKind::GoogleFree
                 | TranslateProviderKind::YoudaoFree
         );
         let result = if is_free_race {
             let mut race_router = TranslateRouter::default();
+            let volc_profile = cfg
+                .translate_profiles
+                .iter()
+                .find(|p| p.provider == TranslateProviderKind::VolcengineFree)
+                .cloned()
+                .unwrap_or_else(|| TranslateProfile::new("volcengine", TranslateProviderKind::VolcengineFree));
             let bing_profile = cfg
                 .translate_profiles
                 .iter()
@@ -431,7 +440,7 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
                 .find(|p| p.provider == TranslateProviderKind::GoogleFree)
                 .cloned()
                 .unwrap_or_else(|| TranslateProfile::new("google", TranslateProviderKind::GoogleFree));
-            for p in [bing_profile, google_profile] {
+            for p in [volc_profile, bing_profile, google_profile] {
                 let profile = p.clone();
                 match tokio::task::spawn_blocking(move || engine(&profile)).await? {
                     Ok(c) => race_router.register(p, c),
@@ -445,7 +454,8 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
                     for p in cfg.translate_profiles.iter().filter(|p| {
                         !matches!(
                             p.provider,
-                            TranslateProviderKind::BingFree
+                            TranslateProviderKind::VolcengineFree
+                                | TranslateProviderKind::BingFree
                                 | TranslateProviderKind::GoogleFree
                                 | TranslateProviderKind::YoudaoFree
                         )

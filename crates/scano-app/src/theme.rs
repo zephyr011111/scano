@@ -241,8 +241,8 @@ pub fn tide_layer(tide: Tide) -> impl Fn(&Theme) -> container::Style {
             radius: border::Radius {
                 top_left: 0.0,
                 top_right: 0.0,
-                bottom_right: 13.0,
-                bottom_left: 13.0,
+                bottom_right: if cfg!(windows) { 0.0 } else { 13.0 },
+                bottom_left: if cfg!(windows) { 0.0 } else { 13.0 },
             },
         },
         ..Default::default()
@@ -274,8 +274,12 @@ pub fn window_frame(_: &Theme) -> container::Style {
         text_color: Some(INK),
         background: Some(Background::Color(PAPER)),
         border: Border {
-            color: BORDER_STRONG,
-            width: 1.0,
+            color: if cfg!(windows) {
+                Color::TRANSPARENT
+            } else {
+                BORDER_STRONG
+            },
+            width: if cfg!(windows) { 0.0 } else { 1.0 },
             radius: if cfg!(windows) {
                 0.0.into()
             } else {

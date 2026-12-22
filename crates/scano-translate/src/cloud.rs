@@ -235,6 +235,8 @@ pub fn build_translator(profile: &TranslateProfile, secret: Option<&str>)
                 profile.model.as_deref()).ok()?),
             Kind::MicrosoftFree => Arc::new(MicrosoftFreeTranslator::new().ok()?),
             Kind::TransmartFree => Arc::new(TransmartFreeTranslator::new().ok()?),
+            Kind::VolcengineFree => Arc::new(VolcengineFreeTranslator::new().ok()?),
+            Kind::YoudaoWebFree => Arc::new(YoudaoWebFreeTranslator::new().ok()?),
             Kind::IcibaFree => Arc::new(IcibaFreeTranslator::new().ok()?),
             Kind::YandexFree => Arc::new(YandexFreeTranslator::new().ok()?),
             Kind::LocalLlama => Arc::new(LocalLlamaTranslator::new(

@@ -9,6 +9,7 @@ pub enum TranslateProviderKind {
     GoogleFree, BingFree, YoudaoFree, OpenAiCompat, DeepL, YoudaoCloud,
     Baidu, Tencent, Aliyun, LocalLlama, LocalNmt,
     BilibiliFree, MicrosoftFree, TransmartFree, IcibaFree, YandexFree,
+    VolcengineFree, YoudaoWebFree,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,12 +99,14 @@ impl Default for AppConfig {
             default_ocr_id: "youdao".into(),
             translate_profiles: vec![
                 Profile::new("youdao", TranslateProviderKind::YoudaoFree),
-                Profile::new("bilibili", TranslateProviderKind::BilibiliFree),
+                Profile::new("volcengine", TranslateProviderKind::VolcengineFree),
                 Profile::new("bing", TranslateProviderKind::BingFree),
                 Profile::new("google", TranslateProviderKind::GoogleFree),
+                Profile::new("youdao_web", TranslateProviderKind::YoudaoWebFree),
+                Profile::new("transmart", TranslateProviderKind::TransmartFree),
             ],
             screenshot_default_id: "youdao".into(),
-            popup_enabled_ids: vec!["bing".into(), "google".into()],
+            popup_enabled_ids: vec!["volcengine".into(), "bing".into(), "google".into()],
         }
     }
 }
