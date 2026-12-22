@@ -17,6 +17,7 @@ pub enum Icon {
     Save,
     Eye,
     Pin,
+    PinFilled,
     ExternalLink,
     Close,
     Minimize,
@@ -171,6 +172,20 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 b.line_to(p(8.0, 4.8));
                 b.close();
                 frame.stroke(&b.build(), stroke);
+                line(&mut frame, 7.6, 8.4, 2.6, 13.4);
+            }
+            Icon::PinFilled => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(p(9.6, 2.4));
+                b.line_to(p(13.6, 6.4));
+                b.line_to(p(11.2, 8.0));
+                b.line_to(p(10.0, 10.8));
+                b.line_to(p(5.2, 6.0));
+                b.line_to(p(8.0, 4.8));
+                b.close();
+                let head = b.build();
+                frame.fill(&head, self.color);
+                frame.stroke(&head, stroke);
                 line(&mut frame, 7.6, 8.4, 2.6, 13.4);
             }
             Icon::ExternalLink => {

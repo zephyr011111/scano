@@ -1106,9 +1106,14 @@ impl PopupState {
         })
         .align_y(Center);
         if !on_wayland {
+            let pin_icon = if self.pinned {
+                Icon::PinFilled
+            } else {
+                Icon::Pin
+            };
             let pin_color = if self.pinned { theme::INK } else { theme::GLYPH };
             titlebar = titlebar.push(tip(
-                bar_btn(Icon::Pin, 16.5, pin_color, Some(Pin)).into(),
+                bar_btn(pin_icon, 16.5, pin_color, Some(Pin)).into(),
                 if self.pinned { "取消置顶" } else { "窗口置顶" },
             ));
         }
@@ -1153,40 +1158,53 @@ impl PopupState {
             if let Some(hint) = &detected_hint {
                 left_lang = left_lang.push(text(hint.clone()).size(13).color(theme::TERTIARY));
             }
-            let swap_w = 34.0_f32;
-            let lang_left_w = (left_px + split_w * 0.5 - swap_w * 0.5).max(0.0);
-            let lang_bar = row![
-                container(left_lang)
-                    .width(Length::Fixed(lang_left_w))
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 12.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    })
-                    .align_x(Alignment::End),
-                container(tip(
-                    bar_btn(Icon::Swap, 15.5, swap_color, can_swap.then_some(Swap)).into(),
-                    swap_tip,
-                ))
-                .width(Length::Fixed(swap_w))
-                .center_x(swap_w),
-                container(
-                    pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
-                        .text_size(14)
-                        .padding(Padding::from([4, 6]))
-                        .style(theme::pick_list_plain)
-                        .menu_style(theme::menu),
-                )
-                .width(Fill)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 12.0,
-                })
-                .align_x(Alignment::Start),
+            let mut right_source = row![
+                pick_list(sources.clone(), selected_source.clone(), SelectSource)
+                    .text_size(13)
+                    .padding(Padding::from([4, 6]))
+                    .style(theme::pick_list_plain)
+                    .menu_style(theme::menu),
             ]
+            .spacing(2)
+            .align_y(Center);
+            if let Some(tip_text) = &next_source_tip {
+                right_source = right_source.push(
+                    tooltip(
+                        button(
+                            container(icon(Icon::Swap, 13.5, theme::GLYPH))
+                                .width(26)
+                                .height(26)
+                                .center_x(26)
+                                .center_y(26),
+                        )
+                        .width(26)
+                        .height(26)
+                        .padding(0)
+                        .style(theme::btn_ghost)
+                        .on_press(NextSource),
+                        container(text(tip_text.clone()).size(11).color(theme::FLOAT_TEXT))
+                            .padding(Padding::from([3, 7]))
+                            .style(theme::tooltip_box),
+                        tooltip::Position::Bottom,
+                    )
+                    .gap(6),
+                );
+            }
+            let lang_bar = row![
+                left_lang,
+                tip(
+                    bar_btn(Icon::Swap, 15.0, swap_color, can_swap.then_some(Swap)).into(),
+                    swap_tip,
+                ),
+                pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
+                    .text_size(14)
+                    .padding(Padding::from([4, 6]))
+                    .style(theme::pick_list_plain)
+                    .menu_style(theme::menu),
+                container(text("")).width(Fill),
+                right_source,
+            ]
+            .spacing(6)
             .height(42)
             .align_y(Center);
 
@@ -1219,29 +1237,25 @@ impl PopupState {
                 )
             };
 
-            // Leftmost column: Source input (semibold serif Ink)
-            let mut left_hdr = row![
-                text("原文")
-                    .size(13)
-                    .color(theme::INK),
-                container(text("")).width(Fill),
-            ]
-            .spacing(2)
-            .height(32)
-            .align_y(Center);
-            if char_count > 0 {
-                left_hdr = left_hdr.push(
-                    container(text(format!("{char_count} 字")).size(12).color(theme::TERTIARY))
-                        .padding(Padding {
-                            top: 0.0,
-                            right: 6.0,
-                            bottom: 0.0,
-                            left: 0.0,
-                        }),
-                );
-            }
+            // Leftmost column: Source input (clean paper without redundant header)
+            let mut left_inner = column![].width(Fill).height(Fill);
             if has_input {
-                left_hdr = left_hdr
+                let mut left_tools = row![container(text("")).width(Fill)]
+                    .spacing(2)
+                    .height(28)
+                    .align_y(Center);
+                if char_count > 0 {
+                    left_tools = left_tools.push(
+                        container(text(format!("{char_count} 字")).size(12).color(theme::TERTIARY))
+                            .padding(Padding {
+                                top: 0.0,
+                                right: 6.0,
+                                bottom: 0.0,
+                                left: 0.0,
+                            }),
+                    );
+                }
+                left_tools = left_tools
                     .push(speak_btn(
                         "src",
                         input.clone(),
@@ -1250,137 +1264,59 @@ impl PopupState {
                         "朗读原文",
                     ))
                     .push(small_btn(Icon::Trash, theme::GLYPH, "清空", ClearInput));
+                left_inner = left_inner.push(left_tools);
             }
-
-            let left_col = container(
-                column![
-                    left_hdr,
-                    h_divider(),
-                    scrollable(
-                        column![
-                            text_editor(&self.editor)
-                                .id("popup-input")
-                                .size(body_sz)
-                                .line_height(1.48)
-                                .padding(Padding {
-                                    top: 12.0,
-                                    right: 0.0,
-                                    bottom: 0.0,
-                                    left: 0.0,
-                                })
-                                .placeholder("写下或粘贴你想翻译的句子…")
-                                .style(editor_style)
-                                .on_action(Edit),
-                            container(text("")).height(132),
-                        ]
-                        .width(Fill),
-                    )
-                    .width(Fill)
-                    .height(Fill)
-                    .direction(theme::slim_scrollbar_dir())
-                    .style(theme::scrollable),
-                ]
+            left_inner = left_inner.push(
+                scrollable(
+                    column![
+                        text_editor(&self.editor)
+                            .id("popup-input")
+                            .size(body_sz)
+                            .line_height(1.48)
+                            .padding(Padding {
+                                top: if has_input { 4.0 } else { 14.0 },
+                                right: 0.0,
+                                bottom: 0.0,
+                                left: 0.0,
+                            })
+                            .placeholder("写下或粘贴你想翻译的句子…")
+                            .style(editor_style)
+                            .on_action(Edit),
+                        container(text("")).height(132),
+                    ]
+                    .width(Fill),
+                )
                 .width(Fill)
-                .height(Fill),
-            )
-            .width(Length::Fixed(left_px))
-            .height(Fill)
-            .padding(Padding {
-                top: 4.0,
-                right: col_pad - 4.0,
-                bottom: 0.0,
-                left: 0.0,
-            });
+                .height(Fill)
+                .direction(theme::slim_scrollbar_dir())
+                .style(theme::scrollable),
+            );
 
-            // Right column: always a single unified translation + dictionary pane
-            // with an explicit engine picker and one-click cycle switch.
+            let left_col = container(left_inner)
+                .width(Length::Fixed(left_px))
+                .height(Fill)
+                .padding(Padding {
+                    top: 4.0,
+                    right: col_pad - 4.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                });
+
+            // Right column: unified translation + dictionary pane (no redundant header or empty hint)
             let card = self.cards.first();
             let ready_text = card.and_then(|c| match &c.status {
                 Status::Ready(r) => Some(r.translations.join("\n")),
                 _ => None,
             });
-            let right_title = if self.dict.is_some() {
-                "译文 · 词典"
-            } else {
-                "译文"
-            };
-            let mut right_hdr = row![
-                text(right_title)
-                    .size(13)
-                    .color(theme::SECONDARY),
-                container(
-                    pick_list(sources.clone(), selected_source.clone(), SelectSource)
-                        .text_size(12.5)
-                        .padding(Padding::from([3, 7]))
-                        .style(theme::pick_list_plain)
-                        .menu_style(theme::menu),
-                )
-                .padding(Padding {
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 6.0,
-                }),
-            ]
-            .spacing(2)
-            .height(32)
-            .align_y(Center);
-
-            if let Some(tip_text) = &next_source_tip {
-                right_hdr = right_hdr.push(
-                    tooltip(
-                        button(
-                            container(icon(Icon::Swap, 13.0, theme::GLYPH))
-                                .width(26)
-                                .height(26)
-                                .center_x(26)
-                                .center_y(26),
-                        )
-                        .width(26)
-                        .height(26)
-                        .padding(0)
-                        .style(theme::btn_ghost)
-                        .on_press(NextSource),
-                        container(text(tip_text.clone()).size(11).color(theme::FLOAT_TEXT))
-                            .padding(Padding::from([3, 7]))
-                            .style(theme::tooltip_box),
-                        tooltip::Position::Bottom,
-                    )
-                    .gap(6),
-                );
-            }
-            right_hdr = right_hdr.push(container(text("")).width(Fill));
-
-            if let Some(value) = &ready_text {
-                right_hdr = right_hdr.push(speak_btn(
-                    "card:0",
-                    value.clone(),
-                    target.clone(),
-                    None,
-                    "朗读译文",
-                ));
-            }
 
             let mut right_body = column![].spacing(14).padding(Padding {
-                top: 12.0,
+                top: if ready_text.is_some() { 4.0 } else { 14.0 },
                 right: 0.0,
                 bottom: 132.0,
                 left: 0.0,
             });
 
-            if !has_input && self.dict.is_none() && card.is_none() {
-                right_body = right_body
-                    .push(
-                        text("在左侧开始输入，")
-                            .size(body_sz)
-                            .color(theme::SECONDARY),
-                    )
-                    .push(
-                        text("或轻点下方胶囊，直接截图翻译。")
-                            .size(body_sz)
-                            .color(theme::TERTIARY),
-                    );
-            } else {
+            if has_input || self.dict.is_some() || card.is_some() {
                 if let Some(c) = card {
                     match &c.status {
                         Status::Loading => {
@@ -1433,7 +1369,7 @@ impl PopupState {
                         }
                         Status::Ready(_) => {
                             right_body = right_body.push(
-                                text(ready_text.unwrap_or_default())
+                                text(ready_text.clone().unwrap_or_default())
                                     .size(body_sz)
                                     .line_height(1.52)
                                     .color(theme::REPLY),
@@ -1601,27 +1537,40 @@ impl PopupState {
             .on_double_click(SplitReset)
             .interaction(iced::mouse::Interaction::ResizingHorizontally);
 
-            let right_area = container(
-                column![
-                    right_hdr,
-                    h_divider(),
-                    scrollable(right_body.width(Fill))
-                        .width(Fill)
-                        .height(Fill)
-                        .direction(theme::slim_scrollbar_dir())
-                        .style(theme::scrollable),
-                ]
+            let mut right_inner = column![].width(Fill).height(Fill);
+            if let Some(value) = &ready_text {
+                right_inner = right_inner.push(
+                    row![
+                        container(text("")).width(Fill),
+                        speak_btn(
+                            "card:0",
+                            value.clone(),
+                            target.clone(),
+                            None,
+                            "朗读译文",
+                        ),
+                    ]
+                    .height(28)
+                    .align_y(Center),
+                );
+            }
+            right_inner = right_inner.push(
+                scrollable(right_body.width(Fill))
+                    .width(Fill)
+                    .height(Fill)
+                    .direction(theme::slim_scrollbar_dir())
+                    .style(theme::scrollable),
+            );
+
+            let right_area = container(right_inner)
                 .width(Fill)
-                .height(Fill),
-            )
-            .width(Fill)
-            .height(Fill)
-            .padding(Padding {
-                top: 4.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: col_pad - 4.0,
-            });
+                .height(Fill)
+                .padding(Padding {
+                    top: 4.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: col_pad - 4.0,
+                });
 
             column![
                 lang_bar,
@@ -1648,18 +1597,16 @@ impl PopupState {
         let content = column![titlebar, body].width(Fill).height(Fill);
 
         // ── Floating Bottom Capsule (ONE solid ink circle in the middle) ────
-        let caption = if let Some((_, msg)) = &self.feedback {
-            msg.clone()
+        let caption: Option<String> = if let Some((_, msg)) = &self.feedback {
+            Some(msg.clone())
         } else if trans_error {
-            "翻译失败，请重试".to_string()
+            Some("翻译失败，请重试".to_string())
         } else if trans_loading {
-            "正在翻译".to_string()
-        } else if primary_text.is_some() {
-            "翻译完成".to_string()
+            Some("正在翻译".to_string())
         } else if dict_loading {
-            "正在查词".to_string()
+            Some("正在查词".to_string())
         } else {
-            "输入文字或截图翻译".to_string()
+            None
         };
 
         let left_circle = tip_top(
@@ -1729,14 +1676,13 @@ impl PopupState {
         .padding(5)
         .style(theme::capsule_shell);
 
-        let bottom_dock = container(
-            column![
-                text(caption).size(13.5).color(theme::SECONDARY),
-                capsule,
-            ]
-            .spacing(12)
-            .align_x(Center),
-        )
+        let mut dock_col = column![].spacing(12).align_x(Center);
+        if let Some(msg) = caption {
+            dock_col = dock_col.push(text(msg).size(13.5).color(theme::SECONDARY));
+        }
+        dock_col = dock_col.push(capsule);
+
+        let bottom_dock = container(dock_col)
         .width(Fill)
         .height(Fill)
         .padding(Padding {
