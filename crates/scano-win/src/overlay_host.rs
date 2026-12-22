@@ -58,6 +58,7 @@ pub enum OverlayAction {
     ToPopup,
     SwitchEngine,
     CopyText,
+    CopySource,
     CopyImage,
     Save,
     Close,
@@ -487,17 +488,23 @@ impl HostState {
                 let switch_label = if engine_label.is_empty() {
                     "换源".to_string()
                 } else {
-                    format!("换源·{engine_label}")
+                    format!("换源 · {engine_label}")
                 };
-                let switch_w = (switch_label.chars().count() as f32 * 11.0 + 22.0).clamp(56.0, 128.0);
+                let compare_label = if *show_original {
+                    "查看译文"
+                } else {
+                    "查看原文"
+                };
+                let switch_w = (switch_label.chars().count() as f32 * 11.5 + 24.0).clamp(66.0, 140.0);
                 let specs: Vec<(String, OverlayAction, bool, f32)> = vec![
-                    ("原文".into(), OverlayAction::ToggleCompare, *show_original, 52.0),
-                    ("钉屏".into(), OverlayAction::Pin, false, 52.0),
-                    ("浮窗".into(), OverlayAction::ToPopup, false, 52.0),
+                    (compare_label.into(), OverlayAction::ToggleCompare, *show_original, 68.0),
                     (switch_label, OverlayAction::SwitchEngine, false, switch_w),
-                    ("复制".into(), OverlayAction::CopyText, false, 52.0),
-                    ("存图".into(), OverlayAction::Save, false, 52.0),
-                    ("关闭".into(), OverlayAction::Close, false, 52.0),
+                    ("复制译文".into(), OverlayAction::CopyText, false, 68.0),
+                    ("复制原文".into(), OverlayAction::CopySource, false, 68.0),
+                    ("保存图片".into(), OverlayAction::Save, false, 68.0),
+                    ("钉屏".into(), OverlayAction::Pin, false, 48.0),
+                    ("窗口".into(), OverlayAction::ToPopup, false, 48.0),
+                    ("×".into(), OverlayAction::Close, false, 34.0),
                 ];
                 let total_w = pad_x * 2
                     + specs.iter().map(|s| self.sp(s.3)).sum::<i32>()

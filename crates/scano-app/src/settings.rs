@@ -24,7 +24,7 @@ const PAGE_SUBTITLES: [&str; 7] = [
     "点击快捷键框并直接按下组合键即可录制，松手即生效",
     #[cfg(not(windows))]
     "配置桌面快捷键与 Wayland 截屏及 Portal 权限",
-    "管理截图翻译默认源、回落顺序与浮窗并排源",
+    "管理截图翻译与主窗口默认翻译源，以及失败回落顺序",
     "管理文字识别引擎默认源与失败回落顺序",
     "查看并管理本地 PP-OCR 与 Ollama / llama.cpp 离线能力",
     "检索与清理浮窗翻译历史记录",
@@ -733,15 +733,26 @@ impl SettingsState {
                     modify(&mut c.ocr_profiles, &mut c.default_ocr_id, i, op)?
                 } else {
                     let id = c.translate_profiles[i].id.clone();
-                    if matches!(op,Op::Popup|Op::Delete) {
-                        let enabled = c.popup_enabled_ids.contains(&id);
-                        c.popup_enabled_ids.retain(|v| v != &id);
-                        if matches!(op,Op::Popup) && !enabled {
-                            c.popup_enabled_ids.push(id)
+                    match op {
+                        Op::Popup => {
+                            c.popup_enabled_ids = vec![id];
                         }
+                        Op::Delete => {
+                            c.popup_enabled_ids.retain(|v| v != &id);
+                        }
+                        _ => {}
                     }
                     modify(&mut c.translate_profiles,
-                            &mut c.screenshot_default_id, i, op)?
+                            &mut c.screenshot_default_id, i, op)?;
+                    if matches!(op, Op::Delete) && c.popup_enabled_ids.is_empty() {
+                        if let Some(first) = c
+                            .translate_profiles
+                            .iter()
+                            .find(|p| p.provider != T::YoudaoFree)
+                        {
+                            c.popup_enabled_ids.push(first.id.clone());
+                        }
+                    }
                 }
                 save = true
             }
@@ -1229,7 +1240,7 @@ impl SettingsState {
                     text(if ocr {
                         "默认源优先，失败后按列表顺序回落"
                     } else {
-                        "默认源优先，失败后按列表顺序回落；并排源全部取消时，浮窗恢复 Google 和 Bing。"
+                        "截图默认源与主窗口默认源可独立指定，失败后按列表顺序回落；主窗口内可随时切换翻译源。"
                     })
                     .size(12)
                     .color(theme::TEXT_MUTED),
@@ -1238,6 +1249,8 @@ impl SettingsState {
                 .width(Fill);
 
                 for (i, name, kind, default) in items {
+                    let is_popup_default = !ocr
+                        && c.popup_enabled_ids.first().map(String::as_str) == Some(name.as_str());
                     let mut row1 = row![
                         text(name.as_str()).size(14).color(theme::TEXT_PRIMARY),
                         text(provider_label(&kind).to_string())
@@ -1248,7 +1261,13 @@ impl SettingsState {
                     .align_y(Center)
                     .width(Fill);
                     if default {
-                        row1 = row1.push(badge("默认".into(), theme::badge_accent));
+                        row1 = row1.push(badge(
+                            if ocr { "默认".into() } else { "截图默认".into() },
+                            theme::badge_accent,
+                        ));
+                    }
+                    if is_popup_default {
+                        row1 = row1.push(badge("主窗默认".into(), theme::badge_neutral));
                     }
                     row1 = row1.push(Space::new().width(Fill));
                     if !ocr {
@@ -1289,12 +1308,10 @@ impl SettingsState {
                     let mut row2 = row![].spacing(8).align_y(Center).width(Fill);
                     if !ocr {
                         row2 = row2.push(
-                            checkbox(c.popup_enabled_ids.contains(name))
-                                .label("浮窗并排源")
-                                .size(16)
-                                .text_size(12)
-                                .style(theme::checkbox)
-                                .on_toggle(move |_| Action(i, Op::Popup)),
+                            button(text(if is_popup_default { "已设为主窗默认" } else { "设为主窗默认" }).size(12))
+                                .padding(Padding::from([4, 8]))
+                                .style(theme::btn_secondary)
+                                .on_press_maybe((!is_popup_default).then_some(Action(i, Op::Popup))),
                         );
                     }
                     row2 = row2.push(Space::new().width(Fill)).push(actions);

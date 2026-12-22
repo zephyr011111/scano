@@ -94,8 +94,14 @@ fn rescale_ocr_output(out: &mut scano_ocr::OcrOutput, sx: f32, sy: f32) {
     }
 }
 
-pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
+pub async fn process(screen: Arc<RgbaImage>, region: [u32; 4],
     ocr_only: bool, cfg: Arc<AppConfig>, index: usize)
+    -> Result<Output, Error> {
+    process_with_race(screen, region, ocr_only, cfg, index, true).await
+}
+
+pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
+    ocr_only: bool, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
     -> Result<Output, Error> {
     let t0 = Instant::now();
     let original = tokio::task::spawn_blocking(move || {
@@ -229,7 +235,7 @@ pub async fn process(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     if doc.session.paragraphs.is_empty() {
         return Err("未找到有效文字区域".into())
     }
-    let (output, tr_id, translate_ms, raster_ms) = translate_timed(doc, cfg, index).await?;
+    let (output, tr_id, translate_ms, raster_ms) = translate_timed(doc, cfg, index, allow_race).await?;
     let render_ms = inpaint_ms + raster_ms;
     eprintln!(
         "[scano] ocr({ocr_id})={ocr_ms}ms translate({tr_id})={translate_ms}ms render={render_ms}ms total={}ms",
@@ -389,11 +395,11 @@ pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error>
 
 pub async fn translate(doc: Document, cfg: Arc<AppConfig>, index: usize)
     -> Result<Output, Error> {
-    let (output, _, _, _) = translate_timed(doc, cfg, index).await?;
+    let (output, _, _, _) = translate_timed(doc, cfg, index, false).await?;
     Ok(output)
 }
 
-async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
+async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
     -> Result<(Output, String, u128, u128), Error> {
     let selected =
         cfg.translate_profiles.get(index).ok_or("没有翻译源")?;
@@ -413,13 +419,14 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
             from: "auto".into(),
             to: TARGET.into(),
         };
-        let is_free_race = matches!(
-            selected.provider,
-            TranslateProviderKind::VolcengineFree
-                | TranslateProviderKind::BingFree
-                | TranslateProviderKind::GoogleFree
-                | TranslateProviderKind::YoudaoFree
-        );
+        let is_free_race = allow_race
+            && matches!(
+                selected.provider,
+                TranslateProviderKind::VolcengineFree
+                    | TranslateProviderKind::BingFree
+                    | TranslateProviderKind::GoogleFree
+                    | TranslateProviderKind::YoudaoFree
+            );
         let result = if is_free_race {
             let mut race_router = TranslateRouter::default();
             let volc_profile = cfg
@@ -471,18 +478,27 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize)
             }
         } else {
             let mut router = TranslateRouter::default();
-            for p in std::iter::once(selected)
-                .chain(cfg.translate_profiles.iter().filter(|p| p.id != selected.id))
-            {
-                if p.provider == TranslateProviderKind::YoudaoFree {
-                    continue;
+            if allow_race {
+                for p in std::iter::once(selected)
+                    .chain(cfg.translate_profiles.iter().filter(|p| p.id != selected.id))
+                {
+                    if p.provider == TranslateProviderKind::YoudaoFree {
+                        continue;
+                    }
+                    let profile = p.clone();
+                    let client = tokio::task::spawn_blocking(move || engine(&profile)).await?;
+                    match client {
+                        Ok(c) => router.register(p.clone(), c),
+                        Err(e) => eprintln!("{e}"),
+                    }
                 }
-                let profile = p.clone();
-                let client = tokio::task::spawn_blocking(move || engine(&profile)).await?;
-                match client {
-                    Ok(c) => router.register(p.clone(), c),
-                    Err(e) => eprintln!("{e}"),
+            } else {
+                if selected.provider == TranslateProviderKind::YoudaoFree {
+                    return Err("有道免 Key 仅用于截图一体化，请切换到其他翻译源".into());
                 }
+                let profile = selected.clone();
+                let client = tokio::task::spawn_blocking(move || engine(&profile)).await??;
+                router.register(selected.clone(), client);
             }
             router.translate_with_fallback(&req).await?
         };

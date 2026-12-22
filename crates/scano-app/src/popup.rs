@@ -19,24 +19,69 @@ use std::{fmt, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetLang {
     Auto,
-    Zh,
+    ZhHans,
+    ZhHant,
     En,
     Ja,
+    Ko,
+    Fr,
+    De,
+    Es,
+    Ru,
+    Pt,
+    It,
+    Ar,
+    Th,
+    Vi,
+    Id,
+    Nl,
+    Tr,
+    Hi,
 }
 
-const TARGET_LANGS: [TargetLang; 4] = [
+const TARGET_LANGS: [TargetLang; 19] = [
     TargetLang::Auto,
-    TargetLang::Zh,
+    TargetLang::ZhHans,
+    TargetLang::ZhHant,
     TargetLang::En,
     TargetLang::Ja,
+    TargetLang::Ko,
+    TargetLang::Fr,
+    TargetLang::De,
+    TargetLang::Es,
+    TargetLang::Ru,
+    TargetLang::Pt,
+    TargetLang::It,
+    TargetLang::Ar,
+    TargetLang::Th,
+    TargetLang::Vi,
+    TargetLang::Id,
+    TargetLang::Nl,
+    TargetLang::Tr,
+    TargetLang::Hi,
 ];
 
 impl TargetLang {
     fn from_code(code: Option<&str>) -> Self {
-        match code {
-            Some("zh-CHS" | "zh" | "zh-CN") => Self::Zh,
-            Some("en") => Self::En,
-            Some("ja") => Self::Ja,
+        match code.map(str::trim).unwrap_or("") {
+            "zh-CHS" | "zh-Hans" | "zh-CN" | "zh" => Self::ZhHans,
+            "zh-CHT" | "zh-Hant" | "zh-TW" | "zh-HK" => Self::ZhHant,
+            "en" | "en-US" | "en-GB" => Self::En,
+            "ja" | "ja-JP" => Self::Ja,
+            "ko" | "ko-KR" => Self::Ko,
+            "fr" | "fr-FR" => Self::Fr,
+            "de" | "de-DE" => Self::De,
+            "es" | "es-ES" => Self::Es,
+            "ru" | "ru-RU" => Self::Ru,
+            "pt" | "pt-BR" | "pt-PT" => Self::Pt,
+            "it" | "it-IT" => Self::It,
+            "ar" => Self::Ar,
+            "th" => Self::Th,
+            "vi" => Self::Vi,
+            "id" => Self::Id,
+            "nl" => Self::Nl,
+            "tr" => Self::Tr,
+            "hi" => Self::Hi,
             _ => Self::Auto,
         }
     }
@@ -44,9 +89,24 @@ impl TargetLang {
     fn code(self) -> Option<&'static str> {
         match self {
             Self::Auto => None,
-            Self::Zh => Some("zh-CHS"),
+            Self::ZhHans => Some("zh-CHS"),
+            Self::ZhHant => Some("zh-CHT"),
             Self::En => Some("en"),
             Self::Ja => Some("ja"),
+            Self::Ko => Some("ko"),
+            Self::Fr => Some("fr"),
+            Self::De => Some("de"),
+            Self::Es => Some("es"),
+            Self::Ru => Some("ru"),
+            Self::Pt => Some("pt"),
+            Self::It => Some("it"),
+            Self::Ar => Some("ar"),
+            Self::Th => Some("th"),
+            Self::Vi => Some("vi"),
+            Self::Id => Some("id"),
+            Self::Nl => Some("nl"),
+            Self::Tr => Some("tr"),
+            Self::Hi => Some("hi"),
         }
     }
 }
@@ -54,21 +114,125 @@ impl TargetLang {
 impl fmt::Display for TargetLang {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Auto => f.write_str("自动目标"),
-            Self::Zh => f.write_str("中文"),
-            Self::En => f.write_str("英文"),
-            Self::Ja => f.write_str("日文"),
+            Self::Auto => f.write_str("自动选择"),
+            Self::ZhHans => f.write_str("中文（简体）"),
+            Self::ZhHant => f.write_str("中文（繁体）"),
+            Self::En => f.write_str("英语"),
+            Self::Ja => f.write_str("日语"),
+            Self::Ko => f.write_str("韩语"),
+            Self::Fr => f.write_str("法语"),
+            Self::De => f.write_str("德语"),
+            Self::Es => f.write_str("西班牙语"),
+            Self::Ru => f.write_str("俄语"),
+            Self::Pt => f.write_str("葡萄牙语"),
+            Self::It => f.write_str("意大利语"),
+            Self::Ar => f.write_str("阿拉伯语"),
+            Self::Th => f.write_str("泰语"),
+            Self::Vi => f.write_str("越南语"),
+            Self::Id => f.write_str("印尼语"),
+            Self::Nl => f.write_str("荷兰语"),
+            Self::Tr => f.write_str("土耳其语"),
+            Self::Hi => f.write_str("印地语"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceLang(pub TargetLang);
+
+const SOURCE_LANGS: [SourceLang; 19] = [
+    SourceLang(TargetLang::Auto),
+    SourceLang(TargetLang::ZhHans),
+    SourceLang(TargetLang::ZhHant),
+    SourceLang(TargetLang::En),
+    SourceLang(TargetLang::Ja),
+    SourceLang(TargetLang::Ko),
+    SourceLang(TargetLang::Fr),
+    SourceLang(TargetLang::De),
+    SourceLang(TargetLang::Es),
+    SourceLang(TargetLang::Ru),
+    SourceLang(TargetLang::Pt),
+    SourceLang(TargetLang::It),
+    SourceLang(TargetLang::Ar),
+    SourceLang(TargetLang::Th),
+    SourceLang(TargetLang::Vi),
+    SourceLang(TargetLang::Id),
+    SourceLang(TargetLang::Nl),
+    SourceLang(TargetLang::Tr),
+    SourceLang(TargetLang::Hi),
+];
+
+impl fmt::Display for SourceLang {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            TargetLang::Auto => f.write_str("自动检测"),
+            other => fmt::Display::fmt(&other, f),
         }
     }
 }
 
 fn lang_label(code: &str) -> &str {
-    match code {
-        "zh-CHS" | "zh" | "zh-CN" => "中文",
-        "en" => "英文",
-        "ja" => "日文",
-        "auto" => "自动检测",
+    match code.trim() {
+        "zh-CHS" | "zh-Hans" | "zh-CN" | "zh" => "中文（简体）",
+        "zh-CHT" | "zh-Hant" | "zh-TW" | "zh-HK" => "中文（繁体）",
+        "en" | "en-US" | "en-GB" => "英语",
+        "ja" | "ja-JP" => "日语",
+        "ko" | "ko-KR" => "韩语",
+        "fr" | "fr-FR" => "法语",
+        "de" | "de-DE" => "德语",
+        "es" | "es-ES" => "西班牙语",
+        "ru" | "ru-RU" => "俄语",
+        "pt" | "pt-BR" | "pt-PT" => "葡萄牙语",
+        "it" | "it-IT" => "意大利语",
+        "ar" => "阿拉伯语",
+        "th" => "泰语",
+        "vi" => "越南语",
+        "id" => "印尼语",
+        "nl" => "荷兰语",
+        "tr" => "土耳其语",
+        "hi" => "印地语",
+        "auto" | "" => "自动检测",
         other => other,
+    }
+}
+
+/// Short human-friendly Chinese engine label for overlay toolbars and badges.
+pub fn source_short_label(id: &str) -> &str {
+    match id.trim() {
+        "volcengine" => "火山",
+        "bing" => "必应",
+        "google" => "Google",
+        "youdao_web" | "youdao" => "有道",
+        "transmart" => "腾讯",
+        "bilibili" => "B站",
+        "deepl" => "DeepL",
+        other if !other.is_empty() => other,
+        _ => "自动",
+    }
+}
+
+fn source_display_name(profile: &scano_core::config::TranslateProfile) -> String {
+    use scano_core::config::TranslateProviderKind as K;
+    match (profile.id.as_str(), profile.provider) {
+        ("volcengine", K::VolcengineFree) => "火山翻译".into(),
+        ("bing", K::BingFree) => "必应翻译".into(),
+        ("google", K::GoogleFree) => "Google 翻译".into(),
+        ("youdao_web", K::YoudaoWebFree) => "有道翻译".into(),
+        ("transmart", K::TransmartFree) => "腾讯交互".into(),
+        ("bilibili", K::BilibiliFree) => "哔哩哔哩".into(),
+        (id, _) => id.to_string(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceOption {
+    pub id: String,
+    pub label: String,
+}
+
+impl fmt::Display for SourceOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
     }
 }
 
@@ -116,9 +280,10 @@ pub enum Event {
     Blur, Resize(Size), Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
     CaptureTranslate, CaptureOcr, OpenSettings,
     DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
-    Edit(text_editor::Action), Prefill(String), SelectTarget(TargetLang), Swap,
+    Edit(text_editor::Action), Prefill(String), SelectSourceLang(SourceLang), SelectTarget(TargetLang), Swap,
+    SelectSource(SourceOption), NextSource, RetryCurrent,
     #[allow(dead_code)]
-    Fold(usize), Copy(String),
+    Fold(usize), Copy(String), ClearFeedback(u64),
     Speak(String, String, String, Option<String>),
     SpeakDone(String),
     SplitStart,
@@ -156,8 +321,11 @@ struct Card {
 pub struct PopupState {
     pub pinned: bool,
     editor: text_editor::Content,
-    request_seq: u64,
+    translation_seq: u64,
+    dictionary_seq: u64,
+    source: Option<String>,
     target: Option<String>,
+    active_source_id: Option<String>,
     cards: Vec<Card>,
     dict: Option<Status<DictEntry>>,
     history: HistoryStore,
@@ -165,12 +333,16 @@ pub struct PopupState {
     show_history: bool,
     search: String,
     speaking_key: Option<String>,
+    feedback: Option<(u64, String)>,
+    feedback_seq: u64,
     split_ratio: Option<f32>,
     pub dragging_split: bool,
 }
 
 fn source_lang(input: &str) -> &'static str {
-    if input.chars().any(|c| ('ぁ'..='ヿ').contains(&c)) { "ja" }
+    if input.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)) { "ja" }
+    else if input.chars().any(|c| ('\u{ac00}'..='\u{d7af}').contains(&c)) { "ko" }
+    else if input.chars().any(|c| ('\u{0400}'..='\u{04ff}').contains(&c)) { "ru" }
     else if smart_target_lang(input,None) == "en" { "zh-CHS" }
     else { "en" }
 }
@@ -229,68 +401,118 @@ impl PopupState {
     }
 
     fn invalidate(&mut self) {
-        self.request_seq += 1;
+        self.translation_seq += 1;
+        self.dictionary_seq += 1;
         self.cards.clear();
         self.dict = None;
     }
 
+    fn invalidate_translation_only(&mut self) {
+        self.translation_seq += 1;
+        self.cards.clear();
+    }
+
+    fn available_sources(cfg: &AppConfig) -> Vec<SourceOption> {
+        let mut list: Vec<SourceOption> = cfg
+            .translate_profiles
+            .iter()
+            .filter(|p| p.provider != scano_core::config::TranslateProviderKind::YoudaoFree)
+            .map(|p| SourceOption {
+                id: p.id.clone(),
+                label: source_display_name(p),
+            })
+            .collect();
+        if list.is_empty() {
+            let defaults = AppConfig::default();
+            list = defaults
+                .translate_profiles
+                .iter()
+                .filter(|p| p.provider != scano_core::config::TranslateProviderKind::YoudaoFree)
+                .map(|p| SourceOption {
+                    id: p.id.clone(),
+                    label: source_display_name(p),
+                })
+                .collect();
+        }
+        list
+    }
+
+    fn resolve_source(&self, cfg: &AppConfig) -> Option<SourceOption> {
+        let list = Self::available_sources(cfg);
+        if let Some(id) = &self.active_source_id
+            && let Some(found) = list.iter().find(|s| s.id == *id)
+        {
+            return Some(found.clone());
+        }
+        for preferred in &cfg.popup_enabled_ids {
+            if let Some(found) = list.iter().find(|s| s.id == *preferred) {
+                return Some(found.clone());
+            }
+        }
+        list.into_iter().next()
+    }
+
     fn start(&mut self, cfg: &AppConfig) -> Task<Event> {
-        let seq = self.request_seq;
+        self.start_inner(cfg, true)
+    }
+
+    fn start_inner(&mut self, cfg: &AppConfig, include_dict: bool) -> Task<Event> {
+        let t_seq = self.translation_seq;
+        let d_seq = self.dictionary_seq;
         let input = self.editor.text().trim().to_owned();
         if input.is_empty() { return Task::none() }
         let request = TranslateRequest {
-            from: "auto".into(),
+            from: self.source.clone().unwrap_or_else(|| "auto".into()),
             to: smart_target_lang(&input,self.target.as_deref()),
             texts: vec![input.clone()],
         };
         let mut tasks = vec![];
-        if is_dict_query(&input) {
+        if include_dict && is_dict_query(&input) {
             self.dict = Some(Status::Loading);
             tasks.push(Task::perform(async move {
                 YoudaoDictClient::new()?.lookup(&input).await
-            }, move |r| Event::Dictionary(seq,r.map(Arc::new).map_err(|e| e.to_string()))));
+            }, move |r| Event::Dictionary(d_seq,r.map(Arc::new).map_err(|e| e.to_string()))));
         }
+        let Some(chosen) = self.resolve_source(cfg) else {
+            return Task::batch(tasks);
+        };
+        self.active_source_id = Some(chosen.id.clone());
         let defaults = AppConfig::default();
-        let is_text_supported = |cfg: &AppConfig, id: &str| {
-            cfg.translate_profiles
-                .iter()
-                .find(|p| p.id == id)
-                .map_or(true, |p| {
-                    p.provider != scano_core::config::TranslateProviderKind::YoudaoFree
-                })
-        };
-        let mut active_ids: Vec<String> = cfg
-            .popup_enabled_ids
+        let profile = cfg
+            .translate_profiles
             .iter()
-            .filter(|id| is_text_supported(cfg, id))
-            .cloned()
-            .collect();
-        let sources = if active_ids.is_empty() {
-            active_ids = defaults.popup_enabled_ids.clone();
-            &defaults
-        } else {
-            cfg
-        };
-        for (i, id) in active_ids.iter().enumerate() {
-            let profile = sources.translate_profiles.iter().find(|p| p.id == *id).cloned();
-            self.cards.push(Card { id: id.clone(), folded: false, status: Status::Loading });
-            let req = request.clone();
-            tasks.push(Task::perform(async move {
+            .find(|p| p.id == chosen.id)
+            .or_else(|| defaults.translate_profiles.iter().find(|p| p.id == chosen.id))
+            .cloned();
+        self.cards.clear();
+        self.cards.push(Card {
+            id: chosen.id.clone(),
+            folded: false,
+            status: Status::Loading,
+        });
+        let req = request;
+        tasks.push(Task::perform(
+            async move {
                 let profile = profile.ok_or("找不到翻译源")?;
                 let id = profile.id.clone();
                 let engine = tokio::task::spawn_blocking(move || crate::pipeline::engine(&profile))
-                    .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
                 let mut response = engine.translate(&req).await.map_err(|e| e.to_string())?;
-                if response.translations.join("").trim().is_empty() { return Err("空译文".into()) }
+                if response.translations.join("").trim().is_empty() {
+                    return Err("空译文".into());
+                }
                 response.provider_id = id;
                 Ok(Arc::new(response))
-            },move |r| Event::Translation(seq,i,r)));
-        }
+            },
+            move |r| Event::Translation(t_seq, 0, r),
+        ));
         Task::batch(tasks)
     }
 
     pub fn clear_history(&mut self) {
-        self.cleared_at = Some(self.request_seq);
+        self.cleared_at = Some(self.translation_seq);
         self.history.clear();
     }
 
@@ -302,7 +524,7 @@ impl PopupState {
 
     // Replace the matching head as more sources finish, even if the window closes early.
     fn record(&mut self, limit: usize) {
-        if self.cleared_at == Some(self.request_seq) { return }
+        if self.cleared_at == Some(self.translation_seq) { return }
         let mut results = vec![];
         for card in &self.cards {
             if let Status::Ready(r) = &card.status {
@@ -339,12 +561,12 @@ impl PopupState {
                 self.editor.perform(action);
                 if edit {
                     self.invalidate();
-                    let seq = self.request_seq;
+                    let seq = self.translation_seq;
                     return Task::perform(async { tokio::time::sleep(Duration::from_millis(350)).await },
                         move |_| Start(seq))
                 }
             }
-            Start(seq) if seq == self.request_seq => return self.start(cfg),
+            Start(seq) if seq == self.translation_seq => return self.start(cfg),
             Prefill(value) => {
                 self.editor = text_editor::Content::with_text(&value);
                 self.show_history = false;
@@ -354,31 +576,89 @@ impl PopupState {
             Swap => {
                 if let Some(r) = self.primary() {
                     let value = r.translations.join("\n");
-                    self.target = Some(r.detected_source_lang.clone().filter(|s| !s.is_empty() && s != "auto")
-                        .unwrap_or_else(|| source_lang(&self.editor.text()).into()));
-                    return self.update(Prefill(value),cfg,clipboard)
+                    let prev_target = self.target.clone();
+                    let detected = r
+                        .detected_source_lang
+                        .clone()
+                        .filter(|s| !s.is_empty() && s != "auto");
+                    let next_target = self
+                        .source
+                        .clone()
+                        .or(detected)
+                        .unwrap_or_else(|| source_lang(&self.editor.text()).into());
+                    self.source = prev_target;
+                    self.target = Some(next_target);
+                    return self.update(Prefill(value), cfg, clipboard);
+                } else if self.source.is_some() || self.target.is_some() {
+                    std::mem::swap(&mut self.source, &mut self.target);
+                    if !self.editor.text().trim().is_empty() {
+                        self.invalidate();
+                        return self.start(cfg);
+                    }
+                }
+            }
+            SelectSourceLang(lang) => {
+                self.source = lang.0.code().map(str::to_owned);
+                if !self.editor.text().trim().is_empty() {
+                    self.invalidate();
+                    return self.start(cfg);
                 }
             }
             SelectTarget(lang) => {
                 self.target = lang.code().map(str::to_owned);
-                self.invalidate();
-                return self.start(cfg)
+                if !self.editor.text().trim().is_empty() {
+                    self.invalidate();
+                    return self.start(cfg);
+                }
+            }
+            SelectSource(src) => {
+                self.active_source_id = Some(src.id);
+                if !self.editor.text().trim().is_empty() {
+                    self.invalidate_translation_only();
+                    return self.start_inner(cfg, self.dict.is_none());
+                }
+            }
+            NextSource => {
+                let list = Self::available_sources(cfg);
+                if !list.is_empty() {
+                    let cur = self.resolve_source(cfg).map(|s| s.id);
+                    let pos = cur
+                        .as_deref()
+                        .and_then(|id| list.iter().position(|s| s.id == id))
+                        .unwrap_or(0);
+                    let next = &list[(pos + 1) % list.len()];
+                    self.active_source_id = Some(next.id.clone());
+                    if !self.editor.text().trim().is_empty() {
+                        self.invalidate_translation_only();
+                        return self.start_inner(cfg, self.dict.is_none());
+                    }
+                }
+            }
+            RetryCurrent => {
+                if !self.editor.text().trim().is_empty() {
+                    self.invalidate_translation_only();
+                    return self.start_inner(cfg, self.dict.is_none());
+                }
             }
             ClearInput => {
                 self.editor = text_editor::Content::new();
                 self.invalidate();
             }
-            Translation(seq,i,result) if seq == self.request_seq => {
+            Translation(seq, i, result) if seq == self.translation_seq => {
                 let ok = result.is_ok();
                 if let Some(card) = self.cards.get_mut(i) {
                     card.status = result.into();
-                    if ok { self.record(cfg.general.history_limit) }
+                    if ok {
+                        self.record(cfg.general.history_limit)
+                    }
                 }
             }
-            Dictionary(seq,result) if seq == self.request_seq => {
+            Dictionary(seq, result) if seq == self.dictionary_seq => {
                 let ok = result.is_ok();
                 self.dict = Some(result.into());
-                if ok { self.record(cfg.general.history_limit) }
+                if ok {
+                    self.record(cfg.general.history_limit)
+                }
             }
             Speak(key, value, lang, url) => {
                 if self.speaking_key.as_deref() == Some(key.as_str()) {
@@ -396,7 +676,7 @@ impl PopupState {
             SplitStart => self.dragging_split = true,
             SplitMove(ratio) => {
                 if self.dragging_split {
-                    self.split_ratio = Some(ratio.clamp(0.18, 0.65));
+                    self.split_ratio = Some(ratio.clamp(0.25, 0.75));
                 }
             }
             SplitEnd => self.dragging_split = false,
@@ -404,9 +684,32 @@ impl PopupState {
                 self.split_ratio = None;
                 self.dragging_split = false;
             }
-            Copy(value) => if let Some(c) = clipboard {
-                if let Err(e) = c.set_text(value) { eprintln!("{e}") }
-            },
+            Copy(value) => {
+                self.feedback_seq += 1;
+                let fseq = self.feedback_seq;
+                let msg = match clipboard {
+                    Some(c) => match c.set_text(value) {
+                        Ok(()) => "已复制译文".to_string(),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            "无法访问剪贴板，请重试".to_string()
+                        }
+                    },
+                    None => "无法访问剪贴板，请重试".to_string(),
+                };
+                self.feedback = Some((fseq, msg));
+                return Task::perform(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    },
+                    move |()| ClearFeedback(fseq),
+                );
+            }
+            ClearFeedback(fseq) => {
+                if self.feedback.as_ref().is_some_and(|(s, _)| *s == fseq) {
+                    self.feedback = None;
+                }
+            }
             Fold(i) => if let Some(c) = self.cards.get_mut(i) { c.folded = !c.folded },
             Pin => self.pinned = !self.pinned,
             History => self.show_history = !self.show_history,
@@ -420,7 +723,7 @@ impl PopupState {
         Task::none()
     }
 
-    pub fn view(&self, font_size: u8) -> Element<'_, Event> {
+    pub fn view(&self, cfg: &AppConfig, font_size: u8) -> Element<'_, Event> {
         use Event::*;
         let body_sz = font_size.clamp(14, 26) as f32;
         let sub_sz = (body_sz - 3.0).max(13.5);
@@ -430,25 +733,43 @@ impl PopupState {
         let has_input = !trimmed.is_empty();
         let char_count = input.chars().count();
         let target = smart_target_lang(&input, self.target.as_deref());
+        let selected_source_lang = SourceLang(TargetLang::from_code(self.source.as_deref()));
         let selected_target = TargetLang::from_code(self.target.as_deref());
-        let detected = self
+        let sources = Self::available_sources(cfg);
+        let selected_source = self.resolve_source(cfg);
+        let next_source_tip: Option<String> = if sources.len() > 1 {
+            let cur_idx = selected_source
+                .as_ref()
+                .and_then(|cur| sources.iter().position(|s| s.id == cur.id))
+                .unwrap_or(0);
+            Some(format!("切换到 {}", sources[(cur_idx + 1) % sources.len()].label))
+        } else {
+            None
+        };
+        let detected_engine = self
             .primary()
             .and_then(|r| r.detected_source_lang.as_deref())
-            .filter(|s| !s.is_empty() && *s != "auto")
-            .unwrap_or_else(|| source_lang(&input));
-        let source_title = if has_input {
-            lang_label(detected).to_string()
+            .filter(|s| !s.is_empty() && *s != "auto");
+        let speak_src_lang = self
+            .source
+            .as_deref()
+            .or(detected_engine)
+            .unwrap_or_else(|| source_lang(&input))
+            .to_string();
+        let detected_hint = if self.source.is_none() {
+            detected_engine.map(|code| format!("· {}", lang_label(code)))
         } else {
-            "自动检测".to_string()
+            None
         };
-        let is_loading = self.cards.iter().any(|c| matches!(c.status, Status::Loading))
-            || matches!(self.dict, Some(Status::Loading));
+        let trans_loading = self.cards.iter().any(|c| matches!(c.status, Status::Loading));
+        let dict_loading = matches!(self.dict, Some(Status::Loading));
+        let trans_error = self.cards.iter().any(|c| matches!(c.status, Status::Error(_)));
         let primary_text = self.primary().map(|r| r.translations.join("\n"));
         let has_reply = primary_text.is_some() || matches!(self.dict, Some(Status::Ready(_)));
 
-        let tide = if self.show_history {
+        let tide = if self.show_history || trans_error {
             Tide::Idle
-        } else if is_loading || has_reply {
+        } else if trans_loading || dict_loading || has_reply {
             Tide::Speaking
         } else {
             Tide::Listening
@@ -737,68 +1058,75 @@ impl PopupState {
             .push(container(text("")).width(4))
             .push(win_ctrls(true));
 
-        // Row 2: Dedicated language bar, mathematically centered at exact 50% width
-        // directly above the vertical hairline divider.
-        let swap_color = if self.primary().is_some() {
+        // ── Constant 1 + 1 Dual-Pane Workspace (Language bar + Split aligned to the exact same divider x) ──
+        let can_swap = self.primary().is_some() || self.source.is_some() || self.target.is_some();
+        let swap_tip = if self.primary().is_some() {
+            "互换语言并反向翻译"
+        } else {
+            "互换源语言与目标语言"
+        };
+        let swap_color = if can_swap {
             theme::INK
         } else {
             theme::TERTIARY
         };
-        let lang_bar = row![
-            container(text(source_title).size(14).color(theme::SECONDARY))
-                .width(Fill)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 14.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                })
-                .align_x(Alignment::End),
-            tip(
-                bar_btn(Icon::Swap, 15.5, swap_color, self.primary().map(|_| Swap)).into(),
-                "互换语言",
-            ),
-            container(
-                pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
+        let speaking = self.speaking_key.clone();
+        let split_ratio = self.split_ratio;
+        let make_workspace = move |avail: Size| -> Element<'_, Event> {
+            let split_w = 9.0_f32;
+            let usable = (avail.width - split_w).max(400.0);
+            let ratio = split_ratio.unwrap_or(0.5).clamp(0.25, 0.75);
+            let left_px = (usable * ratio).clamp(200.0, (usable - 200.0).max(200.0));
+            let col_pad = 20.0_f32;
+
+            let mut left_lang = row![
+                pick_list(SOURCE_LANGS, Some(selected_source_lang), SelectSourceLang)
                     .text_size(14)
                     .padding(Padding::from([4, 6]))
                     .style(theme::pick_list_plain)
                     .menu_style(theme::menu),
-            )
-            .width(Fill)
-            .padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 14.0,
-            })
-            .align_x(Alignment::Start),
-        ]
-        .height(42)
-        .align_y(Center);
-
-        // ── 1 + N Multi-Column Workspace (1 source left + N uniform engines right) ──
-        let n_dict = usize::from(self.dict.is_some());
-        let n_right = (n_dict + self.cards.len()).max(1);
-        let total_cols = 1 + n_right;
-
-        let speaking = self.speaking_key.clone();
-        let split_ratio = self.split_ratio;
-        let make_workspace = move |avail: Size| -> Element<'_, Event> {
-            let default_ratio = 1.0 / (total_cols as f32);
-            let ratio = split_ratio.unwrap_or(default_ratio).clamp(0.18, 0.65);
-            let split_w = 9.0_f32;
-            let left_px = (avail.width * ratio)
-                .max(180.0)
-                .min((avail.width - 200.0 - split_w).max(180.0));
-            let right_avail = (avail.width - left_px - split_w).max(180.0);
-            let fits_right = right_avail / (n_right as f32) >= 196.0;
-            let col_pad = if total_cols >= 4 { 14.0 } else { 20.0 };
-            let right_col_w = if fits_right {
-                Fill
-            } else {
-                Length::Fixed(216.0)
-            };
+            ]
+            .spacing(4)
+            .align_y(Center);
+            if let Some(hint) = &detected_hint {
+                left_lang = left_lang.push(text(hint.clone()).size(13).color(theme::TERTIARY));
+            }
+            let swap_w = 34.0_f32;
+            let lang_left_w = (left_px + split_w * 0.5 - swap_w * 0.5).max(0.0);
+            let lang_bar = row![
+                container(left_lang)
+                    .width(Length::Fixed(lang_left_w))
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .align_x(Alignment::End),
+                container(tip(
+                    bar_btn(Icon::Swap, 15.5, swap_color, can_swap.then_some(Swap)).into(),
+                    swap_tip,
+                ))
+                .width(Length::Fixed(swap_w))
+                .center_x(swap_w),
+                container(
+                    pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
+                        .text_size(14)
+                        .padding(Padding::from([4, 6]))
+                        .style(theme::pick_list_plain)
+                        .menu_style(theme::menu),
+                )
+                .width(Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 12.0,
+                })
+                .align_x(Alignment::Start),
+            ]
+            .height(42)
+            .align_y(Center);
 
             let small_btn = |kind: Icon, color: Color, label: &'static str, ev: Event| {
                 tip(
@@ -856,7 +1184,7 @@ impl PopupState {
                     .push(speak_btn(
                         "src",
                         input.clone(),
-                        source_lang(&input).into(),
+                        speak_src_lang.clone(),
                         None,
                         "朗读原文",
                     ))
@@ -883,7 +1211,7 @@ impl PopupState {
                                 .placeholder("写下或粘贴你想翻译的句子…")
                                 .style(editor_style)
                                 .on_action(Edit),
-                            container(text("")).height(110),
+                            container(text("")).height(132),
                         ]
                         .width(Fill),
                     )
@@ -904,80 +1232,190 @@ impl PopupState {
                 left: 0.0,
             });
 
-            // Build right-side columns (all 100% uniform header + hairline + body)
-            let mut right_cols: Vec<Element<'_, Event>> = Vec::with_capacity(n_right);
+            // Right column: always a single unified translation + dictionary pane
+            // with an explicit engine picker and one-click cycle switch.
+            let card = self.cards.first();
+            let ready_text = card.and_then(|c| match &c.status {
+                Status::Ready(r) => Some(r.translations.join("\n")),
+                _ => None,
+            });
+            let right_title = if self.dict.is_some() {
+                "译文 · 词典"
+            } else {
+                "译文"
+            };
+            let mut right_hdr = row![
+                text(right_title)
+                    .size(13)
+                    .font(theme::ui_semibold())
+                    .color(theme::SECONDARY),
+                container(
+                    pick_list(sources.clone(), selected_source.clone(), SelectSource)
+                        .text_size(12.5)
+                        .padding(Padding::from([3, 7]))
+                        .style(theme::pick_list_plain)
+                        .menu_style(theme::menu),
+                )
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 6.0,
+                }),
+            ]
+            .spacing(2)
+            .height(32)
+            .align_y(Center);
 
-            if !has_input && self.dict.is_none() && self.cards.is_empty() {
-                let empty_hdr = row![
-                    text("译文")
-                        .size(13)
-                        .font(theme::ui_semibold())
-                        .color(theme::SECONDARY),
-                ]
-                .height(32)
-                .align_y(Center);
-                let empty_body = container(
-                    column![
+            if let Some(tip_text) = &next_source_tip {
+                right_hdr = right_hdr.push(
+                    tooltip(
+                        button(
+                            container(icon(Icon::Swap, 13.0, theme::GLYPH))
+                                .width(26)
+                                .height(26)
+                                .center_x(26)
+                                .center_y(26),
+                        )
+                        .width(26)
+                        .height(26)
+                        .padding(0)
+                        .style(theme::btn_ghost)
+                        .on_press(NextSource),
+                        container(text(tip_text.clone()).size(11).color(theme::FLOAT_TEXT))
+                            .padding(Padding::from([3, 7]))
+                            .style(theme::tooltip_box),
+                        tooltip::Position::Bottom,
+                    )
+                    .gap(6),
+                );
+            }
+            right_hdr = right_hdr.push(container(text("")).width(Fill));
+
+            if let Some(value) = &ready_text {
+                right_hdr = right_hdr.push(speak_btn(
+                    "card:0",
+                    value.clone(),
+                    target.clone(),
+                    None,
+                    "朗读译文",
+                ));
+            }
+
+            let mut right_body = column![].spacing(14).padding(Padding {
+                top: 12.0,
+                right: 0.0,
+                bottom: 132.0,
+                left: 0.0,
+            });
+
+            if !has_input && self.dict.is_none() && card.is_none() {
+                right_body = right_body
+                    .push(
                         text("在左侧开始输入，")
                             .size(body_sz)
                             .font(theme::serif())
                             .color(theme::SECONDARY),
+                    )
+                    .push(
                         text("或轻点下方胶囊，直接截图翻译。")
                             .size(body_sz)
                             .font(theme::serif())
                             .color(theme::TERTIARY),
-                    ]
-                    .spacing(10),
-                )
-                .padding(Padding {
-                    top: 14.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                });
-                right_cols.push(
-                    column![empty_hdr, h_divider(), empty_body]
-                        .width(Fill)
-                        .height(Fill)
-                        .into(),
-                );
+                    );
             } else {
-                if let Some(status) = &self.dict {
-                    let dict_hdr = row![
-                        text("词典")
-                            .size(13)
-                            .font(theme::ui_semibold())
-                            .color(theme::SECONDARY),
-                    ]
-                    .height(32)
-                    .align_y(Center);
-                    let mut dict = column![].spacing(8).padding(Padding {
-                        top: 12.0,
-                        right: 0.0,
-                        bottom: 110.0,
-                        left: 0.0,
-                    });
-                    match status {
+                if let Some(c) = card {
+                    match &c.status {
                         Status::Loading => {
-                            dict = dict.push(
-                                text("正在查阅词典")
-                                    .size(body_sz)
-                                    .font(theme::serif())
-                                    .color(theme::SECONDARY),
+                            right_body = right_body.push(
+                                text("正在翻译…")
+                                    .size(14)
+                                    .color(theme::TERTIARY),
                             );
                         }
                         Status::Error(e) => {
-                            dict = dict.push(
-                                text(e.clone())
-                                    .size(15)
+                            let mut err_actions = row![
+                                button(
+                                    row![
+                                        icon(Icon::Refresh, 13.0, theme::INK),
+                                        text("重试").size(12.5).color(theme::INK),
+                                    ]
+                                    .spacing(5)
+                                    .align_y(Center),
+                                )
+                                .padding(Padding::from([5, 10]))
+                                .style(theme::btn_ghost)
+                                .on_press(RetryCurrent),
+                            ]
+                            .spacing(6)
+                            .align_y(Center);
+                            if sources.len() > 1 {
+                                err_actions = err_actions.push(
+                                    button(
+                                        row![
+                                            icon(Icon::Swap, 13.0, theme::SECONDARY),
+                                            text("换个翻译源").size(12.5).color(theme::SECONDARY),
+                                        ]
+                                        .spacing(5)
+                                        .align_y(Center),
+                                    )
+                                    .padding(Padding::from([5, 10]))
+                                    .style(theme::btn_ghost)
+                                    .on_press(NextSource),
+                                );
+                            }
+                            right_body = right_body.push(
+                                column![
+                                    text(e.clone()).size(14).color(theme::INK),
+                                    err_actions,
+                                ]
+                                .spacing(8),
+                            );
+                        }
+                        Status::Ready(_) => {
+                            right_body = right_body.push(
+                                text(ready_text.unwrap_or_default())
+                                    .size(body_sz)
                                     .font(theme::serif())
-                                    .color(theme::INK),
+                                    .line_height(1.52)
+                                    .color(theme::REPLY),
+                            );
+                        }
+                    }
+                }
+
+                if let Some(status) = &self.dict {
+                    if card.is_some() {
+                        right_body = right_body.push(
+                            container(h_divider()).padding(Padding {
+                                top: 4.0,
+                                right: 0.0,
+                                bottom: 2.0,
+                                left: 0.0,
+                            }),
+                        );
+                    }
+                    right_body = right_body.push(
+                        text("词典")
+                            .size(12.5)
+                            .font(theme::ui_semibold())
+                            .color(theme::SECONDARY),
+                    );
+                    match status {
+                        Status::Loading => {
+                            right_body = right_body.push(
+                                text("正在查阅词典…").size(14).color(theme::TERTIARY),
+                            );
+                        }
+                        Status::Error(e) => {
+                            right_body = right_body.push(
+                                text(e.clone()).size(13.5).color(theme::SECONDARY),
                             );
                         }
                         Status::Ready(d) => {
-                            dict = dict.push(
+                            right_body = right_body.push(
                                 text(d.word.clone())
-                                    .size((body_sz + 4.0).min(28.0))
+                                    .size((body_sz + 3.0).min(26.0))
                                     .font(theme::serif_semibold())
                                     .color(theme::INK),
                             );
@@ -1012,7 +1450,7 @@ impl PopupState {
                                     .on_press(Speak(dkey, d.word.clone(), "en".into(), url.clone())),
                                 );
                             }
-                            dict = dict.push(phones.wrap());
+                            right_body = right_body.push(phones.wrap());
                             for (pos, meaning) in &d.definitions {
                                 let line = if pos.is_empty() {
                                     row![text(meaning.clone())
@@ -1030,10 +1468,10 @@ impl PopupState {
                                     .spacing(6)
                                     .align_y(Alignment::End)
                                 };
-                                dict = dict.push(line);
+                                right_body = right_body.push(line);
                             }
                             for (a, b) in &d.examples {
-                                dict = dict.push(
+                                right_body = right_body.push(
                                     column![
                                         text(a.clone())
                                             .size(14.0)
@@ -1046,104 +1484,10 @@ impl PopupState {
                             }
                         }
                     }
-                    right_cols.push(
-                        column![
-                            dict_hdr,
-                            h_divider(),
-                            scrollable(dict)
-                                .width(Fill)
-                                .height(Fill)
-                                .direction(theme::slim_scrollbar_dir())
-                                .style(theme::scrollable),
-                        ]
-                        .width(Fill)
-                        .height(Fill)
-                        .into(),
-                    );
-                }
-
-                for (idx, c) in self.cards.iter().enumerate() {
-                    let label = match &c.status {
-                        Status::Ready(r) => r.provider_name.as_str(),
-                        _ => c.id.as_str(),
-                    };
-                    let ready_text = match &c.status {
-                        Status::Ready(r) => Some(r.translations.join("\n")),
-                        _ => None,
-                    };
-
-                    let mut hdr = row![
-                        text(label.to_string())
-                            .size(13)
-                            .font(theme::ui_semibold())
-                            .color(theme::SECONDARY),
-                        container(text("")).width(Fill),
-                    ]
-                    .spacing(2)
-                    .height(32)
-                    .align_y(Center);
-
-                    if let Some(value) = &ready_text {
-                        let ckey = format!("card:{idx}");
-                        hdr = hdr
-                            .push(speak_btn(
-                                &ckey,
-                                value.clone(),
-                                target.clone(),
-                                None,
-                                "朗读译文",
-                            ))
-                            .push(small_btn(
-                                Icon::Copy,
-                                theme::GLYPH,
-                                "复制译文",
-                                Copy(value.clone()),
-                            ));
-                    }
-
-                    let body_text: Element<'_, Event> = match &c.status {
-                        Status::Loading => text("正在翻译…")
-                            .size(14)
-                            .color(theme::TERTIARY)
-                            .into(),
-                        Status::Error(e) => text(e.clone())
-                            .size(14)
-                            .color(theme::INK)
-                            .into(),
-                        Status::Ready(_) => text(ready_text.unwrap_or_default())
-                            .size(body_sz)
-                            .font(theme::serif())
-                            .line_height(1.48)
-                            .color(theme::REPLY)
-                            .into(),
-                    };
-
-                    let col_body = container(body_text).width(Fill).padding(Padding {
-                        top: 12.0,
-                        right: 0.0,
-                        bottom: 110.0,
-                        left: 0.0,
-                    });
-
-                    right_cols.push(
-                        column![
-                            hdr,
-                            h_divider(),
-                            scrollable(col_body)
-                                .width(Fill)
-                                .height(Fill)
-                                .direction(theme::slim_scrollbar_dir())
-                                .style(theme::scrollable),
-                        ]
-                        .width(Fill)
-                        .height(Fill)
-                        .into(),
-                    );
                 }
             }
 
-            // Draggable main split handle (source <-> translation area ONLY;
-            // double-click resets to automatic equal width).
+            // Draggable main split handle (source <-> translation; double-click resets 50/50).
             let main_split = mouse_area(
                 container(v_divider())
                     .width(Length::Fixed(split_w))
@@ -1154,74 +1498,65 @@ impl PopupState {
             .on_double_click(SplitReset)
             .interaction(iced::mouse::Interaction::ResizingHorizontally);
 
-            let mut strip = row![].height(Fill);
-            let last = right_cols.len().saturating_sub(1);
-            for (i, col_el) in right_cols.into_iter().enumerate() {
-                if i > 0 {
-                    strip = strip.push(v_divider());
-                }
-                let wrapped = container(col_el).width(right_col_w).height(Fill).padding(
-                    Padding {
-                        top: 4.0,
-                        right: if i == last {
-                            if fits_right { 0.0 } else { 8.0 }
-                        } else {
-                            col_pad
-                        },
-                        bottom: 0.0,
-                        left: if i == 0 { col_pad - 4.0 } else { col_pad },
-                    },
-                );
-                strip = strip.push(wrapped);
-            }
-
-            let right_area: Element<'_, Event> = if fits_right {
-                container(strip.width(Fill))
-                    .width(Fill)
-                    .height(Fill)
-                    .into()
-            } else {
-                scrollable(strip)
-                    .width(Fill)
-                    .height(Fill)
-                    .direction(theme::slim_h_scrollbar_dir())
-                    .style(theme::scrollable)
-                    .into()
-            };
-
-            row![left_col, main_split, right_area]
+            let right_area = container(
+                column![
+                    right_hdr,
+                    h_divider(),
+                    scrollable(right_body.width(Fill))
+                        .width(Fill)
+                        .height(Fill)
+                        .direction(theme::slim_scrollbar_dir())
+                        .style(theme::scrollable),
+                ]
                 .width(Fill)
-                .height(Fill)
-                .into()
-        };
+                .height(Fill),
+            )
+            .width(Fill)
+            .height(Fill)
+            .padding(Padding {
+                top: 4.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: col_pad - 4.0,
+            });
 
-        let body = container(
             column![
                 lang_bar,
                 h_divider(),
-                responsive(make_workspace),
+                row![left_col, main_split, right_area]
+                    .width(Fill)
+                    .height(Fill),
             ]
             .width(Fill)
-            .height(Fill),
-        )
-        .width(Fill)
-        .height(Fill)
-        .padding(Padding {
-            top: 2.0,
-            right: 28.0,
-            bottom: 0.0,
-            left: 28.0,
-        });
+            .height(Fill)
+            .into()
+        };
+
+        let body = container(responsive(make_workspace))
+            .width(Fill)
+            .height(Fill)
+            .padding(Padding {
+                top: 2.0,
+                right: 28.0,
+                bottom: 0.0,
+                left: 28.0,
+            });
 
         let content = column![titlebar, body].width(Fill).height(Fill);
 
         // ── Floating Bottom Capsule (ONE solid ink circle in the middle) ────
-        let caption = if is_loading {
+        let caption = if let Some((_, msg)) = &self.feedback {
+            msg.clone()
+        } else if trans_error {
+            "翻译失败，请重试".to_string()
+        } else if trans_loading {
             "正在翻译".to_string()
-        } else if let Some(r) = self.primary() {
-            format!("译自 {}", r.provider_name)
+        } else if primary_text.is_some() {
+            "翻译完成".to_string()
+        } else if dict_loading {
+            "正在查词".to_string()
         } else {
-            "准备就绪".to_string()
+            "输入文字或截图翻译".to_string()
         };
 
         let left_circle = tip_top(
@@ -1335,11 +1670,11 @@ mod tests {
         let mut p = PopupState::default();
         let cfg = AppConfig::default();
         let _ = p.update(Event::Prefill("hello".into()),&cfg,&mut None);
-        let old = p.request_seq;
+        let old = p.translation_seq;
         let _ = p.update(Event::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('x'))),&cfg,&mut None);
         let _ = p.update(Event::Start(old),&cfg,&mut None);
         assert!(p.cards.is_empty());
-        let _ = p.update(Event::Start(p.request_seq),&cfg,&mut None);
+        let _ = p.update(Event::Start(p.translation_seq),&cfg,&mut None);
         let _ = p.update(Event::Translation(old,0,Ok(ready())),&cfg,&mut None);
         let _ = p.update(Event::Dictionary(old,Err("stale".into())),&cfg,&mut None);
         assert!(matches!(p.cards[0].status,Status::Loading));
@@ -1357,9 +1692,48 @@ mod tests {
         assert_eq!(p.editor.text(),"你好");
         assert_eq!(p.target.as_deref(),Some("en"));
         assert!(p.dict.is_none());
-        assert_eq!(p.cards.len(),3);
+        assert_eq!(p.cards.len(),1);
         assert!(matches!(p.cards[0].status,Status::Loading));
     }
+    #[test]
+    fn switching_source_preserves_in_flight_dictionary() {
+        let mut p = PopupState::default();
+        let cfg = AppConfig::default();
+        let _ = p.update(Event::Prefill("beautiful".into()), &cfg, &mut None);
+        let d_seq = p.dictionary_seq;
+        assert!(matches!(p.dict, Some(Status::Loading)));
+        let _ = p.update(Event::NextSource, &cfg, &mut None);
+        let _ = p.update(Event::NextSource, &cfg, &mut None);
+        assert_eq!(p.dictionary_seq, d_seq);
+        let entry = Arc::new(DictEntry {
+            word: "beautiful".into(),
+            uk_phone: Some("ˈbjuːtɪfl".into()),
+            us_phone: None,
+            uk_speech_url: None,
+            us_speech_url: None,
+            definitions: vec![("adj.".into(), "美丽的".into())],
+            examples: vec![],
+        });
+        let _ = p.update(Event::Dictionary(d_seq, Ok(entry)), &cfg, &mut None);
+        assert!(matches!(p.dict, Some(Status::Ready(_))));
+    }
+
+    #[test]
+    fn switching_source_during_debounce_still_starts_dictionary() {
+        let mut p = PopupState::default();
+        let cfg = AppConfig::default();
+        for ch in "apple".chars() {
+            let _ = p.update(
+                Event::Edit(text_editor::Action::Edit(text_editor::Edit::Insert(ch))),
+                &cfg,
+                &mut None,
+            );
+        }
+        assert!(p.dict.is_none());
+        let _ = p.update(Event::NextSource, &cfg, &mut None);
+        assert!(matches!(p.dict, Some(Status::Loading)));
+    }
+
     #[test]
     fn overlay_handoff_replaces_window_and_dispatches_all_paragraphs() {
         use crate::{Action, App, Msg, Pane, Sheet, WindowKind, pipeline::Document};
@@ -1396,7 +1770,7 @@ mod tests {
         let (&popup_id,WindowKind::Popup(p)) = app.windows.iter().next().unwrap() else { panic!() };
         assert!(p.pinned);
         assert_eq!(p.editor.text(),"first\nsecond");
-        assert_eq!(p.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),["volcengine","bing","google"]);
+        assert_eq!(p.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),["volcengine"]);
         assert!(p.cards.iter().all(|c| matches!(c.status,Status::Loading)));
         let _ = app.update(Msg::Popup(popup_id,Event::Blur));
         assert!(app.windows.contains_key(&popup_id));

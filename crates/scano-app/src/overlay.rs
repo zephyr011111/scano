@@ -323,22 +323,30 @@ impl Pane {
                     .style(theme::btn_icon_capsule(active))
                     .on_press(Msg::Do(self.id, action))
                 };
+                let engine_name = crate::popup::source_short_label(profile);
                 let source = if sheet.doc.ocr_offline {
-                    format!("离线 · {profile}")
+                    format!("换源 · 离线/{engine_name}")
                 } else {
-                    profile.to_string()
+                    format!("换源 · {engine_name}")
                 };
-                let switch_btn = button(
-                    row![
-                        icon(Icon::Refresh, 13.0, theme::FLOAT_TEXT),
-                        text(source).size(12).color(theme::FLOAT_TEXT),
-                    ]
-                    .spacing(5)
-                    .align_y(Center),
+                let switch_btn = tooltip(
+                    button(
+                        row![
+                            icon(Icon::Refresh, 13.0, theme::FLOAT_TEXT),
+                            text(source).size(12).color(theme::FLOAT_TEXT),
+                        ]
+                        .spacing(5)
+                        .align_y(Center),
+                    )
+                    .padding(Padding::from([5, 9]))
+                    .style(theme::btn_icon_capsule(false))
+                    .on_press(Msg::Do(self.id, Switch)),
+                    container(text("点击切换翻译源").size(11).color(theme::FLOAT_TEXT))
+                        .padding(Padding::from([3, 7]))
+                        .style(theme::tooltip_box),
+                    tooltip::Position::Top,
                 )
-                .padding(Padding::from([5, 9]))
-                .style(theme::btn_icon_capsule(false))
-                .on_press(Msg::Do(self.id, Switch));
+                .gap(6);
                 let close_btn = tooltip(
                     button(icon(Icon::Close, 13.5, theme::FLOAT_TEXT))
                         .padding(Padding::from([5, 6]))
@@ -350,15 +358,21 @@ impl Pane {
                     tooltip::Position::Top,
                 )
                 .gap(6);
+                let compare_label = if sheet.original() {
+                    "查看译文"
+                } else {
+                    "查看原文"
+                };
                 let content = row![
-                    tb(Icon::Eye, "原文", Compare, sheet.original()),
+                    tb(Icon::Eye, compare_label, Compare, sheet.original()),
                     switch_btn,
                     toolbar_sep(),
-                    tb(Icon::Copy, "译文", CopyText, false),
-                    tb(Icon::FileText, "原文", CopySource, false),
+                    tb(Icon::Copy, "复制译文", CopyText, false),
+                    tb(Icon::FileText, "复制原文", CopySource, false),
+                    tb(Icon::Save, "保存图片", Save, false),
                     toolbar_sep(),
                     tb(Icon::Pin, "钉屏", Pin, false),
-                    tb(Icon::ExternalLink, "双栏", ToPopup, false),
+                    tb(Icon::ExternalLink, "窗口", ToPopup, false),
                     toolbar_sep(),
                     close_btn,
                 ]
@@ -372,9 +386,13 @@ impl Pane {
                 let content = row![
                     text(e).size(13).color(FLOAT_ERROR_TEXT),
                     toolbar_sep(),
-                    button(text("关闭").size(13))
+                    button(text("换源重试").size(12.5).color(theme::FLOAT_TEXT))
                         .padding(Padding::from([4, 9]))
-                        .style(theme::btn_toolbar(false))
+                        .style(theme::btn_icon_capsule(false))
+                        .on_press(Msg::Do(self.id, Switch)),
+                    button(text("关闭").size(12.5).color(theme::FLOAT_TEXT))
+                        .padding(Padding::from([4, 9]))
+                        .style(theme::btn_icon_capsule(false))
                         .on_press(Msg::Do(self.id, Close)),
                 ]
                 .spacing(8)

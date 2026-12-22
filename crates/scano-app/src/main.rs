@@ -627,7 +627,7 @@ impl App {
                 return resizable_frame(
                     id,
                     state
-                        .view(self.cfg.general.font_size)
+                        .view(&self.cfg, self.cfg.general.font_size)
                         .map(move |e| Msg::Popup(id, e)),
                 );
             }
@@ -1106,14 +1106,16 @@ impl App {
                                 && !self.cfg.translate_profiles.is_empty()
                             {
                                 sess.index = (sess.index + 1) % self.cfg.translate_profiles.len();
-                                let next_label = self
-                                    .cfg
-                                    .translate_profiles
-                                    .get(sess.index)
-                                    .map(|p| p.id.clone())
-                                    .unwrap_or_default();
-                                sess.host
-                                    .send(OverlayCommand::SetLoading(format!("切换至 {next_label}…")));
+                                let next_label = crate::popup::source_short_label(
+                                    self.cfg
+                                        .translate_profiles
+                                        .get(sess.index)
+                                        .map(|p| p.id.as_str())
+                                        .unwrap_or(""),
+                                );
+                                sess.host.send(OverlayCommand::SetLoading(format!(
+                                    "切换至 {next_label}…"
+                                )));
                                 if let Some(sheet) = &sess.sheet {
                                     let doc = (*sheet.doc).clone();
                                     let idx = sess.index;
@@ -1126,7 +1128,14 @@ impl App {
                                     let ocr = sess.ocr;
                                     let idx = sess.index;
                                     return Task::perform(
-                                        pipeline::process(img, region, ocr, self.cfg.clone(), idx),
+                                        pipeline::process_with_race(
+                                            img,
+                                            region,
+                                            ocr,
+                                            self.cfg.clone(),
+                                            idx,
+                                            false,
+                                        ),
                                         |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
                                     );
                                 }
@@ -1142,6 +1151,20 @@ impl App {
                                         sess.host.send(OverlayCommand::SetStatus(format!("复制失败: {e}")));
                                     } else {
                                         sess.host.send(OverlayCommand::SetStatus("已复制译文".into()));
+                                    }
+                                }
+                            }
+                        }
+                        OverlayAction::CopySource => {
+                            if let Some(sess) = &self.win_overlay
+                                && let Some(sheet) = &sess.sheet
+                                && let Some(text) = sheet.copy(CopySource)
+                            {
+                                if let Some(c) = &mut self.clipboard {
+                                    if let Err(e) = c.set_text(text) {
+                                        sess.host.send(OverlayCommand::SetStatus(format!("复制失败: {e}")));
+                                    } else {
+                                        sess.host.send(OverlayCommand::SetStatus("已复制原文".into()));
                                     }
                                 }
                             }
@@ -1182,13 +1205,18 @@ impl App {
             Msg::WinOverlayDone(result) => {
                 use scano_win::overlay_host::OverlayCommand;
                 match result {
-                    Ok(Output::Ocr(text)) => {
+                    Ok(Output::Text(text)) => {
                         self.win_overlay = None;
-                        if let Some(c) = &mut self.clipboard
-                            && !text.is_empty()
-                        {
-                            let _ = c.set_text(text.clone());
-                        }
+                        let status = if text.is_empty() {
+                            "未识别到文字".to_string()
+                        } else if let Some(c) = &mut self.clipboard {
+                            match c.set_text(text.clone()) {
+                                Ok(()) => "已自动复制到剪贴板".to_string(),
+                                Err(e) => format!("复制失败：{e}"),
+                            }
+                        } else {
+                            "识别完成".to_string()
+                        };
                         let (ocr_id, open) = window::open(window::Settings {
                             size: iced::Size::new(560., 420.),
                             min_size: Some(iced::Size::new(380., 280.)),
@@ -1198,15 +1226,26 @@ impl App {
                             level: window::Level::AlwaysOnTop,
                             ..Default::default()
                         });
-                        self.windows
-                            .insert(ocr_id, WindowKind::Ocr(ocr_popup::OcrState::new(text)));
+                        self.windows.insert(
+                            ocr_id,
+                            WindowKind::Ocr(ocr_popup::OcrState::new(&text, status)),
+                        );
                         return open.discard();
                     }
-                    Ok(Output::Translated(doc)) => {
+                    Ok(Output::Image(doc)) => {
                         if let Some(sess) = &mut self.win_overlay {
                             let rendered = doc.session.rendered_image.clone();
                             let bgra = scano_win::color::rgba_to_bgra(rendered.as_raw());
-                            let engine_label = doc.actual_source.clone();
+                            let engine_label =
+                                crate::popup::source_short_label(&doc.actual_source).to_string();
+                            if let Some(actual_idx) = self
+                                .cfg
+                                .translate_profiles
+                                .iter()
+                                .position(|p| p.id == doc.actual_source)
+                            {
+                                sess.index = actual_idx;
+                            }
                             sess.sheet = Some(Sheet::new(doc));
                             sess.host.send(OverlayCommand::SetRendered {
                                 bgra,
@@ -1322,6 +1361,14 @@ impl App {
                         ]);
                     }
                     Ok(Output::Image(doc)) => {
+                        if let Some(actual_idx) = self
+                            .cfg
+                            .translate_profiles
+                            .iter()
+                            .position(|p| p.id == doc.actual_source)
+                        {
+                            p.index = actual_idx;
+                        }
                         p.sheet = Some(Sheet::new(doc));
                     }
                     Err(e) => { eprintln!("{e}"); p.error = Some(e) }
@@ -1357,6 +1404,31 @@ impl App {
                         }
                     }
                     _ if p.loading => (),
+                    Switch if !pinned && !self.cfg.translate_profiles.is_empty() => {
+                        p.index = (p.index + 1) % self.cfg.translate_profiles.len();
+                        p.loading = true;
+                        p.error = None;
+                        if let Some(sheet) = &p.sheet {
+                            return Task::perform(
+                                pipeline::translate((*sheet.doc).clone(), self.cfg.clone(), p.index),
+                                move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
+                            );
+                        } else if let Some((img, _)) = &p.screen
+                            && let Some(region) = p.region
+                        {
+                            return Task::perform(
+                                pipeline::process_with_race(
+                                    img.clone(),
+                                    region,
+                                    p.ocr,
+                                    self.cfg.clone(),
+                                    p.index,
+                                    false,
+                                ),
+                                move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
+                            );
+                        }
+                    }
                     _ => {
                         let Some(sheet) = &mut p.sheet else { return Task::none() };
                         match a {
@@ -1391,15 +1463,6 @@ impl App {
                                         close_old,
                                     ])
                                 });
-                            }
-                            Switch if !pinned && !self.cfg.translate_profiles.is_empty()
-                                => {
-                                p.index = (p.index + 1) % self.cfg.translate_profiles.len();
-                                p.loading = true;
-                                p.error = None;
-                                return Task::perform(pipeline::translate((*sheet.doc).clone(),
-                                            self.cfg.clone(), p.index),
-                                        move |r| Msg::Done(id, r.map_err(|e| e.to_string())))
                             }
                             CopyImage | CopySelection | CopySource | CopyText => {
                                 if let Some(c) = &mut self.clipboard {
