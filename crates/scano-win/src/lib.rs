@@ -10,4 +10,6 @@ pub mod geometry;
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
+pub mod overlay_host;
+#[cfg(windows)]
 pub mod selector;

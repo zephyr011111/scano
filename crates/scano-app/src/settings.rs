@@ -1895,6 +1895,8 @@ mod tests {
                 _tray: None,
                 #[cfg(windows)]
                 hotkeys: None,
+                #[cfg(windows)]
+                win_overlay: None,
             };
         let _ =
             app.update(Msg::Command(scano_core::ipc::IpcCommand::OpenSettings));

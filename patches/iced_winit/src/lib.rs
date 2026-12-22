@@ -128,9 +128,11 @@ fn win32_flush_and_uncloak(window: &winit::window::Window) {
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     unsafe {
         let _ = DwmFlush();
-        let _ = DwmFlush();
     }
     win32_set_cloaked(window, false);
+    unsafe {
+        let _ = DwmFlush();
+    }
 }
 
 /// Runs a [`Program`] with the provided settings.

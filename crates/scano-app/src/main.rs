@@ -140,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         App::update,
         App::view,
     )
-        .default_font(system_ui_font())
+        .default_font(theme::ui_font())
         .antialiasing(true)
         .title(|app: &App, id: window::Id| match app.windows.get(&id) {
             Some(WindowKind::Settings(_)) => "Scano Settings".into(),
@@ -201,6 +201,89 @@ enum Msg {
     SplitRelease(window::Id),
     Rescaled(window::Id, f32),
     Closed(window::Id),
+    #[cfg(windows)]
+    WinOverlayStarted(bool, Result<WinOverlayStartSlot, String>),
+    #[cfg(windows)]
+    WinOverlayEvent(scano_win::overlay_host::OverlayEvent),
+    #[cfg(windows)]
+    WinOverlayDone(Result<Output, String>),
+    #[cfg(windows)]
+    WinOverlaySaved(Result<String, String>),
+    #[cfg(windows)]
+    WinOverlayClose,
+}
+
+#[cfg(windows)]
+struct WinOverlayLaunch {
+    host: scano_win::overlay_host::WinOverlayHost,
+    events: mpsc::UnboundedReceiver<scano_win::overlay_host::OverlayEvent>,
+    image: Arc<RgbaImage>,
+    origin_phys: (i32, i32),
+    scale_factor: f32,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct WinOverlayStartSlot(Arc<std::sync::Mutex<Option<WinOverlayLaunch>>>);
+
+#[cfg(windows)]
+impl std::fmt::Debug for WinOverlayStartSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WinOverlayStartSlot(..)")
+    }
+}
+
+#[cfg(windows)]
+struct WinOverlaySession {
+    host: scano_win::overlay_host::WinOverlayHost,
+    image: Arc<RgbaImage>,
+    origin_phys: (i32, i32),
+    scale_factor: f32,
+    region: Option<[u32; 4]>,
+    ocr: bool,
+    index: usize,
+    sheet: Option<Sheet>,
+}
+
+#[cfg(windows)]
+async fn launch_win_overlay(ocr: bool) -> Result<WinOverlayStartSlot, String> {
+    tokio::task::spawn_blocking(move || {
+        let frame = scano_win::capture::capture_primary_bgra()?;
+        let scale = frame.scale_factor.max(0.5);
+        let loading = if ocr { "识别中…".to_string() } else { "翻译中…".to_string() };
+        let (host, rx) = scano_win::overlay_host::launch_overlay(
+            frame.bgra.clone(),
+            frame.bounds,
+            scale,
+            loading,
+        )?;
+        let rgba = scano_win::color::bgra_to_rgba(&frame.bgra);
+        let image = RgbaImage::from_raw(frame.bounds.width, frame.bounds.height, rgba)
+            .ok_or_else(|| "captured RGBA buffer size mismatch".to_string())?;
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        std::thread::Builder::new()
+            .name("scano-win-overlay-bridge".to_string())
+            .spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    let is_closed = matches!(ev, scano_win::overlay_host::OverlayEvent::Closed);
+                    if ev_tx.send(ev).is_err() || is_closed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn overlay bridge: {e}"))?;
+        Ok(WinOverlayStartSlot(Arc::new(std::sync::Mutex::new(Some(
+            WinOverlayLaunch {
+                host,
+                events: ev_rx,
+                image: Arc::new(image),
+                origin_phys: (frame.bounds.x, frame.bounds.y),
+                scale_factor: scale,
+            },
+        )))))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(not(windows))]
@@ -270,6 +353,7 @@ fn schedule_release_anim(_delay_ms: u64) -> Task<Msg> {
     Task::none()
 }
 
+#[cfg(not(windows))]
 async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32; 4]>)>, String> {
     #[cfg(windows)]
     {
@@ -370,26 +454,6 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32
     }
 }
 
-fn system_ui_font() -> iced::Font {
-    #[cfg(target_os = "linux")]
-    if let Ok(out) = std::process::Command::new("fc-match")
-        .args(["-f", "%{family[0]}", ":lang=zh-cn"])
-        .output()
-        && out.status.success()
-    {
-        let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !name.is_empty() {
-            return iced::Font::with_name(Box::leak(name.into_boxed_str()));
-        }
-    }
-    #[cfg(windows)]
-    {
-        return iced::Font::with_name("Microsoft YaHei UI");
-    }
-    #[cfg(not(windows))]
-    iced::Font::DEFAULT
-}
-
 fn events() -> Subscription<Msg> {
     iced::event::listen_with(|event, _, id|
             {
@@ -436,6 +500,8 @@ struct App {
     _tray: Option<scano_platform::tray::WindowsTrayHandle>,
     #[cfg(windows)]
     hotkeys: Option<scano_platform::hotkeys::WindowsHotkeyManager>,
+    #[cfg(windows)]
+    win_overlay: Option<WinOverlaySession>,
 }
 
 fn boot(
@@ -501,6 +567,8 @@ fn boot(
             _tray,
             #[cfg(windows)]
             hotkeys,
+            #[cfg(windows)]
+            win_overlay: None,
         }, Task::run(commands, Msg::Command))
 }
 
@@ -682,6 +750,10 @@ impl App {
             }
             Msg::Command(Quit) => {
                 release_selector();
+                #[cfg(windows)]
+                {
+                    self.win_overlay = None;
+                }
                 return Task::batch([
                     schedule_release_anim(0),
                     Task::future(scano_platform::tts::stop()).discard(),
@@ -689,11 +761,22 @@ impl App {
                 .chain(iced::exit())
             }
             Msg::Command(c @ (CaptureTranslate | CaptureOcr)) => {
+                let ocr = c == CaptureOcr;
+                #[cfg(windows)]
+                {
+                    if !self.capturing && self.win_overlay.is_none() {
+                        self.capturing = true;
+                        return Task::perform(launch_win_overlay(ocr), move |r| {
+                            Msg::WinOverlayStarted(ocr, r)
+                        });
+                    }
+                }
+                #[cfg(not(windows))]
                 if !self.capturing &&
                         !self.windows.values().any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some())) {
                     self.capturing = true;
                     return Task::perform(capture_and_select(), move |r| {
-                        Msg::Captured(c == CaptureOcr, r)
+                        Msg::Captured(ocr, r)
                     })
                 }
             }
@@ -904,10 +987,256 @@ impl App {
                         let _ = hm.reload(&self.cfg.hotkeys);
                     }
                 }
-                release_selector();
+                if was_overlay {
+                    release_selector();
+                }
                 if was_overlay && !self.capturing && !self.has_overlay() {
                     return schedule_release_anim(90);
                 }
+            }
+            #[cfg(windows)]
+            Msg::WinOverlayStarted(ocr, result) => {
+                self.capturing = false;
+                match result {
+                    Err(e) => eprintln!("截图启动失败 {e}"),
+                    Ok(slot) => {
+                        let launch = slot.0.lock().ok().and_then(|mut g| g.take());
+                        if let Some(launch) = launch {
+                            let index = self
+                                .cfg
+                                .translate_profiles
+                                .iter()
+                                .position(|p| p.id == self.cfg.screenshot_default_id)
+                                .unwrap_or(0);
+                            self.win_overlay = Some(WinOverlaySession {
+                                host: launch.host,
+                                image: launch.image,
+                                origin_phys: launch.origin_phys,
+                                scale_factor: launch.scale_factor,
+                                region: None,
+                                ocr,
+                                index,
+                                sheet: None,
+                            });
+                            let stream = iced::futures::stream::unfold(
+                                launch.events,
+                                |mut rx| async move {
+                                    let ev = rx.recv().await?;
+                                    Some((ev, rx))
+                                },
+                            );
+                            return Task::run(stream, Msg::WinOverlayEvent);
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Msg::WinOverlayEvent(event) => {
+                use scano_win::overlay_host::{OverlayAction, OverlayCommand, OverlayEvent};
+                match event {
+                    OverlayEvent::Closed => {
+                        self.win_overlay = None;
+                    }
+                    OverlayEvent::Selected { region } => {
+                        if let Some(sess) = &mut self.win_overlay {
+                            sess.region = Some(region);
+                            let img = sess.image.clone();
+                            let ocr = sess.ocr;
+                            let idx = sess.index;
+                            return Task::perform(
+                                pipeline::process(img, region, ocr, self.cfg.clone(), idx),
+                                |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
+                            );
+                        }
+                    }
+                    OverlayEvent::Action(action) => match action {
+                        OverlayAction::Close => {
+                            self.win_overlay = None;
+                        }
+                        OverlayAction::ToggleCompare => {
+                            if let Some(sess) = &mut self.win_overlay
+                                && let Some(sheet) = &mut sess.sheet
+                            {
+                                sheet.toggle();
+                            }
+                        }
+                        OverlayAction::Pin => {
+                            if let Some(sess) = &self.win_overlay
+                                && let Some(region) = sess.region
+                                && let Some(sheet) = sess.sheet.clone()
+                            {
+                                let (pinned_pane, open) = Pane::open_pinned(
+                                    region,
+                                    Some(sheet),
+                                    sess.index,
+                                    sess.ocr,
+                                    sess.scale_factor,
+                                    sess.origin_phys,
+                                );
+                                let pid = pinned_pane.id;
+                                self.windows.insert(pid, WindowKind::Pane(pinned_pane));
+                                return open.then(move |_| {
+                                    Task::batch([
+                                        window::scale_factor(pid)
+                                            .map(move |f| Msg::Rescaled(pid, f)),
+                                        Task::perform(
+                                            async {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_millis(32),
+                                                )
+                                                .await;
+                                            },
+                                            |()| Msg::WinOverlayClose,
+                                        ),
+                                    ])
+                                });
+                            }
+                        }
+                        OverlayAction::ToPopup => {
+                            let source = self
+                                .win_overlay
+                                .as_ref()
+                                .and_then(|s| s.sheet.as_ref())
+                                .and_then(|sh| sh.copy(CopySource));
+                            self.win_overlay = None;
+                            return self.popup(source);
+                        }
+                        OverlayAction::SwitchEngine => {
+                            if let Some(sess) = &mut self.win_overlay
+                                && !self.cfg.translate_profiles.is_empty()
+                            {
+                                sess.index = (sess.index + 1) % self.cfg.translate_profiles.len();
+                                let next_label = self
+                                    .cfg
+                                    .translate_profiles
+                                    .get(sess.index)
+                                    .map(|p| p.id.clone())
+                                    .unwrap_or_default();
+                                sess.host
+                                    .send(OverlayCommand::SetLoading(format!("切换至 {next_label}…")));
+                                if let Some(sheet) = &sess.sheet {
+                                    let doc = (*sheet.doc).clone();
+                                    let idx = sess.index;
+                                    return Task::perform(
+                                        pipeline::translate(doc, self.cfg.clone(), idx),
+                                        |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
+                                    );
+                                } else if let Some(region) = sess.region {
+                                    let img = sess.image.clone();
+                                    let ocr = sess.ocr;
+                                    let idx = sess.index;
+                                    return Task::perform(
+                                        pipeline::process(img, region, ocr, self.cfg.clone(), idx),
+                                        |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
+                                    );
+                                }
+                            }
+                        }
+                        OverlayAction::CopyText => {
+                            if let Some(sess) = &self.win_overlay
+                                && let Some(sheet) = &sess.sheet
+                                && let Some(text) = sheet.copy(CopyText)
+                            {
+                                if let Some(c) = &mut self.clipboard {
+                                    if let Err(e) = c.set_text(text) {
+                                        sess.host.send(OverlayCommand::SetStatus(format!("复制失败: {e}")));
+                                    } else {
+                                        sess.host.send(OverlayCommand::SetStatus("已复制译文".into()));
+                                    }
+                                }
+                            }
+                        }
+                        OverlayAction::CopyImage => {
+                            if let Some(sess) = &self.win_overlay
+                                && let Some(sheet) = &sess.sheet
+                            {
+                                if let Some(c) = &mut self.clipboard {
+                                    if let Err(e) = c.set_image(&sheet.image()) {
+                                        sess.host.send(OverlayCommand::SetStatus(format!("复制失败: {e}")));
+                                    } else {
+                                        sess.host.send(OverlayCommand::SetStatus("已复制图片".into()));
+                                    }
+                                }
+                            }
+                        }
+                        OverlayAction::Save => {
+                            if let Some(sess) = &self.win_overlay
+                                && let Some(sheet) = &sess.sheet
+                            {
+                                let image = sheet.image();
+                                return Task::perform(
+                                    async move {
+                                        tokio::task::spawn_blocking(move || pin::save(&image))
+                                            .await
+                                            .map_err(|e| e.to_string())?
+                                            .map(|p| p.display().to_string())
+                                    },
+                                    Msg::WinOverlaySaved,
+                                );
+                            }
+                        }
+                    },
+                }
+            }
+            #[cfg(windows)]
+            Msg::WinOverlayDone(result) => {
+                use scano_win::overlay_host::OverlayCommand;
+                match result {
+                    Ok(Output::Ocr(text)) => {
+                        self.win_overlay = None;
+                        if let Some(c) = &mut self.clipboard
+                            && !text.is_empty()
+                        {
+                            let _ = c.set_text(text.clone());
+                        }
+                        let (ocr_id, open) = window::open(window::Settings {
+                            size: iced::Size::new(560., 420.),
+                            min_size: Some(iced::Size::new(380., 280.)),
+                            position: window::Position::Centered,
+                            decorations: false,
+                            transparent: false,
+                            level: window::Level::AlwaysOnTop,
+                            ..Default::default()
+                        });
+                        self.windows
+                            .insert(ocr_id, WindowKind::Ocr(ocr_popup::OcrState::new(text)));
+                        return open.discard();
+                    }
+                    Ok(Output::Translated(doc)) => {
+                        if let Some(sess) = &mut self.win_overlay {
+                            let rendered = doc.session.rendered_image.clone();
+                            let bgra = scano_win::color::rgba_to_bgra(rendered.as_raw());
+                            let engine_label = doc.actual_source.clone();
+                            sess.sheet = Some(Sheet::new(doc));
+                            sess.host.send(OverlayCommand::SetRendered {
+                                bgra,
+                                width: rendered.width(),
+                                height: rendered.height(),
+                                engine_label,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(sess) = &self.win_overlay {
+                            sess.host.send(OverlayCommand::SetError(e));
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Msg::WinOverlaySaved(res) => {
+                if let Some(sess) = &self.win_overlay {
+                    let msg = match res {
+                        Ok(p) => format!("已保存: {p}"),
+                        Err(e) => format!("保存失败: {e}"),
+                    };
+                    sess.host
+                        .send(scano_win::overlay_host::OverlayCommand::SetStatus(msg));
+                }
+            }
+            #[cfg(windows)]
+            Msg::WinOverlayClose => {
+                self.win_overlay = None;
             }
             Msg::Ocr(id, event) => {
                 match event {
@@ -1045,21 +1374,23 @@ impl App {
                                 let (pinned_pane, open) = p.clone_for_pin();
                                 let pid = pinned_pane.id;
                                 self.windows.insert(pid, WindowKind::Pane(pinned_pane));
-                                // On Windows, `open` resolves only after two cloaked frames
-                                // finish presenting and DWM uncloaks the pin; keep the full
-                                // overlay for 2 extra VSync frames (32ms) so DWM composites
-                                // the new pin cleanly before closing the overlay underneath.
-                                #[cfg(windows)]
-                                let close_old = Task::perform(
-                                    tokio::time::sleep(std::time::Duration::from_millis(32)),
-                                    move |()| Msg::Do(id, Close),
-                                );
-                                #[cfg(not(windows))]
-                                let close_old = Task::done(Msg::Do(id, Close));
-                                return open.chain(Task::batch([
-                                    window::scale_factor(pid).map(move |f| Msg::Rescaled(pid, f)),
-                                    close_old,
-                                ]));
+                                return open.then(move |_| {
+                                    #[cfg(windows)]
+                                    let close_old = Task::perform(
+                                        async {
+                                            tokio::time::sleep(std::time::Duration::from_millis(32))
+                                                .await;
+                                        },
+                                        move |()| Msg::Do(id, Close),
+                                    );
+                                    #[cfg(not(windows))]
+                                    let close_old = Task::done(Msg::Do(id, Close));
+                                    Task::batch([
+                                        window::scale_factor(pid)
+                                            .map(move |f| Msg::Rescaled(pid, f)),
+                                        close_old,
+                                    ])
+                                });
                             }
                             Switch if !pinned && !self.cfg.translate_profiles.is_empty()
                                 => {

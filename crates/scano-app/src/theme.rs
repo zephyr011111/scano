@@ -111,7 +111,30 @@ pub const SHADOW_CAPSULE: Shadow = Shadow {
 };
 
 // ── Typography Helpers ──────────────────────────────────────────────────────
+static UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
 static SERIF_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+fn resolve_ui_family() -> &'static str {
+    *UI_FAMILY.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(out) = std::process::Command::new("fc-match")
+            .args(["-f", "%{family[0]}", ":sans-serif:lang=zh-cn"])
+            .output()
+            && out.status.success()
+        {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !name.is_empty() {
+                return Box::leak(name.into_boxed_str());
+            }
+        }
+        #[cfg(windows)]
+        {
+            return "Microsoft YaHei UI";
+        }
+        #[cfg(not(windows))]
+        "sans-serif"
+    })
+}
 
 fn resolve_serif_family() -> &'static str {
     *SERIF_FAMILY.get_or_init(|| {
@@ -128,13 +151,42 @@ fn resolve_serif_family() -> &'static str {
         }
         #[cfg(windows)]
         {
-            return "Georgia";
+            // Prefer an installed CJK-capable serif so Chinese and Latin share one
+            // cohesive Ivory Tide serif face instead of falling back from Latin-only Georgia.
+            let fonts = cosmic_text::FontSystem::new();
+            const CANDIDATES: &[&str] = &[
+                "Noto Serif CJK SC",
+                "Noto Serif SC",
+                "Source Han Serif SC",
+                "Source Han Serif CN",
+                "FZShuSong-Z01",
+                "STZhongsong",
+                "STSong",
+                "NSimSun",
+                "SimSun",
+            ];
+            for &candidate in CANDIDATES {
+                if fonts.db().faces().any(|f| {
+                    f.families
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
+                }) {
+                    return candidate;
+                }
+            }
+            return "SimSun";
         }
         #[cfg(not(windows))]
         "serif"
     })
 }
 
+/// System UI sans-serif font (used for all chrome, labels, controls, and status).
+pub fn ui_font() -> Font {
+    Font::with_name(resolve_ui_family())
+}
+
+/// Ivory Tide serif font (used strictly for brand/page titles and reading/translation content).
 pub fn serif() -> Font {
     Font::with_name(resolve_serif_family())
 }
@@ -156,7 +208,7 @@ pub fn serif_semibold() -> Font {
 pub fn ui_semibold() -> Font {
     Font {
         weight: font::Weight::Semibold,
-        ..Font::DEFAULT
+        ..ui_font()
     }
 }
 

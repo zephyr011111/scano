@@ -141,18 +141,20 @@ impl Pane {
         }
     }
 
-    pub fn clone_for_pin(&self) -> (Self, Task<Msg>) {
-        let region = self.region.unwrap();
-        let mut pinned = Self::empty_pinned(
-            region,
-            self.sheet.clone(),
-            self.index,
-            self.ocr,
-            self.scale_factor,
-        );
+    pub fn open_pinned(
+        region: [u32; 4],
+        sheet: Option<Sheet>,
+        index: usize,
+        ocr: bool,
+        scale_factor: f32,
+        origin_phys: (i32, i32),
+    ) -> (Self, Task<window::Id>) {
+        let mut pinned = Self::empty_pinned(region, sheet, index, ocr, scale_factor);
         let [x, y, _, _] = region;
         let sf = pinned.scale_factor.max(0.5);
         let win = pinned.window_size();
+        let frame_w = pinned.frame_width();
+        let center_offset_x = ((win.width - frame_w) * 0.5).max(0.0);
         let (id, open) = window::open(window::Settings {
             #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific {
@@ -167,13 +169,24 @@ impl Pane {
             min_size: Some(win),
             max_size: Some(win),
             position: window::Position::Specific(Point::new(
-                (x as f32 / sf).round(),
-                (y as f32 / sf).round(),
+                (((origin_phys.0 + x as i32) as f32 / sf) - 1.0 - center_offset_x).round(),
+                (((origin_phys.1 + y as i32) as f32 / sf) - 1.0).round(),
             )),
             ..Default::default()
         });
         pinned.id = id;
-        (pinned, open.discard())
+        (pinned, open)
+    }
+
+    pub fn clone_for_pin(&self) -> (Self, Task<window::Id>) {
+        Self::open_pinned(
+            self.region.unwrap(),
+            self.sheet.clone(),
+            self.index,
+            self.ocr,
+            self.scale_factor,
+            (0, 0),
+        )
     }
 
     pub fn zoom(&mut self, delta: f32) -> Task<Msg> {

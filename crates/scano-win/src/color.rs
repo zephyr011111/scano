@@ -53,6 +53,18 @@ pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     rgba
 }
 
+/// Convert tightly packed RGBA to top-down 32-bit BGRA (opaque) for Win32 DIB `BitBlt`.
+pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = vec![0u8; rgba.len()];
+    for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    bgra
+}
+
 /// Produce a dimmed copy of a top-down 32-bit BGRA buffer (133/256 brightness, opaque).
 pub fn dim_bgra(bgra: &[u8]) -> Vec<u8> {
     let mut dim = vec![0u8; bgra.len()];

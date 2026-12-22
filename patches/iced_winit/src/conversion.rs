@@ -97,7 +97,8 @@ pub fn window_attributes(
         };
 
         attributes = attributes
-            .with_drag_and_drop(settings.platform_specific.drag_and_drop);
+            .with_drag_and_drop(settings.platform_specific.drag_and_drop)
+            .with_no_redirection_bitmap(true);
 
         attributes = attributes
             .with_skip_taskbar(settings.platform_specific.skip_taskbar);

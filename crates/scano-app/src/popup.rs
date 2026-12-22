@@ -871,7 +871,7 @@ impl PopupState {
                         column![
                             text_editor(&self.editor)
                                 .id("popup-input")
-                                .font(theme::serif_semibold())
+                                .font(theme::serif())
                                 .size(body_sz)
                                 .line_height(1.48)
                                 .padding(Padding {
@@ -1102,14 +1102,12 @@ impl PopupState {
                     }
 
                     let body_text: Element<'_, Event> = match &c.status {
-                        Status::Loading => text("正在翻译")
-                            .size(body_sz)
-                            .font(theme::serif())
+                        Status::Loading => text("正在翻译…")
+                            .size(14)
                             .color(theme::TERTIARY)
                             .into(),
                         Status::Error(e) => text(e.clone())
-                            .size(15)
-                            .font(theme::serif())
+                            .size(14)
                             .color(theme::INK)
                             .into(),
                         Status::Ready(_) => text(ready_text.unwrap_or_default())
@@ -1389,6 +1387,8 @@ mod tests {
             _tray: None,
             #[cfg(windows)]
             hotkeys: None,
+            #[cfg(windows)]
+            win_overlay: None,
         };
         let _ = app.update(Msg::Do(id,Action::ToPopup));
         assert!(!app.windows.contains_key(&id));
