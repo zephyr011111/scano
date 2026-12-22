@@ -149,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => "Scano".into(),
         })
         .theme(|app: &App, id: window::Id| match app.windows.get(&id) {
-            Some(WindowKind::Pane(p)) if p.screen.is_none() && cfg!(not(windows)) => {
+            Some(WindowKind::Pane(p)) if p.screen.is_none() => {
                 theme::pin_theme()
             }
             Some(WindowKind::Pane(_)) => theme::overlay_theme(),
@@ -853,7 +853,10 @@ impl App {
                         self.windows.insert(id, WindowKind::Pane(pane));
                         let open = open.then(|id| {
                             #[cfg(windows)]
-                            let ready = Task::done(Msg::OverlayReady);
+                            let ready = Task::perform(
+                                tokio::time::sleep(std::time::Duration::from_millis(32)),
+                                |()| Msg::OverlayReady,
+                            );
                             #[cfg(not(windows))]
                             let ready = Task::perform(
                                 tokio::time::sleep(std::time::Duration::from_millis(120)),
@@ -1026,11 +1029,20 @@ impl App {
                                 let (pinned_pane, open) = p.clone_for_pin();
                                 let pid = pinned_pane.id;
                                 self.windows.insert(pid, WindowKind::Pane(pinned_pane));
-                                // On Windows, `open` resolves only after the first frame is
-                                // presented, DwmFlush completes, and DWMWA_CLOAK is cleared.
+                                // On Windows, `open` resolves only after two cloaked frames
+                                // finish presenting and DWM uncloaks the pin; keep the full
+                                // overlay for 2 extra VSync frames (32ms) so DWM composites
+                                // the new pin cleanly before closing the overlay underneath.
+                                #[cfg(windows)]
+                                let close_old = Task::perform(
+                                    tokio::time::sleep(std::time::Duration::from_millis(32)),
+                                    move |()| Msg::Do(id, Close),
+                                );
+                                #[cfg(not(windows))]
+                                let close_old = Task::done(Msg::Do(id, Close));
                                 return open.chain(Task::batch([
                                     window::scale_factor(pid).map(move |f| Msg::Rescaled(pid, f)),
-                                    Task::done(Msg::Do(id, Close)),
+                                    close_old,
                                 ]));
                             }
                             Switch if !pinned && !self.cfg.translate_profiles.is_empty()

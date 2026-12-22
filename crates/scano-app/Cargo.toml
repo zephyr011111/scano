@@ -22,3 +22,6 @@ softbuffer = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 scano-win = { path = "../scano-win" }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

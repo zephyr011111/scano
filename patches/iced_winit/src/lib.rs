@@ -111,6 +111,12 @@ fn win32_round_corners(window: &winit::window::Window) {
 }
 
 #[cfg(windows)]
+fn win32_disable_round_corners(window: &winit::window::Window) {
+    // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1 (Windows 11; avoids DWM frame shadow on transparent overlays).
+    win32_set_dwm_i32(window, 33, 1);
+}
+
+#[cfg(windows)]
 fn win32_set_cloaked(window: &winit::window::Window, cloaked: bool) {
     use windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAK;
     win32_set_dwm_i32(window, DWMWA_CLOAK as u32, i32::from(cloaked));
@@ -121,6 +127,7 @@ fn win32_set_cloaked(window: &winit::window::Window, cloaked: bool) {
 fn win32_flush_and_uncloak(window: &winit::window::Window) {
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     unsafe {
+        let _ = DwmFlush();
         let _ = DwmFlush();
     }
     win32_set_cloaked(window, false);
@@ -374,6 +381,7 @@ where
                                     settings.exit_on_close_request;
 
                                 let visible = settings.visible;
+                                let transparent = settings.transparent;
 
                                 #[cfg(target_arch = "wasm32")]
                                 let target =
@@ -473,6 +481,7 @@ where
                                         window: Arc::new(window),
                                         exit_on_close_request,
                                         make_visible: visible,
+                                        transparent,
                                         on_open,
                                     },
                                 );
@@ -536,6 +545,7 @@ enum Event<Message: 'static> {
         window: Arc<winit::window::Window>,
         exit_on_close_request: bool,
         make_visible: bool,
+        transparent: bool,
         on_open: oneshot::Sender<window::Id>,
     },
     EventLoopAwakened(winit::event::Event<Message>),
@@ -641,6 +651,7 @@ async fn run_instance<P>(
                 window,
                 exit_on_close_request,
                 make_visible,
+                transparent,
                 on_open,
             } => {
                 if compositor.is_none() {
@@ -760,15 +771,23 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.insert(id, user_interface::Cache::default());
 
+                #[cfg(not(windows))]
+                let _ = transparent;
                 #[cfg(windows)]
                 {
                     win32_disable_transitions(&window.raw);
-                    if window.raw.is_resizable() && window.raw.fullscreen().is_none() {
+                    if transparent {
+                        win32_disable_round_corners(&window.raw);
+                    } else if window.raw.is_resizable()
+                        && window.raw.fullscreen().is_none()
+                    {
                         win32_round_corners(&window.raw);
                     }
                     if make_visible {
                         win32_set_cloaked(&window.raw, true);
-                        window.cloaked = true;
+                        // Present two frames while cloaked: frame 2's swapchain acquire
+                        // waits for frame 1's DX12 texture upload & rasterization to finish.
+                        window.cloak_frames = 2;
                         window.raw.set_visible(true);
                         window.raw.request_redraw();
                     }
@@ -791,7 +810,7 @@ async fn run_instance<P>(
                 }
 
                 #[cfg(windows)]
-                if window.cloaked {
+                if window.cloak_frames > 0 {
                     window.pending_on_open = Some(on_open);
                 } else {
                     let _ = on_open.send(id);
@@ -1076,13 +1095,17 @@ async fn run_instance<P>(
                             Ok(()) => {
                                 present_span.finish();
                                 #[cfg(windows)]
-                                if window.cloaked {
-                                    window.cloaked = false;
-                                    win32_flush_and_uncloak(&window.raw);
-                                    if let Some(on_open) =
-                                        window.pending_on_open.take()
-                                    {
-                                        let _ = on_open.send(id);
+                                if window.cloak_frames > 0 {
+                                    window.cloak_frames -= 1;
+                                    if window.cloak_frames > 0 {
+                                        window.raw.request_redraw();
+                                    } else {
+                                        win32_flush_and_uncloak(&window.raw);
+                                        if let Some(on_open) =
+                                            window.pending_on_open.take()
+                                        {
+                                            let _ = on_open.send(id);
+                                        }
                                     }
                                 }
                             }

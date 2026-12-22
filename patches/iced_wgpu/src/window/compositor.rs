@@ -60,6 +60,14 @@ impl Compositor {
                 } else {
                     wgpu::InstanceFlags::empty()
                 },
+                backend_options: wgpu::BackendOptions {
+                    dx12: wgpu::Dx12BackendOptions {
+                        presentation_system:
+                            wgpu_types::Dx12SwapchainKind::DxgiFromVisual,
+                        ..wgpu::Dx12BackendOptions::from_env_or_default()
+                    },
+                    ..wgpu::BackendOptions::from_env_or_default()
+                },
                 ..Default::default()
             },
         )

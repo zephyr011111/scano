@@ -115,6 +115,10 @@ features = [
 ]
 default-features = false
 
+[dependencies.wgpu-types]
+version = "27.0"
+default-features = false
+
 [lints.clippy]
 default_trait_access = "deny"
 filter_map_next = "deny"

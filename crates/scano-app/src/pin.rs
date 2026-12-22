@@ -103,7 +103,7 @@ impl Pane {
     }
 
     fn show_bar_slot(&self) -> bool {
-        cfg!(not(windows)) || self.hovered
+        true
     }
 
     fn window_size(&self) -> Size {
@@ -118,17 +118,8 @@ impl Pane {
     }
 
     pub fn set_hovered(&mut self, hovered: bool) -> Task<Msg> {
-        if self.hovered == hovered {
-            return Task::none();
-        }
-        let prev = self.window_size();
         self.hovered = hovered;
-        let next = self.window_size();
-        if next != prev && self.screen.is_none() {
-            resize_window(self.id, next)
-        } else {
-            Task::none()
-        }
+        Task::none()
     }
 
     pub fn refresh_scaled(&mut self) {
@@ -169,9 +160,7 @@ impl Pane {
                 ..Default::default()
             },
             decorations: false,
-            // DX12 DxgiFromHwnd only exposes CompositeAlphaMode::Opaque; keep
-            // pin opaque on Windows to avoid alpha=0 black-flash artifacts.
-            transparent: cfg!(not(windows)),
+            transparent: true,
             resizable: true,
             level: window::Level::AlwaysOnTop,
             size: win,
@@ -300,7 +289,10 @@ impl Pane {
 }
 
 pub fn save(image: &RgbaImage) -> Result<PathBuf, String> {
-    let home = PathBuf::from(std::env::var_os("HOME").ok_or("缺少 HOME")?);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or("缺少用户主目录环境变量")?;
     let pictures = home.join("Pictures");
     let dir = if pictures.is_dir() { pictures } else { home };
     let stamp = SystemTime::now()
@@ -323,7 +315,7 @@ mod tests {
         let img = Arc::new(RgbaImage::new(500, 400));
         let mut pane = Pane::new(window::Id::unique(), img, false, 0);
         pane.screen = None;
-        let slot = if cfg!(windows) { 0. } else { BAR_SLOT };
+        let slot = BAR_SLOT;
         assert_eq!(pane.window_size(), Size::new(502., 402. + slot));
 
         pane.zoom = 0.6;
@@ -337,8 +329,7 @@ mod tests {
 
         pane.zoom = 0.4;
         assert_eq!(pane.scaled(), Size::new(100., 80.));
-        let min_w = if cfg!(windows) { 102. } else { MIN_BAR_W };
-        assert_eq!(pane.window_size(), Size::new(min_w, 82. + slot));
+        assert_eq!(pane.window_size(), Size::new(MIN_BAR_W, 82. + slot));
     }
 
     #[test]

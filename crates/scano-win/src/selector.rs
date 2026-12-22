@@ -1,6 +1,5 @@
 //! Zero-flicker native Win32 region selector (`CreateDIBSection` + dirty-rect `BitBlt`,
-//! `DWMWA_TRANSITIONS_FORCEDISABLED`, optional 90ms ease-out layered fade-in, and
-//! `ShowWindow(SW_HIDE)` -> `DestroyWindow` on close).
+//! `DWMWA_TRANSITIONS_FORCEDISABLED`, `DWMWA_CLOAK` around first-frame paint and close).
 //!
 //! Runs on a dedicated Win32 message-loop thread so there is zero subprocess spawn,
 //! zero temp-file I/O, and zero `wgpu` swapchain delay. Window creation and DIB
@@ -12,8 +11,10 @@ use std::ptr::null_mut;
 use std::sync::{mpsc, Once};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
     InvalidateRect, SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -25,12 +26,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, GetWindowLongW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowLongW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA,
-    GWL_EXSTYLE, IDC_ARROW, IDC_CROSS, LWA_ALPHA, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    GWLP_USERDATA, IDC_ARROW, IDC_CROSS, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::color::dim_bgra;
@@ -38,9 +38,6 @@ use crate::geometry::PhysicalRect;
 
 const CLASS_NAME: PCWSTR = w!("Scano.Win32Selector");
 const WM_SCANO_CLOSE: u32 = WM_APP + 1;
-const FADE_TIMER_ID: usize = 1;
-const FADE_STEPS: u8 = 6;
-const FADE_INTERVAL_MS: u32 = 15;
 const BORDER_W: i32 = 2;
 /// Selection border color in BGRA (`#2563EB`).
 const BORDER_BGRA: [u8; 4] = [0xEB, 0x63, 0x25, 0xFF];
@@ -121,8 +118,6 @@ struct SelectorState {
     current: Option<(i32, i32)>,
     prev_rect: Option<PhysicalRect>,
     frozen: bool,
-    fade_step: u8,
-    layered: bool,
     result_tx: Option<mpsc::Sender<Option<[u32; 4]>>>,
     release_rx: Option<mpsc::Receiver<()>>,
 }
@@ -174,18 +169,6 @@ impl SelectorState {
         }
     }
 
-    fn finish_fade(&mut self, hwnd: HWND) {
-        if self.layered {
-            self.layered = false;
-            unsafe {
-                let _ = KillTimer(hwnd, FADE_TIMER_ID);
-                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as i32));
-                let _ = InvalidateRect(hwnd, None, false);
-            }
-        }
-    }
-
     fn emit_cancel(&mut self, hwnd: HWND) {
         if let Some(tx) = self.result_tx.take() {
             let _ = tx.send(None);
@@ -195,7 +178,6 @@ impl SelectorState {
 
     fn emit_selection(&mut self, hwnd: HWND, rect: [u32; 4]) {
         self.frozen = true;
-        self.finish_fade(hwnd);
         if let Some(tx) = self.result_tx.take() {
             let _ = tx.send(Some(rect));
         }
@@ -258,7 +240,20 @@ fn stroke_bgra(
     fill(r.right(), r.y, x1, r.bottom());
 }
 
+fn set_cloaked(hwnd: HWND, cloaked: bool) {
+    let val = BOOL::from(cloaked);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &val as *const BOOL as *const c_void,
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
+
 fn hide_and_destroy(hwnd: HWND) {
+    set_cloaked(hwnd, true);
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = DestroyWindow(hwnd);
@@ -302,18 +297,6 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(1)
         }
-        WM_TIMER if wparam.0 == FADE_TIMER_ID => {
-            state.fade_step = state.fade_step.saturating_add(1);
-            if state.fade_step >= FADE_STEPS {
-                state.finish_fade(hwnd);
-            } else {
-                let t = state.fade_step as f32 / FADE_STEPS as f32;
-                let eased = 1.0 - (1.0 - t) * (1.0 - t);
-                let alpha = (eased * 255.0).round().clamp(1.0, 254.0) as u8;
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-            }
-            LRESULT(0)
-        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -337,7 +320,6 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN if !state.frozen => {
-            state.finish_fade(hwnd);
             let pt = cursor_xy(lparam);
             state.anchor = Some(pt);
             state.current = Some(pt);
@@ -455,15 +437,13 @@ fn run_selector_thread(
         current: None,
         prev_rect: None,
         frozen: false,
-        fade_step: 0,
-        layered: true,
         result_tx: Some(result_tx),
         release_rx: Some(release_rx),
     });
 
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             CLASS_NAME,
             w!("Scano Selector"),
             WS_POPUP,
@@ -489,14 +469,13 @@ fn run_selector_thread(
             &disable as *const BOOL as *const c_void,
             size_of::<BOOL>() as u32,
         );
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+        set_cloaked(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+        let _ = DwmFlush();
+        set_cloaked(hwnd, false);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
-        let _ = UpdateWindow(hwnd);
-        if SetTimer(hwnd, FADE_TIMER_ID, FADE_INTERVAL_MS, None) == 0 {
-            state.finish_fade(hwnd);
-        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
