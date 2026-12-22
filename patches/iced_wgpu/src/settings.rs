@@ -33,7 +33,16 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             present_mode: wgpu::PresentMode::AutoVsync,
-            backends: wgpu::Backends::all(),
+            // On Windows, lock to DX12 so every wgpu surface uses our
+            // `DxgiFromVisual` (DirectComposition) swapchain, matching
+            // `WS_EX_NOREDIRECTIONBITMAP` in `iced_winit` (Vulkan's
+            // `VK_KHR_win32_surface` does not attach a DComp visual and
+            // renders completely transparent with `WS_EX_NOREDIRECTIONBITMAP`).
+            backends: if cfg!(target_os = "windows") {
+                wgpu::Backends::DX12
+            } else {
+                wgpu::Backends::all()
+            },
             default_font: Font::default(),
             default_text_size: Pixels(16.0),
             antialiasing: None,
