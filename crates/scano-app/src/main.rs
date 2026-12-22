@@ -140,8 +140,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         App::update,
         App::view,
     )
-        .font(theme::SERIF_REGULAR_BYTES)
-        .font(theme::SERIF_SEMIBOLD_BYTES)
         .default_font(theme::ui_font())
         .antialiasing(true)
         .title(|app: &App, id: window::Id| match app.windows.get(&id) {

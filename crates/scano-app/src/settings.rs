@@ -484,7 +484,7 @@ impl SettingsState {
                 save = true
             }
             FontSize(sz) => {
-                c.general.font_size = sz.clamp(17, 24);
+                c.general.font_size = sz.clamp(14, 24);
                 save = true;
                 self.status = format!("字号已设为 {}px", c.general.font_size);
             }
@@ -891,7 +891,7 @@ impl SettingsState {
                 row![
                     text("Scano")
                         .size(theme::BRAND_LARGE_SIZE)
-                        .font(theme::serif_semibold())
+                        .font(theme::ui_semibold())
                         .color(theme::INK),
                     badge(format!("v{}", env!("CARGO_PKG_VERSION")), theme::badge_neutral),
                 ]
@@ -942,14 +942,14 @@ impl SettingsState {
                             .spacing(2)
                             .width(Fill),
                             [
-                                ("小", 17u8),
+                                ("小", 15u8),
                                 ("标准", 18u8),
                                 ("大", 21u8),
                                 ("特大", 24u8),
                             ]
                             .into_iter()
                             .fold(row![].spacing(6), |r, (lbl, sz)| {
-                                let active = c.general.font_size.clamp(17, 24) == sz;
+                                let active = c.general.font_size == sz;
                                 r.push(
                                     button(text(lbl).size(12.5))
                                         .padding(Padding::from([6, 12]))
@@ -1734,8 +1734,7 @@ impl SettingsState {
                     body = body.push(
                         container(
                             text("暂无匹配的翻译历史记录。")
-                                .size(17)
-                                .font(theme::serif())
+                                .size(15)
                                 .color(theme::SECONDARY),
                         )
                         .padding(Padding::from([32, 0])),
@@ -1761,7 +1760,6 @@ impl SettingsState {
                         let mut col = column![
                             text(src)
                                 .size(theme::HISTORY_ITEM_SIZE)
-                                .font(theme::serif_semibold())
                                 .color(theme::INK),
                         ]
                         .spacing(4)
@@ -1807,7 +1805,7 @@ impl SettingsState {
                         row![
                             text("Scano")
                                 .size(theme::BRAND_LARGE_SIZE)
-                                .font(theme::serif_semibold())
+                                .font(theme::ui_semibold())
                                 .color(theme::INK),
                             badge(
                                 format!("v{}", env!("CARGO_PKG_VERSION")),
@@ -1873,7 +1871,7 @@ impl SettingsState {
         let header = column![
             text(PAGES[self.page])
                 .size(theme::PAGE_TITLE_SIZE)
-                .font(theme::serif_semibold())
+                .font(theme::ui_semibold())
                 .color(theme::INK),
             text(PAGE_SUBTITLES[self.page])
                 .size(13)

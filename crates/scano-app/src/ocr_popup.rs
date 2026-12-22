@@ -62,7 +62,7 @@ impl OcrState {
     }
 
     pub fn view(&self, font_size: u8) -> Element<'_, Event> {
-        let body_sz = font_size.clamp(17, 26) as f32;
+        let body_sz = font_size.clamp(14, 26) as f32;
         let tide_bg = container(
             container(text(""))
                 .width(Fill)
@@ -83,7 +83,7 @@ impl OcrState {
                 row![
                     text("Scano")
                         .size(theme::BRAND_COMPACT_SIZE)
-                        .font(theme::serif_semibold())
+                        .font(theme::ui_semibold())
                         .color(theme::INK),
                     space::horizontal().width(10),
                     text(&self.status).size(12.5).color(theme::SECONDARY),
@@ -112,14 +112,13 @@ impl OcrState {
 
         let header = text("截图识字")
             .size(24)
-            .font(theme::serif_semibold())
+            .font(theme::ui_semibold())
             .color(theme::INK);
 
         let editor = scrollable(
             column![
                 text_editor(&self.content)
                     .id("ocr-output")
-                    .font(theme::serif())
                     .size(body_sz)
                     .line_height(1.5)
                     .padding(Padding::ZERO)

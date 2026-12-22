@@ -795,9 +795,9 @@ impl PopupState {
 
     pub fn view(&self, cfg: &AppConfig, font_size: u8) -> Element<'_, Event> {
         use Event::*;
-        let body_sz = font_size.clamp(17, 26) as f32;
-        let sub_sz = (body_sz - 1.0).max(theme::SERIF_MIN_SIZE);
-        let title_sz = (body_sz + 8.0).min(32.0);
+        let body_sz = font_size.clamp(14, 26) as f32;
+        let sub_sz = (body_sz - 2.0).max(14.0);
+        let title_sz = (body_sz + 8.0).min(30.0);
         let input = self.editor.text();
         let trimmed = input.trim();
         let has_input = !trimmed.is_empty();
@@ -912,7 +912,7 @@ impl PopupState {
                 column![
                     text("历史记录")
                         .size(title_sz)
-                        .font(theme::serif_semibold())
+                        .font(theme::ui_semibold())
                         .color(theme::INK),
                     text(format!("{} 条记录", matches.len()))
                         .size(13.5)
@@ -939,7 +939,6 @@ impl PopupState {
                     container(
                         text("还没有保存的翻译记录。")
                             .size(sub_sz)
-                            .font(theme::serif())
                             .color(theme::SECONDARY),
                     )
                     .width(Fill)
@@ -982,7 +981,6 @@ impl PopupState {
                     let mut text_col = column![
                         text(src_line)
                             .size(theme::HISTORY_ITEM_SIZE)
-                            .font(theme::serif_semibold())
                             .color(theme::INK),
                     ]
                     .spacing(4)
@@ -1051,7 +1049,6 @@ impl PopupState {
                             }),
                         text("返回翻译")
                             .size(14.5)
-                            .font(theme::ui_semibold())
                             .color(theme::INK),
                     ]
                     .spacing(10)
@@ -1093,7 +1090,7 @@ impl PopupState {
                 container(
                     text("Scano")
                         .size(theme::BRAND_COMPACT_SIZE)
-                        .font(theme::serif_semibold())
+                        .font(theme::ui_semibold())
                         .color(theme::INK),
                 )
                 .padding(Padding::from([0, 6])),
@@ -1231,7 +1228,6 @@ impl PopupState {
             let mut left_hdr = row![
                 text("原文")
                     .size(13)
-                    .font(theme::ui_semibold())
                     .color(theme::INK),
                 container(text("")).width(Fill),
             ]
@@ -1269,7 +1265,6 @@ impl PopupState {
                         column![
                             text_editor(&self.editor)
                                 .id("popup-input")
-                                .font(theme::serif())
                                 .size(body_sz)
                                 .line_height(1.48)
                                 .padding(Padding {
@@ -1317,7 +1312,6 @@ impl PopupState {
             let mut right_hdr = row![
                 text(right_title)
                     .size(13)
-                    .font(theme::ui_semibold())
                     .color(theme::SECONDARY),
                 container(
                     pick_list(sources.clone(), selected_source.clone(), SelectSource)
@@ -1384,13 +1378,11 @@ impl PopupState {
                     .push(
                         text("在左侧开始输入，")
                             .size(body_sz)
-                            .font(theme::serif())
                             .color(theme::SECONDARY),
                     )
                     .push(
                         text("或轻点下方胶囊，直接截图翻译。")
                             .size(body_sz)
-                            .font(theme::serif())
                             .color(theme::TERTIARY),
                     );
             } else {
@@ -1437,8 +1429,7 @@ impl PopupState {
                             right_body = right_body.push(
                                 column![
                                     text(e.clone())
-                                        .size(theme::SERIF_MIN_SIZE)
-                                        .font(theme::serif())
+                                        .size(sub_sz)
                                         .color(theme::INK),
                                     err_actions,
                                 ]
@@ -1449,7 +1440,6 @@ impl PopupState {
                             right_body = right_body.push(
                                 text(ready_text.unwrap_or_default())
                                     .size(body_sz)
-                                    .font(theme::serif())
                                     .line_height(1.52)
                                     .color(theme::REPLY),
                             );
@@ -1474,8 +1464,7 @@ impl PopupState {
                     };
                     let dict_bar = row![
                         text("词典")
-                            .size(12.5)
-                            .font(theme::ui_semibold())
+                            .size(13)
                             .color(theme::SECONDARY),
                         container(text("")).width(Fill),
                         tip(
@@ -1505,8 +1494,7 @@ impl PopupState {
                         Status::Error(e) => {
                             right_body = right_body.push(
                                 text(e.clone())
-                                    .size(theme::SERIF_MIN_SIZE)
-                                    .font(theme::serif())
+                                    .size(14.0)
                                     .color(theme::INK),
                             );
                         }
@@ -1514,7 +1502,7 @@ impl PopupState {
                             let mut head_row = row![
                                 text(d.word.clone())
                                     .size((body_sz + 3.0).min(26.0))
-                                    .font(theme::serif_semibold())
+                                    .font(theme::ui_semibold())
                                     .color(theme::INK),
                             ]
                             .spacing(8)
@@ -1574,14 +1562,12 @@ impl PopupState {
                                 let line = if pos.is_empty() {
                                     row![text(meaning.clone())
                                         .size(sub_sz)
-                                        .font(theme::serif())
                                         .color(theme::REPLY)]
                                 } else {
                                     row![
                                         text(pos.clone()).size(12.5).color(theme::SECONDARY),
                                         text(meaning.clone())
                                             .size(sub_sz)
-                                            .font(theme::serif())
                                             .color(theme::REPLY),
                                     ]
                                     .spacing(6)
@@ -1594,12 +1580,10 @@ impl PopupState {
                                     column![
                                         text(a.clone())
                                             .size(sub_sz)
-                                            .font(theme::serif())
                                             .line_height(1.45)
                                             .color(theme::REPLY),
                                         text(b.clone())
-                                            .size(sub_sz)
-                                            .font(theme::serif())
+                                            .size((sub_sz - 1.5).max(13.0))
                                             .line_height(1.45)
                                             .color(theme::SECONDARY),
                                     ]

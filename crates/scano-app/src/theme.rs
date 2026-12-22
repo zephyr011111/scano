@@ -111,20 +111,11 @@ pub const SHADOW_CAPSULE: Shadow = Shadow {
 };
 
 // ── Typography Helpers & Tokens ─────────────────────────────────────────────
-/// Bundled Noto Serif SC static faces (SIL OFL 1.1) so Windows and Linux share
-/// identical Ivory Tide transitional serif typography with verified 400/600 weights.
-pub const SERIF_REGULAR_BYTES: &[u8] =
-    include_bytes!("../../../assets/fonts/NotoSerifSC-Regular.otf");
-pub const SERIF_SEMIBOLD_BYTES: &[u8] =
-    include_bytes!("../../../assets/fonts/NotoSerifSC-SemiBold.otf");
-pub const SERIF_FAMILY_NAME: &str = "Noto Serif SC";
-
-/// Desktop Ivory Tide typographic scale tokens (DESIGN.md: Serif >= 17, UI Sans <= 16).
-pub const BRAND_COMPACT_SIZE: f32 = 18.0;
+/// Desktop typographic scale tokens (unified system sans-serif across all windows).
+pub const BRAND_COMPACT_SIZE: f32 = 17.0;
 pub const BRAND_LARGE_SIZE: f32 = 24.0;
 pub const PAGE_TITLE_SIZE: f32 = 26.0;
-pub const SERIF_MIN_SIZE: f32 = 17.0;
-pub const HISTORY_ITEM_SIZE: f32 = 18.0;
+pub const HISTORY_ITEM_SIZE: f32 = 16.5;
 
 static UI_FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
 
@@ -150,7 +141,7 @@ fn resolve_ui_family() -> Option<&'static str> {
     })
 }
 
-/// System UI sans-serif font (used for all chrome, labels, controls, and status).
+/// System default UI sans-serif font (Regular 400).
 pub fn ui_font() -> Font {
     match resolve_ui_family() {
         Some(name) => Font::with_name(name),
@@ -161,28 +152,9 @@ pub fn ui_font() -> Font {
     }
 }
 
-/// Ivory Tide serif font (Regular 400, bundled Noto Serif SC).
-pub fn serif() -> Font {
-    Font::with_name(SERIF_FAMILY_NAME)
-}
-
-/// Ivory Tide medium/emphasized serif (maps to bundled SemiBold 600 to avoid
-/// missing-weight cross-family fallback in cosmic-text).
-pub fn serif_medium() -> Font {
-    serif_semibold()
-}
-
-/// Ivory Tide semibold serif (SemiBold 600, bundled Noto Serif SC).
-pub fn serif_semibold() -> Font {
-    Font {
-        weight: font::Weight::Semibold,
-        ..serif()
-    }
-}
-
-/// Emphasized UI sans-serif font.
+/// Emphasized system UI font for headings (>= 16px).
 /// On Windows, `Microsoft YaHei UI` ships Regular (400) and Bold (700) without a
-/// dedicated Semibold (600) face, so Bold avoids cross-family fallback.
+/// dedicated Semibold (600) face; avoid using this on small (<= 14px) CJK labels.
 pub fn ui_semibold() -> Font {
     Font {
         weight: if cfg!(windows) {
@@ -950,36 +922,5 @@ pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
             shadow: SHADOW_CIRCLE,
             icon: INK,
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundled_serif_registers_exact_regular_and_semibold_weights() {
-        let mut db = cosmic_text::fontdb::Database::new();
-        db.load_font_data(SERIF_REGULAR_BYTES.to_vec());
-        db.load_font_data(SERIF_SEMIBOLD_BYTES.to_vec());
-
-        let weights: Vec<u16> = db
-            .faces()
-            .filter(|f| {
-                f.families
-                    .iter()
-                    .any(|(name, _)| name == SERIF_FAMILY_NAME)
-            })
-            .map(|f| f.weight.0)
-            .collect();
-
-        assert!(
-            weights.contains(&400),
-            "expected Regular (400) for {SERIF_FAMILY_NAME}, got {weights:?}"
-        );
-        assert!(
-            weights.contains(&600),
-            "expected SemiBold (600) for {SERIF_FAMILY_NAME}, got {weights:?}"
-        );
     }
 }
