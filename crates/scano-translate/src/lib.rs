@@ -11,9 +11,14 @@ use std::{sync::Arc,time::Duration};
 
 mod bing;
 mod dict;
+pub mod edge_tts;
 mod extra;
 pub use bing::BingFreeTranslator;
-pub use dict::{DictEntry, YoudaoDictClient};
+pub use dict::{
+    CambridgeDictClient, DictEntry, DictSource, EcdictClient, YoudaoDictClient,
+    default_ecdict_path, lookup_dict,
+};
+pub use edge_tts::EdgeTtsClient;
 pub use extra::*;
 
 #[derive(Debug,thiserror::Error)]

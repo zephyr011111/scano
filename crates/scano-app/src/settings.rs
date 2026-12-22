@@ -1644,7 +1644,64 @@ impl SettingsState {
                     .into(),
                 );
 
-                body = body.push(ocr_card).push(llm_card);
+                let ecdict_path = scano_translate::default_ecdict_path();
+                let ecdict_ready = ecdict_path.as_ref().is_some_and(|p| p.is_file());
+                let ecdict_badge = if ecdict_ready {
+                    badge("已就绪".into(), theme::badge_accent)
+                } else {
+                    badge("未放置词库".into(), theme::badge_neutral)
+                };
+                let ecdict_path_str = ecdict_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "未知目录".into());
+                let ecdict_dir = ecdict_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(home);
+                let ecdict_card = card_wrap(
+                    column![
+                        row![
+                            text("离线英汉词典 (ECDICT stardict.db)")
+                                .size(15)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
+                            ecdict_badge,
+                        ]
+                        .align_y(Center),
+                        container(
+                            column![
+                                text("将开源 ECDICT SQLite 词库文件 stardict.db 放入下方路径后即可 0ms 离线查词（含音标、四六级/雅思标签、词形变化）。")
+                                    .size(12.5)
+                                    .color(theme::TEXT_SECONDARY),
+                                text(format!("词库路径：{ecdict_path_str}"))
+                                    .size(12.5)
+                                    .font(Font::MONOSPACE)
+                                    .color(theme::TEXT_MUTED),
+                            ]
+                            .spacing(6),
+                        )
+                        .width(Fill)
+                        .padding(12)
+                        .style(theme::card_muted),
+                        row![
+                            button(text("打开词库目录").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_secondary)
+                                .on_press(Open(ecdict_dir)),
+                            button(text("刷新状态").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_ghost)
+                                .on_press(RefreshOffline),
+                        ]
+                        .spacing(8),
+                    ]
+                    .spacing(12)
+                    .into(),
+                );
+
+                body = body.push(ocr_card).push(llm_card).push(ecdict_card);
             }
             5 => {
                 let results = self.history.search(&self.query);

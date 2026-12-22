@@ -13,7 +13,9 @@ use iced::{
 };
 use scano_core::{config::AppConfig, history::*, lang::{is_dict_query, smart_target_lang}};
 use scano_platform::{clipboard::SystemClipboard, tts};
-use scano_translate::{DictEntry, TranslateRequest, TranslateResponse, YoudaoDictClient};
+use scano_translate::{
+    DictEntry, DictSource, EdgeTtsClient, TranslateRequest, TranslateResponse, lookup_dict,
+};
 use std::{fmt, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,7 +283,7 @@ pub enum Event {
     CaptureTranslate, CaptureOcr, OpenSettings,
     DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
     Edit(text_editor::Action), Prefill(String), SelectSourceLang(SourceLang), SelectTarget(TargetLang), Swap,
-    SelectSource(SourceOption), NextSource, RetryCurrent,
+    SelectSource(SourceOption), NextSource, RetryCurrent, CycleDictSource,
     #[allow(dead_code)]
     Fold(usize), Copy(String), ClearFeedback(u64),
     Speak(String, String, String, Option<String>),
@@ -317,7 +319,6 @@ struct Card {
     status: Status<TranslateResponse>,
 }
 
-#[derive(Default)]
 pub struct PopupState {
     pub pinned: bool,
     editor: text_editor::Content,
@@ -328,6 +329,7 @@ pub struct PopupState {
     active_source_id: Option<String>,
     cards: Vec<Card>,
     dict: Option<Status<DictEntry>>,
+    dict_source: DictSource,
     history: HistoryStore,
     cleared_at: Option<u64>,
     show_history: bool,
@@ -337,6 +339,50 @@ pub struct PopupState {
     feedback_seq: u64,
     split_ratio: Option<f32>,
     pub dragging_split: bool,
+}
+
+impl Default for PopupState {
+    fn default() -> Self {
+        Self {
+            pinned: false,
+            editor: text_editor::Content::new(),
+            translation_seq: 0,
+            dictionary_seq: 0,
+            source: None,
+            target: None,
+            active_source_id: None,
+            cards: Vec::new(),
+            dict: None,
+            dict_source: DictSource::Auto,
+            history: HistoryStore::default(),
+            cleared_at: None,
+            show_history: false,
+            search: String::new(),
+            speaking_key: None,
+            feedback: None,
+            feedback_seq: 0,
+            split_ratio: None,
+            dragging_split: false,
+        }
+    }
+}
+
+fn dict_source_label(src: DictSource) -> &'static str {
+    match src {
+        DictSource::Auto => "自动",
+        DictSource::Cambridge => "剑桥",
+        DictSource::Youdao => "有道",
+        DictSource::Ecdict => "ECDICT 离线",
+    }
+}
+
+fn next_dict_source(src: DictSource) -> DictSource {
+    match src {
+        DictSource::Auto => DictSource::Cambridge,
+        DictSource::Cambridge => DictSource::Youdao,
+        DictSource::Youdao => DictSource::Ecdict,
+        DictSource::Ecdict => DictSource::Auto,
+    }
 }
 
 fn source_lang(input: &str) -> &'static str {
@@ -374,6 +420,14 @@ async fn speak(value: String, lang: String, url: Option<String>) {
     {
         return;
     }
+    // Primary: direct Microsoft Edge Read Aloud neural TTS (77 languages, keyless).
+    if let Ok(bytes) = EdgeTtsClient::synthesize(&value, &lang).await
+        && !bytes.is_empty()
+        && tts::play_audio_bytes(&bytes).await.is_ok()
+    {
+        return;
+    }
+    // Secondary: Bing web TTS fallback.
     if let Ok(bing) = crate::pipeline::cached_bing_raw()
         && let Ok(bytes) = bing.synthesize(&value, &lang).await
         && !bytes.is_empty()
@@ -469,9 +523,11 @@ impl PopupState {
         let mut tasks = vec![];
         if include_dict && is_dict_query(&input) {
             self.dict = Some(Status::Loading);
-            tasks.push(Task::perform(async move {
-                YoudaoDictClient::new()?.lookup(&input).await
-            }, move |r| Event::Dictionary(d_seq,r.map(Arc::new).map_err(|e| e.to_string()))));
+            let d_source = self.dict_source;
+            tasks.push(Task::perform(
+                async move { lookup_dict(&input, d_source).await },
+                move |r| Event::Dictionary(d_seq, r.map(Arc::new).map_err(|e| e.to_string())),
+            ));
         }
         let Some(chosen) = self.resolve_source(cfg) else {
             return Task::batch(tasks);
@@ -638,6 +694,20 @@ impl PopupState {
                 if !self.editor.text().trim().is_empty() {
                     self.invalidate_translation_only();
                     return self.start_inner(cfg, self.dict.is_none());
+                }
+            }
+            CycleDictSource => {
+                self.dict_source = next_dict_source(self.dict_source);
+                let input = self.editor.text().trim().to_owned();
+                if is_dict_query(&input) {
+                    self.dictionary_seq += 1;
+                    let d_seq = self.dictionary_seq;
+                    let d_source = self.dict_source;
+                    self.dict = Some(Status::Loading);
+                    return Task::perform(
+                        async move { lookup_dict(&input, d_source).await },
+                        move |r| Event::Dictionary(d_seq, r.map(Arc::new).map_err(|e| e.to_string())),
+                    );
                 }
             }
             ClearInput => {
@@ -1395,12 +1465,34 @@ impl PopupState {
                             }),
                         );
                     }
-                    right_body = right_body.push(
+                    let dict_src_tag = match status {
+                        Status::Ready(d) if !d.source.is_empty() => d.source.clone(),
+                        _ => dict_source_label(self.dict_source).to_string(),
+                    };
+                    let dict_bar = row![
                         text("词典")
                             .size(12.5)
                             .font(theme::ui_semibold())
                             .color(theme::SECONDARY),
-                    );
+                        container(text("")).width(Fill),
+                        tip(
+                            button(
+                                row![
+                                    text(dict_src_tag).size(11.5).color(theme::SECONDARY),
+                                    icon(Icon::Swap, 11.5, theme::GLYPH),
+                                ]
+                                .spacing(4)
+                                .align_y(Center),
+                            )
+                            .padding(Padding::from([2, 6]))
+                            .style(theme::btn_ghost)
+                            .on_press(CycleDictSource)
+                            .into(),
+                            "切换词典源（自动 / 剑桥 / 有道 / ECDICT 离线）",
+                        ),
+                    ]
+                    .align_y(Center);
+                    right_body = right_body.push(dict_bar);
                     match status {
                         Status::Loading => {
                             right_body = right_body.push(
@@ -1413,12 +1505,22 @@ impl PopupState {
                             );
                         }
                         Status::Ready(d) => {
-                            right_body = right_body.push(
+                            let mut head_row = row![
                                 text(d.word.clone())
                                     .size((body_sz + 3.0).min(26.0))
                                     .font(theme::serif_semibold())
                                     .color(theme::INK),
-                            );
+                            ]
+                            .spacing(8)
+                            .align_y(Center);
+                            if !d.tags.is_empty() {
+                                head_row = head_row.push(
+                                    text(d.tags.join(" · "))
+                                        .size(11.5)
+                                        .color(theme::TERTIARY),
+                                );
+                            }
+                            right_body = right_body.push(head_row.wrap());
                             let mut phones = row![].spacing(8).align_y(Center);
                             for (label, phone, url) in [
                                 ("英", &d.uk_phone, &d.uk_speech_url),
@@ -1451,6 +1553,17 @@ impl PopupState {
                                 );
                             }
                             right_body = right_body.push(phones.wrap());
+                            if !d.forms.is_empty() {
+                                let forms_line = d
+                                    .forms
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}: {v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("  ·  ");
+                                right_body = right_body.push(
+                                    text(forms_line).size(12.0).color(theme::SECONDARY),
+                                );
+                            }
                             for (pos, meaning) in &d.definitions {
                                 let line = if pos.is_empty() {
                                     row![text(meaning.clone())
@@ -1706,6 +1819,7 @@ mod tests {
         let _ = p.update(Event::NextSource, &cfg, &mut None);
         assert_eq!(p.dictionary_seq, d_seq);
         let entry = Arc::new(DictEntry {
+            source: "剑桥词典".into(),
             word: "beautiful".into(),
             uk_phone: Some("ˈbjuːtɪfl".into()),
             us_phone: None,
@@ -1713,6 +1827,8 @@ mod tests {
             us_speech_url: None,
             definitions: vec![("adj.".into(), "美丽的".into())],
             examples: vec![],
+            tags: vec![],
+            forms: vec![],
         });
         let _ = p.update(Event::Dictionary(d_seq, Ok(entry)), &cfg, &mut None);
         assert!(matches!(p.dict, Some(Status::Ready(_))));
