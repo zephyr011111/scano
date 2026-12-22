@@ -7,7 +7,8 @@ use crate::{
     theme,
 };
 use iced::{
-    Background, Border, Center, Color, Element, Fill, Padding, Point, Size, Task, mouse,
+    Background, Border, Center, Color, Element, Fill, Padding, Point, Shadow, Size, Task, Vector,
+    mouse,
     widget::{button, column, container, mouse_area, row, text, tooltip},
     window,
 };
@@ -18,13 +19,18 @@ use std::{
 };
 
 const BORDER_W: f32 = 2.;
-const BAR_GAP: f32 = 6.;
+/// Transparent outer shadow gutter matching `just4pepsi/RustPin` (`PinChromeMetrics::shadow_x/top = 12`).
+const SHADOW_PAD: f32 = 12.;
+const BAR_GAP: f32 = 8.;
 const BAR_H: f32 = 34.;
 const BAR_SLOT: f32 = BAR_GAP + BAR_H;
 const MIN_BAR_W: f32 = 236.;
 
+/// PixPin / RustPin style pin frame: crisp 1px border + soft ambient elevation shadow
+/// (transitions to an accent glow on hover).
 fn image_frame_style(hovered: bool) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
+        text_color: None,
         background: Some(Background::Color(theme::SURFACE)),
         border: Border {
             color: if hovered {
@@ -33,10 +39,25 @@ fn image_frame_style(hovered: bool) -> impl Fn(&iced::Theme) -> container::Style
                 theme::FLOAT_BORDER
             },
             width: 1.0,
-            radius: 0.0.into(),
+            radius: 1.0.into(),
+        },
+        shadow: if hovered {
+            Shadow {
+                color: Color {
+                    a: 0.52,
+                    ..theme::TIDE_LISTENING_DEEP
+                },
+                offset: Vector::ZERO,
+                blur_radius: 14.0,
+            }
+        } else {
+            Shadow {
+                color: theme::rgba(0, 0, 0, 0.32),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 12.0,
+            }
         },
         snap: true,
-        ..Default::default()
     }
 }
 
@@ -110,10 +131,11 @@ impl Pane {
         let s = self.scaled();
         let fw = (s.width + BORDER_W).ceil();
         let fh = (s.height + BORDER_W).ceil();
+        let pad_x = SHADOW_PAD * 2.0;
         if self.show_bar_slot() {
-            Size::new(fw.max(MIN_BAR_W), fh + BAR_SLOT)
+            Size::new((fw + pad_x).max(MIN_BAR_W + pad_x), fh + SHADOW_PAD + BAR_SLOT)
         } else {
-            Size::new(fw, fh)
+            Size::new(fw + pad_x, fh + pad_x)
         }
     }
 
@@ -170,7 +192,7 @@ impl Pane {
             max_size: Some(win),
             position: window::Position::Specific(Point::new(
                 (((origin_phys.0 + x as i32) as f32 / sf) - 1.0 - center_offset_x).round(),
-                (((origin_phys.1 + y as i32) as f32 / sf) - 1.0).round(),
+                (((origin_phys.1 + y as i32) as f32 / sf) - 1.0 - SHADOW_PAD).round(),
             )),
             ..Default::default()
         });
@@ -292,6 +314,12 @@ impl Pane {
         )
         .width(Fill)
         .height(Fill)
+        .padding(Padding {
+            top: SHADOW_PAD,
+            right: SHADOW_PAD,
+            bottom: 0.0,
+            left: SHADOW_PAD,
+        })
         .align_x(Center);
 
         mouse_area(content)
@@ -328,21 +356,22 @@ mod tests {
         let img = Arc::new(RgbaImage::new(500, 400));
         let mut pane = Pane::new(window::Id::unique(), img, false, 0);
         pane.screen = None;
-        let slot = BAR_SLOT;
-        assert_eq!(pane.window_size(), Size::new(502., 402. + slot));
+        let pad_x = SHADOW_PAD * 2.0;
+        let slot = SHADOW_PAD + BAR_SLOT;
+        assert_eq!(pane.window_size(), Size::new(502. + pad_x, 402. + slot));
 
         pane.zoom = 0.6;
         assert_eq!(pane.scaled(), Size::new(300., 240.));
-        assert_eq!(pane.window_size(), Size::new(302., 242. + slot));
+        assert_eq!(pane.window_size(), Size::new(302. + pad_x, 242. + slot));
 
         let _ = pane.set_scale_factor(2.0);
         pane.zoom = 1.0;
         assert_eq!(pane.scaled(), Size::new(250., 200.));
-        assert_eq!(pane.window_size(), Size::new(252., 202. + slot));
+        assert_eq!(pane.window_size(), Size::new(252. + pad_x, 202. + slot));
 
         pane.zoom = 0.4;
         assert_eq!(pane.scaled(), Size::new(100., 80.));
-        assert_eq!(pane.window_size(), Size::new(MIN_BAR_W, 82. + slot));
+        assert_eq!(pane.window_size(), Size::new(MIN_BAR_W + pad_x, 82. + slot));
     }
 
     #[test]
