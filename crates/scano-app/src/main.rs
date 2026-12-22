@@ -870,9 +870,13 @@ impl App {
                     return Task::none();
                 }
                 use keyboard::{Key, key::Named};
+                let is_pane = matches!(self.windows.get(&id), Some(WindowKind::Pane(_)));
+                let no_mods = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
                 let a = match key.as_ref() {
                     Key::Named(Named::Escape) => Close,
                     Key::Named(Named::Space) => Compare,
+                    Key::Named(Named::Enter) if is_pane && no_mods => Pin,
+                    Key::Character("t" | "T" | "p" | "P") if is_pane && no_mods => Pin,
                     Key::Character("c" | "C") if modifiers.control() => CopySelection,
                     _ => return Task::none(),
                 };

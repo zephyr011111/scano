@@ -18,7 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const BORDER_W: f32 = 2.;
+const BORDER_W: f32 = 0.;
 /// Transparent outer shadow gutter matching `just4pepsi/RustPin` (`PinChromeMetrics::shadow_x/top = 12`).
 const SHADOW_PAD: f32 = 12.;
 const BAR_GAP: f32 = 8.;
@@ -26,33 +26,26 @@ const BAR_H: f32 = 34.;
 const BAR_SLOT: f32 = BAR_GAP + BAR_H;
 const MIN_BAR_W: f32 = 236.;
 
-/// PixPin / RustPin style pin frame: crisp 1px border + soft ambient elevation shadow
-/// (transitions to an accent glow on hover).
+/// PixPin-style borderless pin frame with clean dark elevation shadow
+/// (slightly deeper on hover, never turning pale/white).
 fn image_frame_style(hovered: bool) -> impl Fn(&iced::Theme) -> container::Style {
     move |_| container::Style {
         text_color: None,
         background: Some(Background::Color(theme::SURFACE)),
         border: Border {
-            color: if hovered {
-                theme::TIDE_LISTENING_DEEP
-            } else {
-                theme::FLOAT_BORDER
-            },
-            width: 1.0,
-            radius: 1.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 0.0.into(),
         },
         shadow: if hovered {
             Shadow {
-                color: Color {
-                    a: 0.52,
-                    ..theme::TIDE_LISTENING_DEEP
-                },
-                offset: Vector::ZERO,
+                color: theme::rgba(0, 0, 0, 0.44),
+                offset: Vector::new(0.0, 3.0),
                 blur_radius: 14.0,
             }
         } else {
             Shadow {
-                color: theme::rgba(0, 0, 0, 0.32),
+                color: theme::rgba(0, 0, 0, 0.34),
                 offset: Vector::new(0.0, 2.0),
                 blur_radius: 12.0,
             }
@@ -191,8 +184,8 @@ impl Pane {
             min_size: Some(win),
             max_size: Some(win),
             position: window::Position::Specific(Point::new(
-                (((origin_phys.0 + x as i32) as f32 / sf) - 1.0 - center_offset_x).round(),
-                (((origin_phys.1 + y as i32) as f32 / sf) - 1.0 - SHADOW_PAD).round(),
+                (((origin_phys.0 + x as i32) as f32 / sf) - center_offset_x).round(),
+                (((origin_phys.1 + y as i32) as f32 / sf) - SHADOW_PAD).round(),
             )),
             ..Default::default()
         });
@@ -237,7 +230,7 @@ impl Pane {
         let framed = container(self.canvas().width(size.width).height(size.height))
             .width(frame_w)
             .height(size.height + BORDER_W)
-            .padding(1)
+            .padding(0)
             .style(image_frame_style(self.hovered));
 
         let bar_slot: Element<'_, Msg> = if self.hovered {
@@ -358,20 +351,20 @@ mod tests {
         pane.screen = None;
         let pad_x = SHADOW_PAD * 2.0;
         let slot = SHADOW_PAD + BAR_SLOT;
-        assert_eq!(pane.window_size(), Size::new(502. + pad_x, 402. + slot));
+        assert_eq!(pane.window_size(), Size::new(500. + pad_x, 400. + slot));
 
         pane.zoom = 0.6;
         assert_eq!(pane.scaled(), Size::new(300., 240.));
-        assert_eq!(pane.window_size(), Size::new(302. + pad_x, 242. + slot));
+        assert_eq!(pane.window_size(), Size::new(300. + pad_x, 240. + slot));
 
         let _ = pane.set_scale_factor(2.0);
         pane.zoom = 1.0;
         assert_eq!(pane.scaled(), Size::new(250., 200.));
-        assert_eq!(pane.window_size(), Size::new(252. + pad_x, 202. + slot));
+        assert_eq!(pane.window_size(), Size::new(250. + pad_x, 200. + slot));
 
         pane.zoom = 0.4;
         assert_eq!(pane.scaled(), Size::new(100., 80.));
-        assert_eq!(pane.window_size(), Size::new(MIN_BAR_W + pad_x, 82. + slot));
+        assert_eq!(pane.window_size(), Size::new(MIN_BAR_W + pad_x, 80. + slot));
     }
 
     #[test]

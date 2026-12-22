@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_SPACE,
+    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -882,6 +882,17 @@ unsafe extern "system" fn wnd_proc(
                 let _ = state
                     .event_tx
                     .send(OverlayEvent::Action(OverlayAction::ToggleCompare));
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN
+            if matches!(
+                wparam.0 as u16,
+                x if x == VK_RETURN.0 || x == b'T' as u16 || x == b'P' as u16
+            ) =>
+        {
+            if matches!(state.stage, Stage::Ready { .. }) {
+                let _ = state.event_tx.send(OverlayEvent::Action(OverlayAction::Pin));
             }
             LRESULT(0)
         }
