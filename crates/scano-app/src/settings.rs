@@ -484,7 +484,7 @@ impl SettingsState {
                 save = true
             }
             FontSize(sz) => {
-                c.general.font_size = sz.clamp(14, 24);
+                c.general.font_size = sz.clamp(17, 24);
                 save = true;
                 self.status = format!("字号已设为 {}px", c.general.font_size);
             }
@@ -890,7 +890,7 @@ impl SettingsState {
             column![
                 row![
                     text("Scano")
-                        .size(24)
+                        .size(theme::BRAND_LARGE_SIZE)
                         .font(theme::serif_semibold())
                         .color(theme::INK),
                     badge(format!("v{}", env!("CARGO_PKG_VERSION")), theme::badge_neutral),
@@ -942,14 +942,14 @@ impl SettingsState {
                             .spacing(2)
                             .width(Fill),
                             [
-                                ("小", 15u8),
+                                ("小", 17u8),
                                 ("标准", 18u8),
                                 ("大", 21u8),
                                 ("特大", 24u8),
                             ]
                             .into_iter()
                             .fold(row![].spacing(6), |r, (lbl, sz)| {
-                                let active = c.general.font_size == sz;
+                                let active = c.general.font_size.clamp(17, 24) == sz;
                                 r.push(
                                     button(text(lbl).size(12.5))
                                         .padding(Padding::from([6, 12]))
@@ -1351,8 +1351,8 @@ impl SettingsState {
                         } else {
                             "新增翻译配置"
                         })
-                        .size(18)
-                        .font(theme::serif_medium())
+                        .size(15.5)
+                        .font(theme::ui_semibold())
                         .color(theme::INK)
                         .width(Fill),
                         button(text("新建空白").size(12))
@@ -1497,11 +1497,13 @@ impl SettingsState {
                     .push(
                         text(format!("ONNX Runtime：{dylib}"))
                             .size(13)
+                            .font(Font::MONOSPACE)
                             .color(theme::TEXT_SECONDARY),
                     )
                     .push(
                         text(format!("OCR 目录：{}", self.local_ocr.models_dir.display()))
                             .size(13)
+                            .font(Font::MONOSPACE)
                             .color(theme::TEXT_SECONDARY),
                     );
 
@@ -1591,15 +1593,19 @@ impl SettingsState {
                 let llm_meta = column![
                     text(format!("llama-server：{llama_bin}"))
                         .size(13)
+                        .font(Font::MONOSPACE)
                         .color(theme::TEXT_SECONDARY),
                     text(format!("ollama：{ollama_bin}"))
                         .size(13)
+                        .font(Font::MONOSPACE)
                         .color(theme::TEXT_SECONDARY),
                     text(format!("独显 Vulkan ICD：{vulkan_icd}"))
                         .size(13)
+                        .font(Font::MONOSPACE)
                         .color(theme::TEXT_SECONDARY),
                     text(format!("LLM 目录：{}", self.local_llm.models_dir.display()))
                         .size(13)
+                        .font(Font::MONOSPACE)
                         .color(theme::TEXT_SECONDARY),
                     text(gguf_line).size(13).color(theme::TEXT_SECONDARY),
                 ]
@@ -1754,8 +1760,8 @@ impl SettingsState {
                             .style(theme::tide_sliver(slivers[i % 3]));
                         let mut col = column![
                             text(src)
-                                .size(16.5)
-                                .font(theme::serif_medium())
+                                .size(theme::HISTORY_ITEM_SIZE)
+                                .font(theme::serif_semibold())
                                 .color(theme::INK),
                         ]
                         .spacing(4)
@@ -1799,7 +1805,10 @@ impl SettingsState {
                 let about_card = container(
                     column![
                         row![
-                            text("Scano").size(24).color(theme::TEXT_PRIMARY),
+                            text("Scano")
+                                .size(theme::BRAND_LARGE_SIZE)
+                                .font(theme::serif_semibold())
+                                .color(theme::INK),
                             badge(
                                 format!("v{}", env!("CARGO_PKG_VERSION")),
                                 theme::badge_accent,
@@ -1863,7 +1872,7 @@ impl SettingsState {
 
         let header = column![
             text(PAGES[self.page])
-                .size(26)
+                .size(theme::PAGE_TITLE_SIZE)
                 .font(theme::serif_semibold())
                 .color(theme::INK),
             text(PAGE_SUBTITLES[self.page])

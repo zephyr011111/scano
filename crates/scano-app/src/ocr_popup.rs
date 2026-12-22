@@ -62,7 +62,7 @@ impl OcrState {
     }
 
     pub fn view(&self, font_size: u8) -> Element<'_, Event> {
-        let body_sz = (font_size.clamp(14, 26) as f32).max(14.0);
+        let body_sz = font_size.clamp(17, 26) as f32;
         let tide_bg = container(
             container(text(""))
                 .width(Fill)
@@ -82,7 +82,7 @@ impl OcrState {
             mouse_area(
                 row![
                     text("Scano")
-                        .size(16)
+                        .size(theme::BRAND_COMPACT_SIZE)
                         .font(theme::serif_semibold())
                         .color(theme::INK),
                     space::horizontal().width(10),

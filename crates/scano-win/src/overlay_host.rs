@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, RoundRect,
     SelectObject, SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HBITMAP,
+    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HBITMAP,
     HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
     TRANSPARENT,
 };
@@ -242,7 +242,7 @@ fn create_ui_font(px: i32, bold: bool) -> HFONT {
             0,
             0,
             0,
-            if bold { FW_SEMIBOLD.0 as i32 } else { FW_MEDIUM.0 as i32 },
+            if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
             0,
             0,
             0,

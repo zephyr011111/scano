@@ -110,94 +110,69 @@ pub const SHADOW_CAPSULE: Shadow = Shadow {
     blur_radius: 18.0,
 };
 
-// ── Typography Helpers ──────────────────────────────────────────────────────
-static UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
-static SERIF_FAMILY: OnceLock<&'static str> = OnceLock::new();
+// ── Typography Helpers & Tokens ─────────────────────────────────────────────
+/// Bundled Noto Serif SC static faces (SIL OFL 1.1) so Windows and Linux share
+/// identical Ivory Tide transitional serif typography with verified 400/600 weights.
+pub const SERIF_REGULAR_BYTES: &[u8] =
+    include_bytes!("../../../assets/fonts/NotoSerifSC-Regular.otf");
+pub const SERIF_SEMIBOLD_BYTES: &[u8] =
+    include_bytes!("../../../assets/fonts/NotoSerifSC-SemiBold.otf");
+pub const SERIF_FAMILY_NAME: &str = "Noto Serif SC";
 
-fn resolve_ui_family() -> &'static str {
+/// Desktop Ivory Tide typographic scale tokens (DESIGN.md: Serif >= 17, UI Sans <= 16).
+pub const BRAND_COMPACT_SIZE: f32 = 18.0;
+pub const BRAND_LARGE_SIZE: f32 = 24.0;
+pub const PAGE_TITLE_SIZE: f32 = 26.0;
+pub const SERIF_MIN_SIZE: f32 = 17.0;
+pub const HISTORY_ITEM_SIZE: f32 = 18.0;
+
+static UI_FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
+
+fn resolve_ui_family() -> Option<&'static str> {
     *UI_FAMILY.get_or_init(|| {
         #[cfg(target_os = "linux")]
         if let Ok(out) = std::process::Command::new("fc-match")
-            .args(["-f", "%{family[0]}", ":sans-serif:lang=zh-cn"])
+            .args(["-f", "%{family[0]}", "sans-serif:lang=zh-cn"])
             .output()
             && out.status.success()
         {
             let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if !name.is_empty() {
-                return Box::leak(name.into_boxed_str());
+                return Some(Box::leak(name.into_boxed_str()));
             }
         }
         #[cfg(windows)]
         {
-            return "Microsoft YaHei UI";
+            return Some("Microsoft YaHei UI");
         }
         #[cfg(not(windows))]
-        "sans-serif"
-    })
-}
-
-fn resolve_serif_family() -> &'static str {
-    *SERIF_FAMILY.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        if let Ok(out) = std::process::Command::new("fc-match")
-            .args(["-f", "%{family[0]}", ":serif:lang=zh-cn"])
-            .output()
-            && out.status.success()
-        {
-            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !name.is_empty() {
-                return Box::leak(name.into_boxed_str());
-            }
-        }
-        #[cfg(windows)]
-        {
-            // Prefer an installed CJK-capable serif so Chinese and Latin share one
-            // cohesive Ivory Tide serif face instead of falling back from Latin-only Georgia.
-            let fonts = cosmic_text::FontSystem::new();
-            const CANDIDATES: &[&str] = &[
-                "Noto Serif CJK SC",
-                "Noto Serif SC",
-                "Source Han Serif SC",
-                "Source Han Serif CN",
-                "FZShuSong-Z01",
-                "STZhongsong",
-                "STSong",
-                "NSimSun",
-                "SimSun",
-            ];
-            for &candidate in CANDIDATES {
-                if fonts.db().faces().any(|f| {
-                    f.families
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
-                }) {
-                    return candidate;
-                }
-            }
-            return "SimSun";
-        }
-        #[cfg(not(windows))]
-        "serif"
+        None
     })
 }
 
 /// System UI sans-serif font (used for all chrome, labels, controls, and status).
 pub fn ui_font() -> Font {
-    Font::with_name(resolve_ui_family())
-}
-
-/// Ivory Tide serif font (used strictly for brand/page titles and reading/translation content).
-pub fn serif() -> Font {
-    Font::with_name(resolve_serif_family())
-}
-
-pub fn serif_medium() -> Font {
-    Font {
-        weight: font::Weight::Medium,
-        ..serif()
+    match resolve_ui_family() {
+        Some(name) => Font::with_name(name),
+        None => Font {
+            family: font::Family::SansSerif,
+            ..Font::DEFAULT
+        },
     }
 }
 
+/// Ivory Tide serif font (Regular 400, bundled Noto Serif SC).
+pub fn serif() -> Font {
+    Font::with_name(SERIF_FAMILY_NAME)
+}
+
+/// Ivory Tide medium/emphasized serif (maps to bundled SemiBold 600 to avoid
+/// missing-weight cross-family fallback in cosmic-text).
+pub fn serif_medium() -> Font {
+    serif_semibold()
+}
+
+/// Ivory Tide semibold serif (SemiBold 600, bundled Noto Serif SC).
 pub fn serif_semibold() -> Font {
     Font {
         weight: font::Weight::Semibold,
@@ -205,9 +180,16 @@ pub fn serif_semibold() -> Font {
     }
 }
 
+/// Emphasized UI sans-serif font.
+/// On Windows, `Microsoft YaHei UI` ships Regular (400) and Bold (700) without a
+/// dedicated Semibold (600) face, so Bold avoids cross-family fallback.
 pub fn ui_semibold() -> Font {
     Font {
-        weight: font::Weight::Semibold,
+        weight: if cfg!(windows) {
+            font::Weight::Bold
+        } else {
+            font::Weight::Semibold
+        },
         ..ui_font()
     }
 }
@@ -968,5 +950,36 @@ pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
             shadow: SHADOW_CIRCLE,
             icon: INK,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_serif_registers_exact_regular_and_semibold_weights() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(SERIF_REGULAR_BYTES.to_vec());
+        db.load_font_data(SERIF_SEMIBOLD_BYTES.to_vec());
+
+        let weights: Vec<u16> = db
+            .faces()
+            .filter(|f| {
+                f.families
+                    .iter()
+                    .any(|(name, _)| name == SERIF_FAMILY_NAME)
+            })
+            .map(|f| f.weight.0)
+            .collect();
+
+        assert!(
+            weights.contains(&400),
+            "expected Regular (400) for {SERIF_FAMILY_NAME}, got {weights:?}"
+        );
+        assert!(
+            weights.contains(&600),
+            "expected SemiBold (600) for {SERIF_FAMILY_NAME}, got {weights:?}"
+        );
     }
 }

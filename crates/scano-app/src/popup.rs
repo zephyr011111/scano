@@ -795,8 +795,8 @@ impl PopupState {
 
     pub fn view(&self, cfg: &AppConfig, font_size: u8) -> Element<'_, Event> {
         use Event::*;
-        let body_sz = font_size.clamp(14, 26) as f32;
-        let sub_sz = (body_sz - 3.0).max(13.5);
+        let body_sz = font_size.clamp(17, 26) as f32;
+        let sub_sz = (body_sz - 1.0).max(theme::SERIF_MIN_SIZE);
         let title_sz = (body_sz + 8.0).min(32.0);
         let input = self.editor.text();
         let trimmed = input.trim();
@@ -981,8 +981,8 @@ impl PopupState {
                         .style(theme::tide_sliver(slivers[i % 3]));
                     let mut text_col = column![
                         text(src_line)
-                            .size(sub_sz)
-                            .font(theme::serif_medium())
+                            .size(theme::HISTORY_ITEM_SIZE)
+                            .font(theme::serif_semibold())
                             .color(theme::INK),
                     ]
                     .spacing(4)
@@ -1092,7 +1092,7 @@ impl PopupState {
             mouse_area(
                 container(
                     text("Scano")
-                        .size(16)
+                        .size(theme::BRAND_COMPACT_SIZE)
                         .font(theme::serif_semibold())
                         .color(theme::INK),
                 )
@@ -1436,7 +1436,10 @@ impl PopupState {
                             }
                             right_body = right_body.push(
                                 column![
-                                    text(e.clone()).size(14).color(theme::INK),
+                                    text(e.clone())
+                                        .size(theme::SERIF_MIN_SIZE)
+                                        .font(theme::serif())
+                                        .color(theme::INK),
                                     err_actions,
                                 ]
                                 .spacing(8),
@@ -1501,7 +1504,10 @@ impl PopupState {
                         }
                         Status::Error(e) => {
                             right_body = right_body.push(
-                                text(e.clone()).size(13.5).color(theme::SECONDARY),
+                                text(e.clone())
+                                    .size(theme::SERIF_MIN_SIZE)
+                                    .font(theme::serif())
+                                    .color(theme::INK),
                             );
                         }
                         Status::Ready(d) => {
@@ -1587,12 +1593,17 @@ impl PopupState {
                                 right_body = right_body.push(
                                     column![
                                         text(a.clone())
-                                            .size(14.0)
+                                            .size(sub_sz)
                                             .font(theme::serif())
+                                            .line_height(1.45)
                                             .color(theme::REPLY),
-                                        text(b.clone()).size(12.0).color(theme::SECONDARY),
+                                        text(b.clone())
+                                            .size(sub_sz)
+                                            .font(theme::serif())
+                                            .line_height(1.45)
+                                            .color(theme::SECONDARY),
                                     ]
-                                    .spacing(2),
+                                    .spacing(3),
                                 );
                             }
                         }
