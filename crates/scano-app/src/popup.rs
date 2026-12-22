@@ -11,7 +11,11 @@ use iced::{
     },
     window,
 };
-use scano_core::{config::AppConfig, history::*, lang::{is_dict_query, smart_target_lang}};
+use scano_core::{
+    config::AppConfig,
+    history::*,
+    lang::{clean_dict_query, is_dict_query, smart_target_lang},
+};
 use scano_platform::{clipboard::SystemClipboard, tts};
 use scano_translate::{
     DictEntry, DictSource, EdgeTtsClient, TranslateRequest, TranslateResponse, lookup_dict,
@@ -282,7 +286,7 @@ pub enum Event {
     Blur, Resize(Size), Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
     CaptureTranslate, CaptureOcr, OpenSettings,
     DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
-    Edit(text_editor::Action), Prefill(String), SelectSourceLang(SourceLang), SelectTarget(TargetLang), Swap,
+    Edit(text_editor::Action), FocusInput, Prefill(String), SelectSourceLang(SourceLang), SelectTarget(TargetLang), Swap,
     SelectSource(SourceOption), NextSource, RetryCurrent, CycleDictSource,
     #[allow(dead_code)]
     Fold(usize), Copy(String), ClearFeedback(u64),
@@ -524,8 +528,9 @@ impl PopupState {
         if include_dict && is_dict_query(&input) {
             self.dict = Some(Status::Loading);
             let d_source = self.dict_source;
+            let dict_word = clean_dict_query(&input).to_owned();
             tasks.push(Task::perform(
-                async move { lookup_dict(&input, d_source).await },
+                async move { lookup_dict(&dict_word, d_source).await },
                 move |r| Event::Dictionary(d_seq, r.map(Arc::new).map_err(|e| e.to_string())),
             ));
         }
@@ -622,6 +627,7 @@ impl PopupState {
                         move |_| Start(seq))
                 }
             }
+            FocusInput => return iced::widget::operation::focus("popup-input"),
             Start(seq) if seq == self.translation_seq => return self.start(cfg),
             Prefill(value) => {
                 self.editor = text_editor::Content::with_text(&value);
@@ -703,9 +709,10 @@ impl PopupState {
                     self.dictionary_seq += 1;
                     let d_seq = self.dictionary_seq;
                     let d_source = self.dict_source;
+                    let dict_word = clean_dict_query(&input).to_owned();
                     self.dict = Some(Status::Loading);
                     return Task::perform(
-                        async move { lookup_dict(&input, d_source).await },
+                        async move { lookup_dict(&dict_word, d_source).await },
                         move |r| Event::Dictionary(d_seq, r.map(Arc::new).map_err(|e| e.to_string())),
                     );
                 }
@@ -835,16 +842,6 @@ impl PopupState {
         let dict_loading = matches!(self.dict, Some(Status::Loading));
         let trans_error = self.cards.iter().any(|c| matches!(c.status, Status::Error(_)));
         let primary_text = self.primary().map(|r| r.translations.join("\n"));
-        let has_reply = primary_text.is_some() || matches!(self.dict, Some(Status::Ready(_)));
-
-        let tide = if self.show_history || trans_error {
-            Tide::Idle
-        } else if trans_loading || dict_loading || has_reply {
-            Tide::Speaking
-        } else {
-            Tide::Listening
-        };
-        let tide_height = if self.show_history { 115.0 } else { 220.0 };
 
         let h_divider = || container(text("")).width(Fill).height(1).style(theme::divider);
         let v_divider = || container(text("")).width(1).height(Fill).style(theme::v_divider_fade);
@@ -870,15 +867,6 @@ impl PopupState {
             .gap(8)
             .into()
         }
-        let tide_bg = container(
-            container(text(""))
-                .width(Fill)
-                .height(tide_height)
-                .style(theme::tide_layer(tide)),
-        )
-        .width(Fill)
-        .height(Fill)
-        .align_y(Alignment::End);
 
         let drag_space = || {
             mouse_area(container(text("")).width(Fill).height(Fill))
@@ -1074,7 +1062,7 @@ impl PopupState {
             .align_x(Center)
             .align_y(Alignment::End);
 
-            return theme::wrap_window_frame(stack![tide_bg, content, pill]);
+            return theme::wrap_window_frame(stack![content, pill]);
         }
 
         // ── Main Translator Surface (Ivory Tide + Desktop Dual-Pane) ────────
@@ -1237,25 +1225,30 @@ impl PopupState {
                 )
             };
 
-            // Leftmost column: Source input (clean paper without redundant header)
-            let mut left_inner = column![].width(Fill).height(Fill);
+            // Leftmost column: full-height clickable editor (always child 0 so typing never loses focus)
+            // + fixed bottom toolbar for speak / clear / char count.
+            let editor_area = mouse_area(
+                text_editor(&self.editor)
+                    .id("popup-input")
+                    .size(body_sz)
+                    .line_height(1.48)
+                    .height(Fill)
+                    .padding(Padding {
+                        top: 14.0,
+                        right: 4.0,
+                        bottom: 12.0,
+                        left: 0.0,
+                    })
+                    .placeholder("写下或粘贴你想翻译的句子…")
+                    .style(editor_style)
+                    .on_action(Edit),
+            )
+            .on_press(FocusInput)
+            .interaction(iced::mouse::Interaction::Text);
+
+            let mut left_footer = row![].spacing(4).align_y(Center);
             if has_input {
-                let mut left_tools = row![container(text("")).width(Fill)]
-                    .spacing(2)
-                    .height(28)
-                    .align_y(Center);
-                if char_count > 0 {
-                    left_tools = left_tools.push(
-                        container(text(format!("{char_count} 字")).size(12).color(theme::TERTIARY))
-                            .padding(Padding {
-                                top: 0.0,
-                                right: 6.0,
-                                bottom: 0.0,
-                                left: 0.0,
-                            }),
-                    );
-                }
-                left_tools = left_tools
+                left_footer = left_footer
                     .push(speak_btn(
                         "src",
                         input.clone(),
@@ -1264,43 +1257,42 @@ impl PopupState {
                         "朗读原文",
                     ))
                     .push(small_btn(Icon::Trash, theme::GLYPH, "清空", ClearInput));
-                left_inner = left_inner.push(left_tools);
             }
-            left_inner = left_inner.push(
-                scrollable(
-                    column![
-                        text_editor(&self.editor)
-                            .id("popup-input")
-                            .size(body_sz)
-                            .line_height(1.48)
-                            .padding(Padding {
-                                top: if has_input { 4.0 } else { 14.0 },
-                                right: 0.0,
-                                bottom: 0.0,
-                                left: 0.0,
-                            })
-                            .placeholder("写下或粘贴你想翻译的句子…")
-                            .style(editor_style)
-                            .on_action(Edit),
-                        container(text("")).height(132),
-                    ]
-                    .width(Fill),
-                )
+            if char_count > 0 {
+                left_footer = left_footer.push(
+                    container(text(format!("{char_count} 字")).size(12).color(theme::TERTIARY))
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 0.0,
+                            bottom: 0.0,
+                            left: 4.0,
+                        }),
+                );
+            }
+            let left_footer_bar = container(left_footer)
                 .width(Fill)
-                .height(Fill)
-                .direction(theme::slim_scrollbar_dir())
-                .style(theme::scrollable),
-            );
-
-            let left_col = container(left_inner)
-                .width(Length::Fixed(left_px))
-                .height(Fill)
+                .height(48)
                 .padding(Padding {
-                    top: 4.0,
-                    right: col_pad - 4.0,
-                    bottom: 0.0,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 14.0,
                     left: 0.0,
-                });
+                })
+                .align_y(Center);
+
+            let left_col = container(
+                column![editor_area, left_footer_bar]
+                    .width(Fill)
+                    .height(Fill),
+            )
+            .width(Length::Fixed(left_px))
+            .height(Fill)
+            .padding(Padding {
+                top: 4.0,
+                right: col_pad - 4.0,
+                bottom: 0.0,
+                left: 0.0,
+            });
 
             // Right column: unified translation + dictionary pane (no redundant header or empty hint)
             let card = self.cards.first();
@@ -1310,9 +1302,9 @@ impl PopupState {
             });
 
             let mut right_body = column![].spacing(14).padding(Padding {
-                top: if ready_text.is_some() { 4.0 } else { 14.0 },
+                top: 14.0,
                 right: 0.0,
-                bottom: 132.0,
+                bottom: 24.0,
                 left: 0.0,
             });
 
@@ -1537,40 +1529,49 @@ impl PopupState {
             .on_double_click(SplitReset)
             .interaction(iced::mouse::Interaction::ResizingHorizontally);
 
-            let mut right_inner = column![].width(Fill).height(Fill);
+            let mut right_footer = row![container(text("")).width(Fill)]
+                .spacing(4)
+                .align_y(Center);
             if let Some(value) = &ready_text {
-                right_inner = right_inner.push(
-                    row![
-                        container(text("")).width(Fill),
-                        speak_btn(
-                            "card:0",
-                            value.clone(),
-                            target.clone(),
-                            None,
-                            "朗读译文",
-                        ),
-                    ]
-                    .height(28)
-                    .align_y(Center),
-                );
+                right_footer = right_footer.push(speak_btn(
+                    "card:0",
+                    value.clone(),
+                    target.clone(),
+                    None,
+                    "朗读译文",
+                ));
             }
-            right_inner = right_inner.push(
-                scrollable(right_body.width(Fill))
-                    .width(Fill)
-                    .height(Fill)
-                    .direction(theme::slim_scrollbar_dir())
-                    .style(theme::scrollable),
-            );
-
-            let right_area = container(right_inner)
+            let right_footer_bar = container(right_footer)
                 .width(Fill)
-                .height(Fill)
+                .height(48)
                 .padding(Padding {
-                    top: 4.0,
+                    top: 0.0,
                     right: 0.0,
-                    bottom: 0.0,
-                    left: col_pad - 4.0,
-                });
+                    bottom: 14.0,
+                    left: 0.0,
+                })
+                .align_y(Center);
+
+            let right_area = container(
+                column![
+                    scrollable(right_body.width(Fill))
+                        .width(Fill)
+                        .height(Fill)
+                        .direction(theme::slim_scrollbar_dir())
+                        .style(theme::scrollable),
+                    right_footer_bar,
+                ]
+                .width(Fill)
+                .height(Fill),
+            )
+            .width(Fill)
+            .height(Fill)
+            .padding(Padding {
+                top: 4.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: col_pad - 4.0,
+            });
 
             column![
                 lang_bar,
@@ -1694,7 +1695,7 @@ impl PopupState {
         .align_x(Center)
         .align_y(Alignment::End);
 
-        theme::wrap_window_frame(stack![tide_bg, content, bottom_dock])
+        theme::wrap_window_frame(stack![content, bottom_dock])
     }
 }
 
@@ -1735,7 +1736,7 @@ mod tests {
         let _ = p.update(Event::Swap,&cfg,&mut None);
         assert_eq!(p.editor.text(),"你好");
         assert_eq!(p.target.as_deref(),Some("en"));
-        assert!(p.dict.is_none());
+        assert!(matches!(p.dict, Some(Status::Loading)));
         assert_eq!(p.cards.len(),1);
         assert!(matches!(p.cards[0].status,Status::Loading));
     }

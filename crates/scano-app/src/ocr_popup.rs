@@ -1,6 +1,6 @@
 use crate::{
     icons::{Icon, icon, window_controls},
-    theme::{self, Tide},
+    theme,
 };
 use iced::{
     Alignment, Background, Border, Center, Color, Element, Fill, Padding,
@@ -63,15 +63,6 @@ impl OcrState {
 
     pub fn view(&self, font_size: u8) -> Element<'_, Event> {
         let body_sz = font_size.clamp(14, 26) as f32;
-        let tide_bg = container(
-            container(text(""))
-                .width(Fill)
-                .height(140.0)
-                .style(theme::tide_layer(Tide::Idle)),
-        )
-        .width(Fill)
-        .height(Fill)
-        .align_y(Alignment::End);
 
         let drag_strip = mouse_area(container(text("")).width(Fill).height(Fill))
             .on_press(Event::DragWindow)
@@ -214,6 +205,6 @@ impl OcrState {
             .align_x(Center)
             .align_y(Alignment::End);
 
-        theme::wrap_window_frame(stack![tide_bg, content, dock])
+        theme::wrap_window_frame(stack![content, dock])
     }
 }

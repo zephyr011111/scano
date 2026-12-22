@@ -79,22 +79,7 @@ fn speech(s: &str) -> Option<String> {
 }
 
 pub(super) fn parse(word: &str, v: &Value) -> Result<DictEntry, TranslateError> {
-    let w = v
-        .pointer("/ec/word/0")
-        .ok_or(TranslateError::Invalid("Youdao dictionary"))?;
-    let mut definitions = Vec::new();
-    for row in items(&w["trs"]) {
-        for tr in items(&row["tr"]) {
-            for s in items(&tr["l"]["i"]).filter_map(Value::as_str) {
-                let (pos, meaning) = s
-                    .split_once('.')
-                    .filter(|(p, _)| p.chars().all(|c| c.is_ascii_alphabetic()))
-                    .map_or((String::new(), s), |(p, m)| (format!("{p}."), m));
-                definitions.push((pos, meaning.trim().into()));
-            }
-        }
-    }
-    let examples = items(&v["blng_sents_part"]["sentence-pair"])
+    let examples: Vec<(String, String)> = items(&v["blng_sents_part"]["sentence-pair"])
         .filter_map(|p| {
             Some((
                 p["sentence"].as_str()?.into(),
@@ -102,18 +87,81 @@ pub(super) fn parse(word: &str, v: &Value) -> Result<DictEntry, TranslateError> 
             ))
         })
         .collect();
-    Ok(DictEntry {
-        source: "有道词典".into(),
-        word: w["return-phrase"].as_str().unwrap_or(word).into(),
-        uk_phone: w["ukphone"].as_str().map(String::from),
-        us_phone: w["usphone"].as_str().map(String::from),
-        uk_speech_url: w["ukspeech"].as_str().and_then(speech),
-        us_speech_url: w["usspeech"].as_str().and_then(speech),
-        definitions,
-        examples,
-        tags: Vec::new(),
-        forms: Vec::new(),
-    })
+
+    if let Some(w) = v.pointer("/ec/word/0") {
+        let mut definitions = Vec::new();
+        for row in items(&w["trs"]) {
+            for tr in items(&row["tr"]) {
+                for s in items(&tr["l"]["i"]).filter_map(Value::as_str) {
+                    let (pos, meaning) = s
+                        .split_once('.')
+                        .filter(|(p, _)| p.chars().all(|c| c.is_ascii_alphabetic()))
+                        .map_or((String::new(), s), |(p, m)| (format!("{p}."), m));
+                    definitions.push((pos, meaning.trim().into()));
+                }
+            }
+        }
+        return Ok(DictEntry {
+            source: "有道词典".into(),
+            word: w["return-phrase"].as_str().unwrap_or(word).into(),
+            uk_phone: w["ukphone"].as_str().map(String::from),
+            us_phone: w["usphone"].as_str().map(String::from),
+            uk_speech_url: w["ukspeech"].as_str().and_then(speech),
+            us_speech_url: w["usspeech"].as_str().and_then(speech),
+            definitions,
+            examples,
+            tags: Vec::new(),
+            forms: Vec::new(),
+        });
+    }
+
+    // Chinese -> English dictionary entry (`/ce/word/0`)
+    if let Some(w) = v.pointer("/ce/word/0") {
+        let mut definitions = Vec::new();
+        for row in items(&w["trs"]) {
+            for tr in items(&row["tr"]) {
+                let l = &tr["l"];
+                let en: String = items(&l["i"])
+                    .filter_map(|item| {
+                        item.as_str()
+                            .or_else(|| item.get("#text").and_then(Value::as_str))
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let tran = l.get("#tran").and_then(Value::as_str).unwrap_or("").trim();
+                if !en.is_empty() {
+                    let meaning = if tran.is_empty() {
+                        en
+                    } else {
+                        format!("{en}  ({tran})")
+                    };
+                    definitions.push((String::new(), meaning));
+                }
+            }
+        }
+        if !definitions.is_empty() {
+            let head = w
+                .pointer("/return-phrase/l/i")
+                .and_then(Value::as_str)
+                .unwrap_or(word);
+            return Ok(DictEntry {
+                source: "有道词典".into(),
+                word: head.into(),
+                uk_phone: None,
+                us_phone: None,
+                uk_speech_url: None,
+                us_speech_url: None,
+                definitions,
+                examples,
+                tags: Vec::new(),
+                forms: Vec::new(),
+            });
+        }
+    }
+
+    Err(TranslateError::Invalid("Youdao dictionary"))
 }
 
 // ── 2. Cambridge English-Chinese Dictionary ─────────────────────────────────
@@ -409,14 +457,38 @@ pub async fn lookup_dict(word: &str, source: DictSource) -> Result<DictEntry, Tr
             tokio::task::spawn_blocking(move || EcdictClient::lookup(&path, &q)).await?
         }
         DictSource::Auto => {
-            if let Ok(client) = CambridgeDictClient::new()
-                && let Ok(entry) = client.lookup(&q).await
-            {
-                return Ok(entry);
+            let is_cjk = q.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            if is_cjk {
+                if let Ok(client) = YoudaoDictClient::new()
+                    && let Ok(entry) = client.lookup(&q).await
+                {
+                    return Ok(entry);
+                }
+                return Err(TranslateError::Message(format!("未查到词条：{q}")));
             }
-            if let Ok(client) = YoudaoDictClient::new()
-                && let Ok(entry) = client.lookup(&q).await
-            {
+            // Race Youdao (fast in CN) and Cambridge in parallel so Auto never stalls
+            // 7s waiting on an unreachable overseas endpoint.
+            let q_yd = q.clone();
+            let q_cb = q.clone();
+            let yd_fut = async move {
+                YoudaoDictClient::new()?.lookup(&q_yd).await
+            };
+            let cb_fut = async move {
+                CambridgeDictClient::new()?.lookup(&q_cb).await
+            };
+            tokio::pin!(yd_fut);
+            tokio::pin!(cb_fut);
+            let first = tokio::select! {
+                res = &mut yd_fut => match res {
+                    Ok(entry) => return Ok(entry),
+                    Err(_) => cb_fut.await,
+                },
+                res = &mut cb_fut => match res {
+                    Ok(entry) => return Ok(entry),
+                    Err(_) => yd_fut.await,
+                },
+            };
+            if let Ok(entry) = first {
                 return Ok(entry);
             }
             if let Some(path) = default_ecdict_path()

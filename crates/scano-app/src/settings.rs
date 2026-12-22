@@ -1911,20 +1911,7 @@ impl SettingsState {
             });
         let main_pane = column![titlebar, main_body].width(Fill).height(Fill);
 
-        let sand_tide = container(
-            container(text(""))
-                .width(Fill)
-                .height(90.0)
-                .style(theme::tide_layer(theme::Tide::Idle)),
-        )
-        .width(Fill)
-        .height(Fill)
-        .align_y(iced::Alignment::End);
-
-        theme::wrap_window_frame(iced::widget::stack![
-            sand_tide,
-            row![sidebar, v_divider, main_pane].width(Fill).height(Fill),
-        ])
+        theme::wrap_window_frame(row![sidebar, v_divider, main_pane].width(Fill).height(Fill))
     }
 }
 

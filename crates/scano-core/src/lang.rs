@@ -22,14 +22,33 @@ pub fn smart_target_lang(text: &str, override_target: Option<&str>) -> String {
     }
 }
 
+/// Strips common leading/trailing punctuation so pasted words like `"apple."`
+/// or `"(hello)"` still trigger dictionary lookup cleanly.
+pub fn clean_dict_query(text: &str) -> &str {
+    text.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '[' | ']'
+                | '。' | '，' | '！' | '？' | '；' | '：' | '“' | '”' | '（' | '）'
+        )
+    })
+}
+
 pub fn is_dict_query(text: &str) -> bool {
-    let text = text.trim();
-    if !(1..=40).contains(&text.chars().count()) || text.contains(['\r', '\n']) {
+    let text = clean_dict_query(text);
+    let len = text.chars().count();
+    if !(1..=40).contains(&len) || text.contains(['\r', '\n']) {
         return false;
     }
+    // 1..=4 pure CJK characters (Chinese word lookup via Youdao /ce).
+    if len <= 4 && text.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+        return true;
+    }
+    // 1..=3 English words (allowing internal hyphens and apostrophes like `don't`).
     let mut words = text.split_ascii_whitespace();
     words.by_ref().take(3).all(|word| {
-        word.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphabetic()))
+        word.split(['-', '\''])
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphabetic()))
     }) && words.next().is_none()
 }
 
@@ -51,12 +70,31 @@ mod tests {
 
     #[test]
     fn dictionary_queries() {
-        for text in [" a ", "well-known", "look up", "state-of-the-art design tool", &"a".repeat(40)] {
-            assert!(is_dict_query(text));
+        for text in [
+            " a ",
+            "well-known",
+            "don't",
+            "hello!",
+            "yes。",
+            "中文",
+            "苹果",
+            "look up",
+            "state-of-the-art design tool",
+            &"a".repeat(40),
+        ] {
+            assert!(is_dict_query(text), "expected dict query: {text:?}");
         }
-        for text in ["", "中文", "hello!", "yes。", "one\ntwo", "a--b", "-word", "abc2",
-                     "this is too long", &"a".repeat(41)] {
-            assert!(!is_dict_query(text));
+        for text in [
+            "",
+            "一二三四五",
+            "one\ntwo",
+            "a--b",
+            "-word",
+            "abc2",
+            "this is too long",
+            &"a".repeat(41),
+        ] {
+            assert!(!is_dict_query(text), "expected non-dict query: {text:?}");
         }
     }
 }
