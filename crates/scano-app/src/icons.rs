@@ -29,6 +29,7 @@ pub enum Icon {
     Grip,
     Refresh,
     Trash,
+    ChevronDown,
 }
 
 struct IconProgram {
@@ -279,6 +280,13 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 frame.stroke(&b.build(), stroke);
                 line(&mut frame, 6.8, 7.0, 6.8, 10.8);
                 line(&mut frame, 9.2, 7.0, 9.2, 10.8);
+            }
+            Icon::ChevronDown => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(p(4.0, 6.0));
+                b.line_to(p(8.0, 10.2));
+                b.line_to(p(12.0, 6.0));
+                frame.stroke(&b.build(), stroke);
             }
         }
 

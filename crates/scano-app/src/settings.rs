@@ -30,12 +30,11 @@ const PAGE_SUBTITLES: [&str; 7] = [
     "检索与清理浮窗翻译历史记录",
     "版本信息、技术栈与本地运行目录",
 ];
-const TRANS: [T; 18] = [
+const TRANS: [T; 17] = [
     T::VolcengineFree,
     T::BingFree,
     T::GoogleFree,
     T::YoudaoWebFree,
-    T::TransmartFree,
     T::BilibiliFree,
     T::MicrosoftFree,
     T::YoudaoFree,
@@ -50,12 +49,15 @@ const TRANS: [T; 18] = [
     T::LocalLlama,
     T::LocalNmt,
 ];
-#[cfg(test)]
-const QUICK_FREE: [(&str, &str, T); 3] = [
-    ("+ 哔哩哔哩翻译", "bilibili", T::BilibiliFree),
-    ("+ 必应（国内直连）", "bing", T::BingFree),
-    ("+ Google 翻译", "google", T::GoogleFree),
+const BUILTIN_FREE_TRANSLATORS: [(&str, T); 5] = [
+    ("youdao", T::YoudaoFree),
+    ("volcengine", T::VolcengineFree),
+    ("bing", T::BingFree),
+    ("google", T::GoogleFree),
+    ("youdao_web", T::YoudaoWebFree),
 ];
+const TRADITIONAL: [T; 5] = [T::DeepL, T::YoudaoCloud, T::Baidu, T::Tencent, T::Aliyun];
+const LLM: [T; 2] = [T::OpenAiCompat, T::LocalLlama];
 const OCR: [O; 5] =
     [O::YoudaoFree, O::YoudaoCloud, O::Baidu, O::Tencent, O::LocalOar];
 
@@ -82,16 +84,14 @@ pub enum Event {
     Portal,
     #[allow(dead_code)]
     AuthorizeScreenshot,
-    #[allow(dead_code)]
     StartRecordHotkey(usize),
-    #[allow(dead_code)]
     ClearHotkey(usize),
-    #[allow(dead_code)]
     ResetHotkeys,
     Search(String),
     Clear,
     Action(usize, Op),
     New,
+    TranslateCategory(bool),
     Provider(String),
     Input(Field, String),
     Save,
@@ -103,7 +103,6 @@ pub enum Event {
     AddLocalOcr,
     AddLocalOllama,
     AddManagedLlama,
-    #[allow(dead_code)]
     AddQuickFree(&'static str, T),
 }
 #[derive(Clone,Copy,Debug)]
@@ -114,6 +113,7 @@ use Event::*;
 
 #[derive(Default)]
 struct Form {
+    is_llm: bool,
     editing: Option<String>,
     name: String,
     kind: String,
@@ -146,7 +146,7 @@ pub fn split_prompt(p: &TranslateProfile) -> (TranslateProfile, String) {
     let mut prompt = String::new();
     if let Some((model, value)) =
             p.model.as_deref().and_then(|s| s.split_once('\n')) {
-        profile.model = Some(model.into());
+        profile.model = optional(model);
         prompt = value.into();
     }
     (profile, prompt)
@@ -158,37 +158,79 @@ fn data() -> PathBuf {
     } else { home().join(".local/share/scano") }
 }
 fn backup() -> PathBuf { home().join("scano-export.toml") }
-fn provider_label(kind: &str) -> &str {
+fn ocr_provider_label(kind: &str) -> &str {
+    match kind {
+        "YoudaoFree" => "有道免费 OCR",
+        "YoudaoCloud" => "有道智云 OCR",
+        "Baidu" => "百度 OCR",
+        "Tencent" => "腾讯云 OCR",
+        "LocalOar" => "本地离线 OCR (PP-OCR)",
+        other => other,
+    }
+}
+
+fn translate_provider_label(kind: &str) -> &str {
     match kind {
         "VolcengineFree" => "火山翻译 (免 Key)",
-        "YoudaoWebFree" => "有道翻译 (免 Key)",
-        "BilibiliFree" => "哔哩哔哩翻译 (Index-Translate)",
-        "MicrosoftFree" => "微软翻译 (免 Key)",
-        "TransmartFree" => "腾讯交互翻译 (免 Key)",
-        "IcibaFree" => "金山词霸 (免 Key)",
-        "YandexFree" => "Yandex 翻译 (免 Key)",
-        "YoudaoFree" => "有道免 Key（仅截图一体化，0ms 二次翻译）",
-        "YoudaoCloud" => "有道智云",
-        "Baidu" => "百度",
-        "Tencent" => "腾讯云",
-        "Aliyun" => "阿里云",
-        "LocalOar" => "本地离线 OCR (PP-OCR)",
-        "GoogleFree" => "Google 翻译",
-        "BingFree" => "必应（国内直连）",
-        "OpenAiCompat" => "OpenAI 兼容 LLM",
-        "DeepL" => "DeepL",
+        "BingFree" => "必应翻译 (免 Key)",
+        "GoogleFree" => "Google 翻译 (免 Key)",
+        "YoudaoWebFree" => "有道网页翻译 (免 Key)",
+        "YoudaoFree" => "有道截图一体化 (免 Key)",
+        "OpenAiCompat" => "OpenAI 兼容大模型",
+        "DeepL" => "DeepL 翻译",
+        "YoudaoCloud" => "有道智云翻译",
+        "Baidu" => "百度翻译",
+        "Tencent" => "腾讯云翻译",
+        "Aliyun" => "阿里云翻译",
         "LocalLlama" => "本地大模型 (Ollama / llama.cpp)",
         "LocalNmt" => "本地轻量翻译 (NMT)",
+        "BilibiliFree" => "哔哩哔哩翻译 (Index-Translate)",
+        "MicrosoftFree" => "微软翻译 (免 Key)",
+        "IcibaFree" => "金山词霸 (免 Key)",
+        "YandexFree" => "Yandex 翻译 (免 Key)",
         other => other,
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProviderOption(String);
+struct ProviderOption(String, bool);
 
 impl std::fmt::Display for ProviderOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(provider_label(&self.0))
+        f.write_str(if self.1 {
+            ocr_provider_label(&self.0)
+        } else {
+            translate_provider_label(&self.0)
+        })
+    }
+}
+
+fn is_llm(kind: &str) -> bool {
+    matches!(kind, "OpenAiCompat" | "LocalLlama")
+}
+
+impl Form {
+    fn select(&mut self, kind: String, ocr: bool) {
+        let label = if ocr { ocr_provider_label } else { translate_provider_label };
+        if self.name.trim().is_empty() || (self.editing.is_none() && self.name == label(&self.kind)) {
+            self.name = label(&kind).into();
+        }
+        if self.kind != kind {
+            self.key.clear();
+            self.url.clear();
+            self.model.clear();
+            self.is_llm = is_llm(&kind);
+            if !self.is_llm {
+                self.prompt.clear();
+            } else if self.prompt.is_empty() {
+                self.prompt = scano_translate::DEFAULT_LLM_PROMPT.into();
+            }
+            if kind == "LocalLlama" {
+                self.url = "http://127.0.0.1:11434".into();
+                self.model = "qwen2.5:3b".into();
+            }
+            self.kind = kind;
+        }
     }
 }
 
@@ -211,6 +253,7 @@ fn is_modifier_code(code: iced::keyboard::key::Code) -> bool {
 fn format_recorded_hotkey(
     code: iced::keyboard::key::Code,
     mods: iced::keyboard::Modifiers,
+    idx: usize,
 ) -> Option<String> {
     use iced::keyboard::key::Code;
     let (name, allow_bare) = match code {
@@ -297,7 +340,7 @@ fn format_recorded_hotkey(
     if mods.logo() {
         parts.push("Win");
     }
-    if parts.is_empty() && !allow_bare {
+    if parts.is_empty() && !allow_bare && idx != 3 {
         return None;
     }
     parts.push(name);
@@ -341,13 +384,13 @@ fn upsert<K: Copy + std::fmt::Debug +
     let mut p = Profile::new(name, kind);
     p.endpoint = optional(&f.url);
     p.model = optional(&f.model);
-    if f.kind == "OpenAiCompat" {
-        if p.endpoint.is_none() || p.model.is_none() {
-            return Err("请填写 Base URL 和 Model".into())
-        }
-        if !f.prompt.is_empty() {
-            p.model.as_mut().unwrap().push_str(&format!("\n{}",f.prompt))
-        }
+    if f.kind == "OpenAiCompat" && (p.endpoint.is_none() || p.model.is_none()) {
+        return Err("请填写 Base URL 和 Model".into());
+    }
+    if is_llm(&f.kind) && !f.prompt.is_empty() {
+        let model = p.model.get_or_insert_with(String::new);
+        model.push('\n');
+        model.push_str(&f.prompt);
     }
     let index =
         old.map(|id|
@@ -413,13 +456,9 @@ impl SettingsState {
         self.local_llm = scano_translate::inspect_local_llm(&scano_translate::default_llm_models_dir());
     }
     fn reset(&mut self) {
-        self.form =
-            Form {
-                kind: if self.page == 3 {
-                        "YoudaoFree"
-                    } else { "GoogleFree" }.into(),
-                ..Default::default()
-            }
+        self.form = Form::default();
+        let ocr = self.page == 3;
+        self.form.select(if ocr { "YoudaoFree" } else { "DeepL" }.into(), ocr);
     }
     pub fn update(&mut self, event: Event, cfg: &mut Arc<AppConfig>,
         path: io::Result<PathBuf>) -> Task<Event> {
@@ -550,7 +589,7 @@ impl SettingsState {
                     Some(idx)
                 };
                 if self.recording_hotkey.is_some() {
-                    self.status = "请直接按下要绑定的组合键（Esc 取消，Backspace 清除）".into();
+                    self.status = "请直接按下要绑定的快捷键（Esc 取消，Backspace 清除）".into();
                 } else {
                     self.status = "已取消录制".into();
                 }
@@ -560,14 +599,20 @@ impl SettingsState {
                 match idx {
                     0 => c.hotkeys.capture_translate.clear(),
                     1 => c.hotkeys.capture_ocr.clear(),
-                    _ => c.hotkeys.text_popup.clear(),
+                    2 => c.hotkeys.text_popup.clear(),
+                    3 => c.hotkeys.pin_overlay.clear(),
+                    _ => return Err("未知快捷键".into()),
                 }
                 self.hotkeys_changed = true;
                 save = true;
             }
             ResetHotkeys => {
                 self.recording_hotkey = None;
-                c.hotkeys = HotkeyConfig::default();
+                if cfg!(windows) {
+                    c.hotkeys = HotkeyConfig::default();
+                } else {
+                    c.hotkeys.pin_overlay = HotkeyConfig::default().pin_overlay;
+                }
                 self.hotkeys_changed = true;
                 save = true;
             }
@@ -650,16 +695,22 @@ impl SettingsState {
             }
             AddQuickFree(id, kind) => {
                 let kind_name = format!("{kind:?}");
-                let label = provider_label(&kind_name);
+                let label = translate_provider_label(&kind_name);
                 if c.translate_profiles
                     .iter()
-                    .any(|p| p.id == id || p.provider == kind)
+                    .any(|p| p.provider == kind)
                 {
                     self.status = format!("{label} 已添加");
                 } else {
-                    c.translate_profiles.push(Profile::new(id, kind));
+                    let mut name = id.to_owned();
+                    let mut suffix = 2;
+                    while c.translate_profiles.iter().any(|p| p.id == name) {
+                        name = format!("{id}-{suffix}");
+                        suffix += 1;
+                    }
+                    c.translate_profiles.push(Profile::new(&name, kind));
                     if c.screenshot_default_id.is_empty() {
-                        c.screenshot_default_id = id.into();
+                        c.screenshot_default_id = name;
                     }
                     save = true;
                 }
@@ -672,8 +723,19 @@ impl SettingsState {
                 self.status = "历史已清空".into()
             }
             Status(s) => self.status = s,
-            New => self.reset(),
-            Provider(k) => f.kind = k,
+            New => {
+                let llm = f.is_llm;
+                self.reset();
+                if llm {
+                    self.form.select("OpenAiCompat".into(), false);
+                }
+            }
+            TranslateCategory(llm) => {
+                if llm != f.is_llm {
+                    f.select(if llm { "OpenAiCompat" } else { "DeepL" }.into(), false);
+                }
+            }
+            Provider(k) => f.select(k, ocr),
             Input(field, s) =>
                 *match field {
                             Field::Name => &mut f.name,
@@ -695,12 +757,17 @@ impl SettingsState {
                     };
                 *f =
                     Form {
+                        is_llm: is_llm(&kind),
                         editing: Some(name.clone()),
                         name,
-                        kind,
+                        kind: kind.clone(),
                         url: url.unwrap_or_default(),
                         model: model.unwrap_or_default(),
-                        prompt,
+                        prompt: if is_llm(&kind) && prompt.is_empty() {
+                            scano_translate::DEFAULT_LLM_PROMPT.into()
+                        } else {
+                            prompt
+                        },
                         key: String::new(),
                     };
             }
@@ -827,9 +894,13 @@ impl SettingsState {
             }
             _ => {}
         }
-        let Some(formatted) = format_recorded_hotkey(code, mods) else {
+        let Some(formatted) = format_recorded_hotkey(code, mods, idx) else {
             if !is_modifier_code(code) {
-                self.status = "请搭配 Ctrl / Alt / Shift / Win 组合键，或直接使用 F1–F12".into();
+                self.status = if idx == 3 {
+                    "不支持该按键，请尝试 T、P、Enter 或组合键"
+                } else {
+                    "请搭配 Ctrl / Alt / Shift / Win 组合键，或直接使用 F1–F12"
+                }.into();
             }
             return;
         };
@@ -844,10 +915,15 @@ impl SettingsState {
                 c.hotkeys.capture_ocr = formatted.clone();
                 "截图 OCR"
             }
-            _ => {
+            2 => {
                 c.hotkeys.text_popup = formatted.clone();
                 "文本浮窗"
             }
+            3 => {
+                c.hotkeys.pin_overlay = formatted.clone();
+                "翻译完贴图"
+            }
+            _ => return,
         };
         match path.and_then(|p| c.save(p)) {
             Ok(()) => {
@@ -1046,13 +1122,12 @@ impl SettingsState {
 
                 body = body.push(behavior_card).push(backup_card);
             }
-            #[cfg(windows)]
             1 => {
                 let mut rows = column![
-                    text("全局快捷键")
+                    text("快捷键录制")
                         .size(15)
                         .color(theme::TEXT_PRIMARY),
-                    text("点击快捷键框后直接按下组合键即可自动保存；按 Esc 取消，按 Backspace 清除")
+                    text("翻译完贴图支持单键或组合键。按 Esc 取消，按 Backspace 清除")
                         .size(12)
                         .color(theme::TEXT_MUTED),
                 ]
@@ -1062,13 +1137,15 @@ impl SettingsState {
                     ("截图翻译", c.hotkeys.capture_translate.as_str()),
                     ("截图 OCR", c.hotkeys.capture_ocr.as_str()),
                     ("文本浮窗", c.hotkeys.text_popup.as_str()),
+                    ("翻译完贴图", c.hotkeys.pin_overlay.as_str()),
                 ]
                 .into_iter()
                 .enumerate()
+                .skip(if cfg!(windows) { 0 } else { 3 })
                 {
                     let recording = self.recording_hotkey == Some(idx);
                     let display = if recording {
-                        "请按下组合键…（Esc 取消）"
+                        "请按快捷键…（Esc 取消）"
                     } else if value.is_empty() {
                         "未设置（点击录制）"
                     } else {
@@ -1095,7 +1172,7 @@ impl SettingsState {
                     .on_press(StartRecordHotkey(idx));
 
                     let mut line = row![
-                        text(label).size(14).width(84).color(theme::TEXT_PRIMARY),
+                        text(label).size(14).width(96).color(theme::TEXT_PRIMARY),
                         rec_btn,
                     ]
                     .spacing(10)
@@ -1119,89 +1196,91 @@ impl SettingsState {
                         .on_press(ResetHotkeys),
                 );
 
-                rows = rows.push(
-                    text("提示：支持 Ctrl、Alt、Shift、Win 组合键及 F1–F12；录制期间会临时暂停现有快捷键，避免误触发。")
-                        .size(12)
-                        .color(theme::TEXT_SECONDARY),
-                );
-
-                body = body.push(card_wrap(rows.into()));
-            }
-            #[cfg(not(windows))]
-            1 => {
-                let mut cmd_list = column![
-                    text("GNOME 自定义快捷键命令")
-                        .size(15)
-                        .color(theme::TEXT_PRIMARY),
-                    text("在系统设置 → 键盘 → 自定义快捷键中绑定以下命令")
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
-                ]
-                .spacing(10);
-
-                for (((_, cmd), key), label) in hotkeys::recommended_linux_commands()
-                    .into_iter()
-                    .zip([
-                        &c.hotkeys.capture_translate,
-                        &c.hotkeys.capture_ocr,
-                        &c.hotkeys.text_popup,
-                    ])
-                    .zip(["截图翻译", "截图 OCR", "文本浮窗"])
-                {
-                    let key_label = if key.is_empty() {
-                        "未设置".to_string()
-                    } else {
-                        key.clone()
-                    };
-                    cmd_list = cmd_list.push(
-                        row![
-                            text(label).size(14).width(76).color(theme::TEXT_PRIMARY),
-                            badge(key_label, theme::badge_neutral),
-                            container(
-                                text(cmd)
-                                    .size(13)
-                                    .font(Font::MONOSPACE)
-                                    .color(theme::TEXT_SECONDARY),
-                            )
-                            .width(Fill)
-                            .padding(Padding::from([6, 10]))
-                            .style(theme::card_muted),
-                            button(text("复制").size(13))
-                                .padding(Padding::from([6, 12]))
-                                .style(theme::btn_secondary)
-                                .on_press(CopyCommand(cmd.into())),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
+                if cfg!(windows) {
+                    rows = rows.push(
+                        text("提示：支持 Ctrl、Alt、Shift、Win 组合键及 F1–F12；录制期间会临时暂停现有快捷键，避免误触发。")
+                            .size(12)
+                            .color(theme::TEXT_SECONDARY),
                     );
                 }
 
-                let portal_card = card_wrap(
-                    column![
-                        text("Wayland 权限与 Portal")
+                body = body.push(card_wrap(rows.into()));
+                #[cfg(not(windows))]
+                {
+                    let mut cmd_list = column![
+                        text("GNOME 自定义快捷键命令")
                             .size(15)
                             .color(theme::TEXT_PRIMARY),
-                        row![
-                            button(text("授权 Wayland 截屏权限").size(13))
-                                .padding(Padding::from([8, 14]))
-                                .style(theme::btn_primary)
-                                .on_press(AuthorizeScreenshot),
-                            button(text("尝试注册 Portal 快捷键").size(13))
-                                .padding(Padding::from([8, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(Portal),
-                        ]
-                        .spacing(8)
-                        .wrap(),
-                        text("提示：从应用菜单打开 Scano 并点击「授权 Wayland 截屏权限」一次后，未开终端时直接按快捷键也可静默截图。")
+                        text("在系统设置 → 键盘 → 自定义快捷键中绑定以下命令")
                             .size(12)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::TEXT_MUTED),
                     ]
-                    .spacing(12)
-                    .into(),
-                );
+                    .spacing(10);
 
-                body = body.push(card_wrap(cmd_list.into())).push(portal_card);
+                    for (((_, cmd), key), label) in hotkeys::recommended_linux_commands()
+                        .into_iter()
+                        .zip([
+                            &c.hotkeys.capture_translate,
+                            &c.hotkeys.capture_ocr,
+                            &c.hotkeys.text_popup,
+                        ])
+                        .zip(["截图翻译", "截图 OCR", "文本浮窗"])
+                    {
+                        let key_label = if key.is_empty() {
+                            "未设置".to_string()
+                        } else {
+                            key.clone()
+                        };
+                        cmd_list = cmd_list.push(
+                            row![
+                                text(label).size(14).width(76).color(theme::TEXT_PRIMARY),
+                                badge(key_label, theme::badge_neutral),
+                                container(
+                                    text(cmd)
+                                        .size(13)
+                                        .font(Font::MONOSPACE)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .width(Fill)
+                                .padding(Padding::from([6, 10]))
+                                .style(theme::card_muted),
+                                button(text("复制").size(13))
+                                    .padding(Padding::from([6, 12]))
+                                    .style(theme::btn_secondary)
+                                    .on_press(CopyCommand(cmd.into())),
+                            ]
+                            .spacing(8)
+                            .align_y(Center),
+                        );
+                    }
+
+                    let portal_card = card_wrap(
+                        column![
+                            text("Wayland 权限与 Portal")
+                                .size(15)
+                                .color(theme::TEXT_PRIMARY),
+                            row![
+                                button(text("授权 Wayland 截屏权限").size(13))
+                                    .padding(Padding::from([8, 14]))
+                                    .style(theme::btn_primary)
+                                    .on_press(AuthorizeScreenshot),
+                                button(text("尝试注册 Portal 快捷键").size(13))
+                                    .padding(Padding::from([8, 14]))
+                                    .style(theme::btn_secondary)
+                                    .on_press(Portal),
+                            ]
+                            .spacing(8)
+                            .wrap(),
+                            text("提示：从应用菜单打开 Scano 并点击「授权 Wayland 截屏权限」一次后，未开终端时直接按快捷键也可静默截图。")
+                                .size(12)
+                                .color(theme::TEXT_SECONDARY),
+                        ]
+                        .spacing(12)
+                        .into(),
+                    );
+
+                    body = body.push(card_wrap(cmd_list.into())).push(portal_card);
+                }
             }
             2 | 3 => {
                 let ocr = self.page == 3;
@@ -1216,7 +1295,6 @@ impl SettingsState {
                     c.translate_profiles
                         .iter()
                         .enumerate()
-                        .filter(|(_, p)| p.provider != T::YoudaoFree)
                         .map(|(i, p)| {
                             (
                                 i,
@@ -1249,11 +1327,14 @@ impl SettingsState {
                 .width(Fill);
 
                 for (i, name, kind, default) in items {
-                    let is_popup_default = !ocr
+                    let builtin = !ocr && BUILTIN_FREE_TRANSLATORS.iter()
+                        .any(|&(_, k)| k == c.translate_profiles[i].provider);
+                    let popup_allowed = !ocr && kind != "YoudaoFree";
+                    let is_popup_default = popup_allowed
                         && c.popup_enabled_ids.first().map(String::as_str) == Some(name.as_str());
                     let mut row1 = row![
                         text(name.as_str()).size(14).color(theme::TEXT_PRIMARY),
-                        text(provider_label(&kind).to_string())
+                        text(ProviderOption(kind.clone(), ocr).to_string())
                             .size(12)
                             .color(theme::TEXT_MUTED),
                     ]
@@ -1297,7 +1378,7 @@ impl SettingsState {
                             .padding(Padding::from([4, 8]))
                             .style(theme::btn_secondary)
                             .on_press(Action(i, Op::Edit)),
-                        button(text("删除").size(12))
+                        button(text(if builtin { "停用" } else { "删除" }).size(12))
                             .padding(Padding::from([4, 8]))
                             .style(theme::btn_danger)
                             .on_press(Action(i, Op::Delete)),
@@ -1306,7 +1387,7 @@ impl SettingsState {
                     .align_y(Center);
 
                     let mut row2 = row![].spacing(8).align_y(Center).width(Fill);
-                    if !ocr {
+                    if popup_allowed {
                         row2 = row2.push(
                             button(text(if is_popup_default { "已设为主窗默认" } else { "设为主窗默认" }).size(12))
                                 .padding(Padding::from([4, 8]))
@@ -1326,20 +1407,38 @@ impl SettingsState {
                     );
                 }
 
+                body = body.push(card_wrap(list_col.into()));
+                if !ocr {
+                    let mut disabled = column![text("未启用的内置源").size(15).color(theme::TEXT_PRIMARY)]
+                        .spacing(10);
+                    let mut any_disabled = false;
+                    for (id, kind) in BUILTIN_FREE_TRANSLATORS {
+                        if c.translate_profiles.iter().any(|p| p.provider == kind) {
+                            continue;
+                        }
+                        any_disabled = true;
+                        disabled = disabled.push(row![
+                            text(translate_provider_label(&format!("{kind:?}")).to_owned())
+                                .size(14).width(Fill),
+                            button(text("启用").size(12))
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::btn_secondary)
+                                .on_press(AddQuickFree(id, kind)),
+                        ].align_y(Center));
+                    }
+                    if any_disabled {
+                        body = body.push(card_wrap(disabled.into()));
+                    }
+                }
+
                 let f = &self.form;
                 let kinds: Vec<ProviderOption> = if ocr {
-                    OCR.iter()
-                        .map(|k| ProviderOption(format!("{k:?}")))
-                        .collect()
+                    OCR.iter().map(|k| ProviderOption(format!("{k:?}"), true)).collect()
                 } else {
-                    TRANS
-                        .iter()
-                        .filter(|&&k| k != T::YoudaoFree)
-                        .map(|k| ProviderOption(format!("{k:?}")))
-                        .collect()
+                    let providers: &[T] = if f.is_llm { &LLM } else { &TRADITIONAL };
+                    providers.iter().map(|k| ProviderOption(format!("{k:?}"), false)).collect()
                 };
-                let selected_kind =
-                    (!f.kind.is_empty()).then(|| ProviderOption(f.kind.clone()));
+                let selected_kind = Some(ProviderOption(f.kind.clone(), ocr));
 
                 let mut form_col = column![
                     h_divider(),
@@ -1355,12 +1454,28 @@ impl SettingsState {
                         .font(theme::ui_semibold())
                         .color(theme::INK)
                         .width(Fill),
-                        button(text("新建空白").size(12))
+                        button(text("新建配置").size(12))
                             .padding(Padding::from([5, 10]))
                             .style(theme::btn_ghost)
                             .on_press(New),
                     ]
                     .align_y(Center),
+                ]
+                .spacing(12)
+                .width(Fill);
+
+                if !ocr {
+                    let category = |label: &'static str, llm| {
+                        button(text(label).size(13))
+                            .style(if f.is_llm == llm { theme::btn_primary } else { theme::btn_secondary })
+                            .on_press(TranslateCategory(llm))
+                    };
+                    form_col = form_col.push(row![
+                        category("传统翻译", false),
+                        category("大模型翻译", true),
+                    ].spacing(8));
+                }
+                form_col = form_col.push(
                     row![
                         text_input("名称（唯一标识）", &f.name)
                             .style(theme::input)
@@ -1375,16 +1490,9 @@ impl SettingsState {
                     ]
                     .spacing(10)
                     .align_y(Center),
-                ]
-                .spacing(12)
-                .width(Fill);
+                );
 
-                if !ocr {
-                    let model_placeholder = if f.kind == "BilibiliFree" {
-                        "Model（可选，默认 Index-Translate-35B-A3B，可填 index-mt-9b / index-mt-2b）"
-                    } else {
-                        "Model（可选 / OpenAI 必填）"
-                    };
+                if !ocr && f.is_llm {
                     form_col = form_col
                         .push(
                             row![
@@ -1393,7 +1501,7 @@ impl SettingsState {
                                     .padding(Padding::from([7, 10]))
                                     .on_input(|s| Input(Field::Url, s))
                                     .width(Fill),
-                                text_input(model_placeholder, &f.model)
+                                text_input("Model（OpenAI 必填）", &f.model)
                                     .style(theme::input)
                                     .padding(Padding::from([7, 10]))
                                     .on_input(|s| Input(Field::Model, s))
@@ -1402,30 +1510,14 @@ impl SettingsState {
                             .spacing(8),
                         )
                         .push(
-                            text_input("自定义 Prompt（OpenAI 兼容，可选）", &f.prompt)
+                            column![text("系统提示词").size(13), text_input("系统提示词", &f.prompt)
                                 .style(theme::input)
                                 .padding(Padding::from([7, 10]))
-                                .on_input(|s| Input(Field::Prompt, s)),
+                                .on_input(|s| Input(Field::Prompt, s))].spacing(6),
                         );
                 }
 
-                let needs_key = !matches!(
-                    f.kind.as_str(),
-                    "YoudaoFree"
-                        | "VolcengineFree"
-                        | "YoudaoWebFree"
-                        | "TransmartFree"
-                        | "BingFree"
-                        | "GoogleFree"
-                        | "BilibiliFree"
-                        | "MicrosoftFree"
-                        | "IcibaFree"
-                        | "YandexFree"
-                        | "LocalOar"
-                        | "LocalNmt"
-                        | "Ollama"
-                        | "ManagedLlama"
-                );
+                let needs_key = !f.kind.ends_with("Free") && !f.kind.starts_with("Local");
                 if needs_key {
                     form_col = form_col.push(
                         text_input(
@@ -1445,9 +1537,7 @@ impl SettingsState {
                         .on_press(Save),
                 ]);
 
-                body = body
-                    .push(card_wrap(list_col.into()))
-                    .push(card_wrap(form_col.into()));
+                body = body.push(card_wrap(form_col.into()));
             }
             4 => {
                 let dir = data().join("models");
@@ -1935,14 +2025,68 @@ mod tests {
     #[test]
     fn formats_recorded_hotkeys() {
         use iced::keyboard::{Modifiers, key::Code};
-        assert_eq!(format_recorded_hotkey(Code::KeyQ, Modifiers::ALT).as_deref(), Some("Alt+Q"));
+        assert_eq!(format_recorded_hotkey(Code::KeyQ, Modifiers::ALT, 0).as_deref(), Some("Alt+Q"));
         assert_eq!(
-            format_recorded_hotkey(Code::KeyA, Modifiers::CTRL | Modifiers::SHIFT).as_deref(),
+            format_recorded_hotkey(Code::KeyA, Modifiers::CTRL | Modifiers::SHIFT, 0).as_deref(),
             Some("Ctrl+Shift+A")
         );
-        assert_eq!(format_recorded_hotkey(Code::F4, Modifiers::empty()).as_deref(), Some("F4"));
-        assert_eq!(format_recorded_hotkey(Code::KeyQ, Modifiers::empty()), None);
+        assert_eq!(format_recorded_hotkey(Code::F4, Modifiers::empty(), 0).as_deref(), Some("F4"));
+        assert_eq!(format_recorded_hotkey(Code::KeyQ, Modifiers::empty(), 0), None);
+        for code in [Code::KeyT, Code::KeyP, Code::Enter] {
+            for idx in 0..3 {
+                assert_eq!(format_recorded_hotkey(code, Modifiers::empty(), idx), None);
+            }
+            assert!(format_recorded_hotkey(code, Modifiers::empty(), 3).is_some());
+        }
+        assert_eq!(format_recorded_hotkey(Code::Enter, Modifiers::CTRL, 3).as_deref(), Some("Ctrl+Enter"));
         assert!(is_modifier_code(Code::AltLeft));
+    }
+
+    #[test]
+    fn pin_overlay_records_clears_and_resets() {
+        use iced::keyboard::{Modifiers, key::{Code, Physical}};
+        let mut cfg = Arc::new(AppConfig::default());
+        let mut s = SettingsState::new(&cfg);
+        let path = std::env::temp_dir().join(format!("scano-pin-{}.toml", std::process::id()));
+        let _ = s.update(Page(1), &mut cfg, Ok(path.clone()));
+        let _ = s.view(&cfg);
+        let _ = s.update(StartRecordHotkey(3), &mut cfg, Ok(path.clone()));
+        s.record_hotkey(Physical::Code(Code::KeyP), Modifiers::empty(), &mut cfg, Ok(path.clone()));
+        assert_eq!(AppConfig::load(&path).unwrap().hotkeys.pin_overlay, "P");
+        assert!(!s.is_recording_hotkey());
+        let _ = s.update(ClearHotkey(3), &mut cfg, Ok(path.clone()));
+        assert!(cfg.hotkeys.pin_overlay.is_empty());
+        let _ = s.update(ResetHotkeys, &mut cfg, Ok(path.clone()));
+        assert_eq!(cfg.hotkeys.pin_overlay, "T");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn translation_categories_and_local_prompt() {
+        let mut cfg = Arc::new(AppConfig::default());
+        let mut s = SettingsState::new(&cfg);
+        let mut keys = Keys::default();
+        let path = std::env::temp_dir().join(format!("scano-llm-{}.toml", std::process::id()));
+        let _ = s.apply(Page(2), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert_eq!(s.form.kind, "DeepL");
+        assert!(!s.form.is_llm);
+        let _ = s.apply(TranslateCategory(true), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert_eq!(s.form.kind, "OpenAiCompat");
+        assert_eq!(s.form.prompt, scano_translate::DEFAULT_LLM_PROMPT);
+        s.form.key = "unused".into();
+        let _ = s.apply(Provider("LocalLlama".into()), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert!(s.form.key.is_empty());
+        assert!(!s.form.name.is_empty());
+        s.form.prompt = "custom".into();
+        let _ = s.apply(Save, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        let i = cfg.translate_profiles.len() - 1;
+        let _ = s.apply(Action(i, Op::Edit), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert!(s.form.is_llm);
+        assert_eq!(s.form.prompt, "custom");
+        let _ = s.apply(TranslateCategory(false), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert!(s.form.url.is_empty() && s.form.model.is_empty() && s.form.prompt.is_empty());
+        assert!(keys.0.is_empty());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1983,7 +2127,7 @@ mod tests {
                 };
         send(Page(2));
         for name in ["one", "two"] {
-            send(Provider("OpenAiCompat".into()));
+            send(TranslateCategory(true));
             for (field, value) in
                 [(Field::Name, name), (Field::Url, "https://example.com"),
                         (Field::Model, "model"), (Field::Prompt, "custom"),
@@ -1992,18 +2136,18 @@ mod tests {
             }
             send(Save)
         }
-        send(Action(7, Op::Up));
-        send(Action(6, Op::Default));
-        send(Action(6, Op::Popup));
-        send(Action(6, Op::Edit));
+        send(Action(6, Op::Up));
+        send(Action(5, Op::Default));
+        send(Action(5, Op::Popup));
+        send(Action(5, Op::Edit));
         send(Input(Field::Name, "renamed".into()));
         send(Save);
-        send(Action(6, Op::Down));
-        send(Action(6, Op::Delete));
+        send(Action(5, Op::Down));
+        send(Action(5, Op::Delete));
         assert_eq!(app.cfg.screenshot_default_id,"renamed");
         assert_eq!(app.cfg.popup_enabled_ids.last().unwrap(),"renamed");
-        assert_eq!(app.cfg.translate_profiles.len(),7);
-        assert_eq!(split_prompt(&app.cfg.translate_profiles[6]).1,"custom");
+        assert_eq!(app.cfg.translate_profiles.len(),6);
+        assert_eq!(split_prompt(&app.cfg.translate_profiles[5]).1,"custom");
         assert_eq!(keys.0["translate/renamed"],"private-two");
         assert_eq!(keys.0["translate/one"],"private-one");
         assert!(!fs::read_to_string(&path).unwrap().contains("private-"));
@@ -2094,36 +2238,9 @@ mod tests {
 
     #[test]
     fn quick_add_free_providers_and_chinese_labels() {
-        assert_eq!(TRANS.len(), 18);
-        assert_eq!(
-            ProviderOption("VolcengineFree".into()).to_string(),
-            "火山翻译 (免 Key)"
-        );
-        assert_eq!(
-            ProviderOption("YoudaoWebFree".into()).to_string(),
-            "有道翻译 (免 Key)"
-        );
-        assert_eq!(
-            ProviderOption("BilibiliFree".into()).to_string(),
-            "哔哩哔哩翻译 (Index-Translate)"
-        );
-        assert_eq!(
-            ProviderOption("MicrosoftFree".into()).to_string(),
-            "微软翻译 (免 Key)"
-        );
-        assert_eq!(
-            ProviderOption("TransmartFree".into()).to_string(),
-            "腾讯交互翻译 (免 Key)"
-        );
-        assert_eq!(
-            ProviderOption("IcibaFree".into()).to_string(),
-            "金山词霸 (免 Key)"
-        );
-        assert_eq!(
-            ProviderOption("YandexFree".into()).to_string(),
-            "Yandex 翻译 (免 Key)"
-        );
-
+        assert_eq!(ocr_provider_label("YoudaoFree"), "有道免费 OCR");
+        assert_eq!(translate_provider_label("YoudaoFree"), "有道截图一体化 (免 Key)");
+        assert_eq!(translate_provider_label("YoudaoWebFree"), "有道网页翻译 (免 Key)");
         let mut cfg = Arc::new(AppConfig::default());
         let mut s = SettingsState::new(&cfg);
         let mut keys = Keys::default();
@@ -2132,7 +2249,16 @@ mod tests {
             std::process::id()
         ));
 
-        for &(_, id, kind) in &QUICK_FREE {
+        let _ = s.apply(Page(2), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        for (id, kind) in BUILTIN_FREE_TRANSLATORS {
+            let i = cfg.translate_profiles.iter().position(|p| p.provider == kind).unwrap();
+            let _ = s.apply(Action(i, Op::Edit), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+            assert!(!s.form.is_llm);
+            let _ = s.view(&cfg);
+            let _ = s.apply(Save, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+            let _ = s.apply(Action(i, Op::Delete), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+            assert!(!cfg.translate_profiles.iter().any(|p| p.provider == kind));
+            let _ = s.view(&cfg);
             let _ = s
                 .apply(AddQuickFree(id, kind), &mut cfg, Ok(path.clone()), &mut keys)
                 .unwrap();
@@ -2144,7 +2270,7 @@ mod tests {
         let count = cfg.translate_profiles.len();
         let _ = s
             .apply(
-                AddQuickFree("bilibili", T::BilibiliFree),
+                AddQuickFree("bing", T::BingFree),
                 &mut cfg,
                 Ok(path.clone()),
                 &mut keys,
@@ -2171,7 +2297,6 @@ mod tests {
         for kind in [
             T::BilibiliFree,
             T::MicrosoftFree,
-            T::TransmartFree,
             T::IcibaFree,
             T::YandexFree,
         ] {

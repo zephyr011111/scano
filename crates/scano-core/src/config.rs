@@ -55,6 +55,7 @@ pub struct HotkeyConfig {
     pub capture_translate: String,
     pub capture_ocr: String,
     pub text_popup: String,
+    pub pin_overlay: String,
 }
 
 impl Default for HotkeyConfig {
@@ -65,6 +66,7 @@ impl Default for HotkeyConfig {
                 capture_translate: "Alt+Q".into(),
                 capture_ocr: "Alt+W".into(),
                 text_popup: "Alt+E".into(),
+                pin_overlay: "T".into(),
             }
         }
         #[cfg(not(windows))]
@@ -73,6 +75,7 @@ impl Default for HotkeyConfig {
                 capture_translate: String::new(),
                 capture_ocr: String::new(),
                 text_popup: String::new(),
+                pin_overlay: "T".into(),
             }
         }
     }
@@ -103,7 +106,6 @@ impl Default for AppConfig {
                 Profile::new("bing", TranslateProviderKind::BingFree),
                 Profile::new("google", TranslateProviderKind::GoogleFree),
                 Profile::new("youdao_web", TranslateProviderKind::YoudaoWebFree),
-                Profile::new("transmart", TranslateProviderKind::TransmartFree),
             ],
             screenshot_default_id: "youdao".into(),
             popup_enabled_ids: vec!["volcengine".into(), "bing".into(), "google".into()],

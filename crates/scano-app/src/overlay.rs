@@ -16,7 +16,7 @@ use iced::{
         widget::{Tree, tree},
     },
     widget::{
-        button, canvas, container,
+        button, canvas, column, container,
         image::{FilterMethod, Handle, Image as WidgetImage},
         pin, responsive, row, rule, stack, text, tooltip,
     },
@@ -186,6 +186,7 @@ pub struct Pane {
     pub zoom: f32,
     pub scale_factor: f32,
     pub hovered: bool,
+    pub engine_menu_open: bool,
 }
 impl Pane {
     pub fn new(id: window::Id, img: Arc<RgbaImage>, ocr: bool, index: usize)
@@ -206,6 +207,7 @@ impl Pane {
             zoom: 1.,
             scale_factor: 1.,
             hovered: false,
+            engine_menu_open: false,
         }
     }
     pub fn empty_pinned(
@@ -230,6 +232,7 @@ impl Pane {
             zoom: 1.,
             scale_factor,
             hovered: false,
+            engine_menu_open: false,
         }
     }
     pub fn hits_text(&self, p: Point) -> bool {
@@ -302,8 +305,13 @@ impl Pane {
         }
         layers.push(Element::new(OverlayCanvas(self)))
     }
-    pub fn view<'a>(&'a self, profile: &'a str) -> Element<'a, Msg> {
+    pub fn view<'a>(
+        &'a self,
+        profile: &'a str,
+        engines: Vec<(String, bool)>,
+    ) -> Element<'a, Msg> {
         responsive(move |size| {
+            let engines_menu = engines.clone();
             let r = self.rect(size);
             let bar: Element<Msg> = if self.loading {
                 let status = if self.ocr { "识别中…" } else { "识别翻译中…" };
@@ -325,23 +333,28 @@ impl Pane {
                 };
                 let engine_name = crate::popup::source_short_label(profile);
                 let source = if sheet.doc.ocr_offline {
-                    format!("换源 · 离线/{engine_name}")
+                    format!("离线/{engine_name}")
                 } else {
-                    format!("换源 · {engine_name}")
+                    engine_name.to_string()
+                };
+                let switch_action = if engines_menu.len() > 1 {
+                    ToggleEngineMenu
+                } else {
+                    Switch
                 };
                 let switch_btn = tooltip(
                     button(
                         row![
-                            icon(Icon::Refresh, 13.0, theme::FLOAT_TEXT),
                             text(source).size(12).color(theme::FLOAT_TEXT),
+                            icon(Icon::ChevronDown, 11.0, theme::FLOAT_TEXT),
                         ]
-                        .spacing(5)
+                        .spacing(4)
                         .align_y(Center),
                     )
                     .padding(Padding::from([5, 9]))
-                    .style(theme::btn_icon_capsule(false))
-                    .on_press(Msg::Do(self.id, Switch)),
-                    container(text("点击切换翻译源").size(11).color(theme::FLOAT_TEXT))
+                    .style(theme::btn_icon_capsule(self.engine_menu_open))
+                    .on_press(Msg::Do(self.id, switch_action)),
+                    container(text("选择翻译源").size(11).color(theme::FLOAT_TEXT))
                         .padding(Padding::from([3, 7]))
                         .style(theme::tooltip_box),
                     tooltip::Position::Top,
@@ -424,6 +437,31 @@ impl Pane {
                 (r.y - 46.).max(8.)
             };
             let mut layers = stack![self.canvas(), pin(bar).x(x).y(y)];
+            if self.engine_menu_open && self.sheet.is_some() && engines_menu.len() > 1 {
+                let mut menu_col = column![].spacing(2);
+                for (idx, (label, active)) in engines_menu.iter().enumerate() {
+                    let fg = if *active { theme::INK } else { theme::FLOAT_TEXT };
+                    menu_col = menu_col.push(
+                        button(text(label.clone()).size(12).color(fg))
+                            .width(Fill)
+                            .padding(Padding::from([5, 10]))
+                            .style(theme::btn_icon_capsule(*active))
+                            .on_press(Msg::Do(self.id, SelectEngine(idx))),
+                    );
+                }
+                let menu_h = (engines_menu.len() as f32 * 30.0 + 12.0).min(240.0);
+                let mx = (x + 86.0).clamp(8., (size.width - 168.).max(8.));
+                let my = if y + 42.0 + menu_h < size.height {
+                    y + 42.0
+                } else {
+                    (y - menu_h - 6.0).max(8.)
+                };
+                let menu_box = container(menu_col)
+                    .width(Length::Fixed(156.0))
+                    .padding(5)
+                    .style(theme::floating_bar);
+                layers = layers.push(pin(menu_box).x(mx).y(my));
+            }
             if self.sheet.is_some() && let Some(e) = &self.error {
                 let error = container(text(e).size(13).color(FLOAT_ERROR_TEXT))
                     .padding(Padding::from([6, 12]))

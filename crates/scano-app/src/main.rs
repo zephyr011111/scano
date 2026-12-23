@@ -177,6 +177,8 @@ enum Action {
     Save,
     Close,
     Switch,
+    ToggleEngineMenu,
+    SelectEngine(usize),
     Pin,
     Drag,
     Hover(bool),
@@ -246,8 +248,59 @@ struct WinOverlaySession {
     sheet: Option<Sheet>,
 }
 
+fn matches_pin_hotkey(spec: &str, key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut need_ctrl = false;
+    let mut need_alt = false;
+    let mut need_shift = false;
+    let mut need_logo = false;
+    let mut token: Option<&str> = None;
+    for part in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => need_ctrl = true,
+            "alt" => need_alt = true,
+            "shift" => need_shift = true,
+            "super" | "meta" | "win" | "cmd" => need_logo = true,
+            _ => token = Some(part),
+        }
+    }
+    if modifiers.control() != need_ctrl
+        || modifiers.alt() != need_alt
+        || modifiers.shift() != need_shift
+        || modifiers.logo() != need_logo
+    {
+        return false;
+    }
+    let Some(tok) = token else {
+        return false;
+    };
+    use keyboard::{Key, key::Named};
+    match (tok.to_ascii_lowercase().as_str(), key.as_ref()) {
+        ("enter" | "return", Key::Named(Named::Enter)) => true,
+        ("space", Key::Named(Named::Space)) => true,
+        ("tab", Key::Named(Named::Tab)) => true,
+        ("f1", Key::Named(Named::F1)) => true,
+        ("f2", Key::Named(Named::F2)) => true,
+        ("f3", Key::Named(Named::F3)) => true,
+        ("f4", Key::Named(Named::F4)) => true,
+        ("f5", Key::Named(Named::F5)) => true,
+        ("f6", Key::Named(Named::F6)) => true,
+        ("f7", Key::Named(Named::F7)) => true,
+        ("f8", Key::Named(Named::F8)) => true,
+        ("f9", Key::Named(Named::F9)) => true,
+        ("f10", Key::Named(Named::F10)) => true,
+        ("f11", Key::Named(Named::F11)) => true,
+        ("f12", Key::Named(Named::F12)) => true,
+        (t, Key::Character(c)) => c.eq_ignore_ascii_case(t),
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
-async fn launch_win_overlay(ocr: bool) -> Result<WinOverlayStartSlot, String> {
+async fn launch_win_overlay(ocr: bool, pin_hotkey: String) -> Result<WinOverlayStartSlot, String> {
     tokio::task::spawn_blocking(move || {
         let frame = scano_win::capture::capture_primary_bgra()?;
         let scale = frame.scale_factor.max(0.5);
@@ -257,6 +310,7 @@ async fn launch_win_overlay(ocr: bool) -> Result<WinOverlayStartSlot, String> {
             frame.bounds,
             scale,
             loading,
+            pin_hotkey,
         )?;
         let rgba = scano_win::color::bgra_to_rgba(&frame.bgra);
         let image = RgbaImage::from_raw(frame.bounds.width, frame.bounds.height, rgba)
@@ -519,12 +573,23 @@ fn boot(
                     }
                     AppConfig::default()
                 });
-    // Ensure new built-in keyless providers from manggo-plugin-free-pack are
-    // available on existing user configs without touching custom profiles.
+    // Remove retired TransmartFree profiles from existing user configs.
+    cfg.translate_profiles
+        .retain(|p| p.provider != scano_core::config::TranslateProviderKind::TransmartFree);
+    cfg.popup_enabled_ids
+        .retain(|id| cfg.translate_profiles.iter().any(|p| &p.id == id));
+    if !cfg
+        .translate_profiles
+        .iter()
+        .any(|p| p.id == cfg.screenshot_default_id)
+        && let Some(first) = cfg.translate_profiles.first()
+    {
+        cfg.screenshot_default_id = first.id.clone();
+    }
+    // Ensure active built-in keyless providers are available on existing configs.
     for (id, kind) in [
         ("volcengine", scano_core::config::TranslateProviderKind::VolcengineFree),
         ("youdao_web", scano_core::config::TranslateProviderKind::YoudaoWebFree),
-        ("transmart", scano_core::config::TranslateProviderKind::TransmartFree),
     ] {
         if !cfg.translate_profiles.iter().any(|p| p.provider == kind) {
             cfg.translate_profiles.push(scano_core::config::Profile::new(id, kind));
@@ -646,10 +711,25 @@ impl App {
         if p.screen.is_none() {
             p.pin_view()
         } else {
-            p.view(p.sheet.as_ref().map(|sheet| sheet.doc.actual_source.as_str())
+            let active_id = p
+                .sheet
+                .as_ref()
+                .map(|sheet| sheet.doc.actual_source.as_str())
                 .filter(|id| !id.is_empty())
                 .or_else(|| self.cfg.translate_profiles.get(p.index).map(|v| v.id.as_str()))
-                .unwrap_or("无"))
+                .unwrap_or("无");
+            let engines = self
+                .cfg
+                .translate_profiles
+                .iter()
+                .map(|prof| {
+                    (
+                        crate::popup::source_short_label(&prof.id).to_string(),
+                        prof.id == active_id,
+                    )
+                })
+                .collect();
+            p.view(active_id, engines)
         }
     }
     fn popup(&mut self, source: Option<String>) -> Task<Msg> {
@@ -767,7 +847,8 @@ impl App {
                 {
                     if !self.capturing && self.win_overlay.is_none() {
                         self.capturing = true;
-                        return Task::perform(launch_win_overlay(ocr), move |r| {
+                        let pin_hk = self.cfg.hotkeys.pin_overlay.clone();
+                        return Task::perform(launch_win_overlay(ocr, pin_hk), move |r| {
                             Msg::WinOverlayStarted(ocr, r)
                         });
                     }
@@ -871,12 +952,14 @@ impl App {
                 }
                 use keyboard::{Key, key::Named};
                 let is_pane = matches!(self.windows.get(&id), Some(WindowKind::Pane(_)));
-                let no_mods = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
                 let a = match key.as_ref() {
                     Key::Named(Named::Escape) => Close,
                     Key::Named(Named::Space) => Compare,
-                    Key::Named(Named::Enter) if is_pane && no_mods => Pin,
-                    Key::Character("t" | "T" | "p" | "P") if is_pane && no_mods => Pin,
+                    _ if is_pane
+                        && matches_pin_hotkey(&self.cfg.hotkeys.pin_overlay, &key, modifiers) =>
+                    {
+                        Pin
+                    }
                     Key::Character("c" | "C") if modifiers.control() => CopySelection,
                     _ => return Task::none(),
                 };
@@ -1106,11 +1189,18 @@ impl App {
                             self.win_overlay = None;
                             return self.popup(source);
                         }
-                        OverlayAction::SwitchEngine => {
+                        OverlayAction::SwitchEngine | OverlayAction::SelectEngine(_) => {
                             if let Some(sess) = &mut self.win_overlay
                                 && !self.cfg.translate_profiles.is_empty()
                             {
-                                sess.index = (sess.index + 1) % self.cfg.translate_profiles.len();
+                                sess.index = match action {
+                                    OverlayAction::SelectEngine(idx)
+                                        if idx < self.cfg.translate_profiles.len() =>
+                                    {
+                                        idx
+                                    }
+                                    _ => (sess.index + 1) % self.cfg.translate_profiles.len(),
+                                };
                                 let next_label = crate::popup::source_short_label(
                                     self.cfg
                                         .translate_profiles
@@ -1251,12 +1341,25 @@ impl App {
                             {
                                 sess.index = actual_idx;
                             }
+                            let engines = self
+                                .cfg
+                                .translate_profiles
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| {
+                                    (
+                                        crate::popup::source_short_label(&p.id).to_string(),
+                                        i == sess.index,
+                                    )
+                                })
+                                .collect();
                             sess.sheet = Some(Sheet::new(doc));
                             sess.host.send(OverlayCommand::SetRendered {
                                 bgra,
                                 width: rendered.width(),
                                 height: rendered.height(),
                                 engine_label,
+                                engines,
                             });
                         }
                     }
@@ -1409,8 +1512,15 @@ impl App {
                         }
                     }
                     _ if p.loading => (),
-                    Switch if !pinned && !self.cfg.translate_profiles.is_empty() => {
-                        p.index = (p.index + 1) % self.cfg.translate_profiles.len();
+                    ToggleEngineMenu if !pinned => {
+                        p.engine_menu_open = !p.engine_menu_open;
+                    }
+                    Switch | SelectEngine(_) if !pinned && !self.cfg.translate_profiles.is_empty() => {
+                        p.engine_menu_open = false;
+                        p.index = match a {
+                            SelectEngine(idx) if idx < self.cfg.translate_profiles.len() => idx,
+                            _ => (p.index + 1) % self.cfg.translate_profiles.len(),
+                        };
                         p.loading = true;
                         p.error = None;
                         if let Some(sheet) = &p.sheet {

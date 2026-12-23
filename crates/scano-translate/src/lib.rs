@@ -195,6 +195,8 @@ impl Translator for GoogleFreeTranslator {
     }
 }
 
+pub const DEFAULT_LLM_PROMPT: &str = "You are a professional translator. Translate the following text from {from} to {to}. Only output the translation, nothing else. Do not add explanations or notes.";
+
 pub struct OpenAiCompatTranslator {
     http: Client,
     endpoint: String,
@@ -225,7 +227,21 @@ impl OpenAiCompatTranslator {
 
     async fn complete(&self, r: &TranslateRequest, input: Value, format: &str)
         -> Result<String,TranslateError> {
-        let prompt = format!("{}\nTranslate from {} to {}. {}",self.system_prompt,r.from,r.to,format);
+        let base = if self.system_prompt.trim().is_empty() {
+            DEFAULT_LLM_PROMPT
+        } else {
+            self.system_prompt.as_str()
+        };
+        let rendered = if base.contains("{from}") || base.contains("{to}") {
+            base.replace("{from}", &r.from).replace("{to}", &r.to)
+        } else {
+            format!("{base}\nTranslate from {} to {}.", r.from, r.to)
+        };
+        let prompt = if format.is_empty() {
+            rendered
+        } else {
+            format!("{rendered}\n{format}")
+        };
         let mut req = self.http.post(&self.endpoint);
         if !self.api_key.is_empty() { req = req.bearer_auth(&self.api_key); }
         let v = req.json(&json!({"model":self.model,"messages":[

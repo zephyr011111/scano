@@ -6,7 +6,7 @@ use iced::{
     Alignment, Background, Border, Center, Color, Element, Fill, Length, Padding, Point, Size,
     Task,
     widget::{
-        button, column, container, mouse_area, pick_list, responsive, row, scrollable, stack,
+        button, column, container, mouse_area, responsive, row, scrollable, stack,
         text, text_editor, text_input, tooltip,
     },
     window,
@@ -209,7 +209,6 @@ pub fn source_short_label(id: &str) -> &str {
         "bing" => "必应",
         "google" => "Google",
         "youdao_web" | "youdao" => "有道",
-        "transmart" => "腾讯",
         "bilibili" => "B站",
         "deepl" => "DeepL",
         other if !other.is_empty() => other,
@@ -224,7 +223,6 @@ fn source_display_name(profile: &scano_core::config::TranslateProfile) -> String
         ("bing", K::BingFree) => "必应翻译".into(),
         ("google", K::GoogleFree) => "Google 翻译".into(),
         ("youdao_web", K::YoudaoWebFree) => "有道翻译".into(),
-        ("transmart", K::TransmartFree) => "腾讯交互".into(),
         ("bilibili", K::BilibiliFree) => "哔哩哔哩".into(),
         (id, _) => id.to_string(),
     }
@@ -287,7 +285,7 @@ pub enum Event {
     CaptureTranslate, CaptureOcr, OpenSettings,
     DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
     Edit(text_editor::Action), FocusInput, Prefill(String), SelectSourceLang(SourceLang), SelectTarget(TargetLang), Swap,
-    SelectSource(SourceOption), NextSource, RetryCurrent, CycleDictSource,
+    SelectSource(SourceOption), NextSource, RetryCurrent, CycleDictSource, ToggleMenu(Option<OpenMenu>),
     #[allow(dead_code)]
     Fold(usize), Copy(String), ClearFeedback(u64),
     Speak(String, String, String, Option<String>),
@@ -300,6 +298,13 @@ pub enum Event {
     Start(u64),
     Translation(u64, usize, Result<Arc<TranslateResponse>, String>),
     Dictionary(u64, Result<Arc<DictEntry>, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMenu {
+    SourceLang,
+    TargetLang,
+    Provider,
 }
 
 enum Status<T> {
@@ -343,6 +348,7 @@ pub struct PopupState {
     feedback_seq: u64,
     split_ratio: Option<f32>,
     pub dragging_split: bool,
+    open_menu: Option<OpenMenu>,
 }
 
 impl Default for PopupState {
@@ -367,6 +373,7 @@ impl Default for PopupState {
             feedback_seq: 0,
             split_ratio: None,
             dragging_split: false,
+            open_menu: None,
         }
     }
 }
@@ -660,6 +667,7 @@ impl PopupState {
                 }
             }
             SelectSourceLang(lang) => {
+                self.open_menu = None;
                 self.source = lang.0.code().map(str::to_owned);
                 if !self.editor.text().trim().is_empty() {
                     self.invalidate();
@@ -667,6 +675,7 @@ impl PopupState {
                 }
             }
             SelectTarget(lang) => {
+                self.open_menu = None;
                 self.target = lang.code().map(str::to_owned);
                 if !self.editor.text().trim().is_empty() {
                     self.invalidate();
@@ -674,11 +683,15 @@ impl PopupState {
                 }
             }
             SelectSource(src) => {
+                self.open_menu = None;
                 self.active_source_id = Some(src.id);
                 if !self.editor.text().trim().is_empty() {
                     self.invalidate_translation_only();
                     return self.start_inner(cfg, self.dict.is_none());
                 }
+            }
+            ToggleMenu(menu) => {
+                self.open_menu = if self.open_menu == menu { None } else { menu };
             }
             NextSource => {
                 let list = Self::available_sources(cfg);
@@ -1127,6 +1140,8 @@ impl PopupState {
         };
         let speaking = self.speaking_key.clone();
         let split_ratio = self.split_ratio;
+        let menu_sources = sources.clone();
+        let menu_selected_source = selected_source.clone();
         let make_workspace = move |avail: Size| -> Element<'_, Event> {
             let split_w = 9.0_f32;
             let usable = (avail.width - split_w).max(400.0);
@@ -1134,25 +1149,46 @@ impl PopupState {
             let left_px = (usable * ratio).clamp(200.0, (usable - 200.0).max(200.0));
             let col_pad = 20.0_f32;
 
-            let mut left_lang = row![
-                pick_list(SOURCE_LANGS, Some(selected_source_lang), SelectSourceLang)
-                    .text_size(14)
-                    .padding(Padding::from([4, 6]))
-                    .style(theme::pick_list_plain)
-                    .menu_style(theme::menu),
-            ]
+            let compact_trigger = |label: String, text_sz: f32, which: OpenMenu| {
+                let open = self.open_menu == Some(which);
+                button(
+                    row![
+                        text(label)
+                            .size(text_sz)
+                            .color(if open { theme::INK } else { theme::SECONDARY }),
+                        icon(
+                            Icon::ChevronDown,
+                            11.5,
+                            if open { theme::INK } else { theme::GLYPH },
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(Center),
+                )
+                .padding(Padding::from([4, 7]))
+                .style(theme::btn_ghost)
+                .on_press(ToggleMenu(Some(which)))
+            };
+
+            let mut left_lang = row![compact_trigger(
+                selected_source_lang.to_string(),
+                14.0,
+                OpenMenu::SourceLang,
+            )]
             .spacing(4)
             .align_y(Center);
             if let Some(hint) = &detected_hint {
                 left_lang = left_lang.push(text(hint.clone()).size(13).color(theme::TERTIARY));
             }
-            let mut right_source = row![
-                pick_list(sources.clone(), selected_source.clone(), SelectSource)
-                    .text_size(13)
-                    .padding(Padding::from([4, 6]))
-                    .style(theme::pick_list_plain)
-                    .menu_style(theme::menu),
-            ]
+            let selected_src_label = selected_source
+                .as_ref()
+                .map(|s| s.label.clone())
+                .unwrap_or_else(|| "选择翻译源".into());
+            let mut right_source = row![compact_trigger(
+                selected_src_label,
+                13.0,
+                OpenMenu::Provider,
+            )]
             .spacing(2)
             .align_y(Center);
             if let Some(tip_text) = &next_source_tip {
@@ -1184,15 +1220,11 @@ impl PopupState {
                     bar_btn(Icon::Swap, 15.0, swap_color, can_swap.then_some(Swap)).into(),
                     swap_tip,
                 ),
-                pick_list(TARGET_LANGS, Some(selected_target), SelectTarget)
-                    .text_size(14)
-                    .padding(Padding::from([4, 6]))
-                    .style(theme::pick_list_plain)
-                    .menu_style(theme::menu),
+                compact_trigger(selected_target.to_string(), 14.0, OpenMenu::TargetLang),
                 container(text("")).width(Fill),
                 right_source,
             ]
-            .spacing(6)
+            .spacing(4)
             .height(42)
             .align_y(Center);
 
@@ -1695,7 +1727,101 @@ impl PopupState {
         .align_x(Center)
         .align_y(Alignment::End);
 
-        theme::wrap_window_frame(stack![content, bottom_dock])
+        let mut layers = stack![content, bottom_dock];
+        if let Some(which) = self.open_menu {
+            let mut list_col = column![].spacing(2).width(Fill);
+            let (align_x, left_pad, right_pad, menu_w) = match which {
+                OpenMenu::SourceLang => {
+                    for lang in SOURCE_LANGS {
+                        let active = lang == selected_source_lang;
+                        list_col = list_col.push(
+                            button(
+                                text(lang.to_string())
+                                    .size(13.5)
+                                    .color(if active { theme::INK } else { theme::REPLY }),
+                            )
+                            .width(Fill)
+                            .padding(Padding::from([6, 10]))
+                            .style(theme::btn_nav(active))
+                            .on_press(SelectSourceLang(lang)),
+                        );
+                    }
+                    (Alignment::Start, 28.0, 0.0, 152.0)
+                }
+                OpenMenu::TargetLang => {
+                    for lang in TARGET_LANGS {
+                        let active = lang == selected_target;
+                        list_col = list_col.push(
+                            button(
+                                text(lang.to_string())
+                                    .size(13.5)
+                                    .color(if active { theme::INK } else { theme::REPLY }),
+                            )
+                            .width(Fill)
+                            .padding(Padding::from([6, 10]))
+                            .style(theme::btn_nav(active))
+                            .on_press(SelectTarget(lang)),
+                        );
+                    }
+                    (Alignment::Start, 148.0, 0.0, 152.0)
+                }
+                OpenMenu::Provider => {
+                    for src in menu_sources {
+                        let active = menu_selected_source
+                            .as_ref()
+                            .is_some_and(|s| s.id == src.id);
+                        list_col = list_col.push(
+                            button(
+                                text(src.label.clone())
+                                    .size(13.0)
+                                    .color(if active { theme::INK } else { theme::REPLY }),
+                            )
+                            .width(Fill)
+                            .padding(Padding::from([6, 10]))
+                            .style(theme::btn_nav(active))
+                            .on_press(SelectSource(src)),
+                        );
+                    }
+                    (Alignment::End, 0.0, 28.0, 176.0)
+                }
+            };
+            let menu_card = container(
+                scrollable(list_col)
+                    .width(Fill)
+                    .direction(theme::slim_scrollbar_dir())
+                    .style(theme::scrollable),
+            )
+            .width(Length::Fixed(menu_w))
+            .max_height(280.0)
+            .padding(5)
+            .style(|_| container::Style {
+                text_color: Some(theme::INK),
+                background: Some(Background::Color(theme::PAPER)),
+                border: Border {
+                    color: theme::BORDER_STRONG,
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                shadow: theme::SHADOW_CAPSULE,
+                snap: true,
+            });
+            let backdrop = mouse_area(container(text("")).width(Fill).height(Fill))
+                .on_press(ToggleMenu(None));
+            let positioned = container(menu_card)
+                .width(Fill)
+                .height(Fill)
+                .padding(Padding {
+                    top: 90.0,
+                    right: right_pad,
+                    bottom: 16.0,
+                    left: left_pad,
+                })
+                .align_x(align_x)
+                .align_y(Alignment::Start);
+            layers = layers.push(backdrop).push(positioned);
+        }
+
+        theme::wrap_window_frame(layers)
     }
 }
 

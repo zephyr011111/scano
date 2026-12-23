@@ -29,15 +29,17 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN,
+    VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetMessageW, GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    MF_CHECKED, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::color::dim_bgra;
@@ -57,6 +59,7 @@ pub enum OverlayAction {
     Pin,
     ToPopup,
     SwitchEngine,
+    SelectEngine(usize),
     CopyText,
     CopySource,
     CopyImage,
@@ -79,6 +82,7 @@ pub enum OverlayCommand {
         width: u32,
         height: u32,
         engine_label: String,
+        engines: Vec<(String, bool)>,
     },
     SetError(String),
     SetStatus(String),
@@ -181,6 +185,70 @@ struct ToolButton {
     active: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PinHotkey {
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+}
+
+impl PinHotkey {
+    fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut key_tok: Option<String> = None;
+        for part in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "alt" => alt = true,
+                "shift" => shift = true,
+                other => key_tok = Some(other.to_owned()),
+            }
+        }
+        let key = key_tok?;
+        let vk = match key.as_str() {
+            "enter" | "return" => VK_RETURN.0,
+            "space" => VK_SPACE.0,
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0].to_ascii_uppercase();
+                if b.is_ascii_alphanumeric() {
+                    b as u16
+                } else {
+                    return None;
+                }
+            }
+            s if s.starts_with('f') => {
+                let n: u16 = s[1..].parse().ok()?;
+                if (1..=12).contains(&n) {
+                    0x70 + (n - 1)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        Some(Self { vk, ctrl, alt, shift })
+    }
+
+    fn matches(&self, vk: u16) -> bool {
+        if self.vk != vk {
+            return false;
+        }
+        unsafe {
+            let down = |k: u16| (GetKeyState(k as i32) as u16 & 0x8000) != 0;
+            down(VK_CONTROL.0) == self.ctrl
+                && down(VK_MENU.0) == self.alt
+                && down(VK_SHIFT.0) == self.shift
+        }
+    }
+}
+
 enum Stage {
     Selecting,
     Loading(String),
@@ -190,6 +258,7 @@ enum Stage {
         height: u32,
         show_original: bool,
         engine_label: String,
+        engines: Vec<(String, bool)>,
         status: Option<String>,
     },
     Error(String),
@@ -199,10 +268,13 @@ struct HostState {
     orig: Vec<u8>,
     dim: Vec<u8>,
     buf: BackBuffer,
+    origin_x: i32,
+    origin_y: i32,
     width: u32,
     height: u32,
     scale: f32,
     loading_label: String,
+    pin_hotkey: Option<PinHotkey>,
     anchor: Option<(i32, i32)>,
     current: Option<(i32, i32)>,
     prev_rect: Option<PhysicalRect>,
@@ -486,9 +558,9 @@ impl HostState {
                 ..
             } => {
                 let switch_label = if engine_label.is_empty() {
-                    "换源".to_string()
+                    "换源 ▾".to_string()
                 } else {
-                    format!("换源 · {engine_label}")
+                    format!("{engine_label} ▾")
                 };
                 let compare_label = if *show_original {
                     "查看译文"
@@ -685,6 +757,7 @@ impl HostState {
                     width,
                     height,
                     engine_label,
+                    engines,
                 } => {
                     self.stage = Stage::Ready {
                         translated_bgra: bgra,
@@ -692,6 +765,7 @@ impl HostState {
                         height,
                         show_original: false,
                         engine_label,
+                        engines,
                         status: None,
                     };
                     self.hovered_btn = None;
@@ -820,6 +894,51 @@ unsafe extern "system" fn wnd_proc(
                         }
                         let _ = state.event_tx.send(OverlayEvent::Action(action));
                     }
+                    OverlayAction::SwitchEngine => {
+                        let popup_engines = match &state.stage {
+                            Stage::Ready { engines, .. } if engines.len() > 1 => Some(engines.clone()),
+                            _ => None,
+                        };
+                        if let Some(engines) = popup_engines {
+                            let btn_rc = state.buttons[idx].rect;
+                            let screen_x = state.origin_x + btn_rc.x;
+                            let screen_y = state.origin_y + btn_rc.bottom() + 4;
+                            if let Ok(menu) = CreatePopupMenu() {
+                                for (i, (label, active)) in engines.iter().enumerate() {
+                                    let mut wide: Vec<u16> =
+                                        label.encode_utf16().chain(std::iter::once(0)).collect();
+                                    let flags = if *active {
+                                        MF_STRING | MF_CHECKED
+                                    } else {
+                                        MF_STRING
+                                    };
+                                    let _ = AppendMenuW(
+                                        menu,
+                                        flags,
+                                        i + 1,
+                                        PCWSTR(wide.as_ptr()),
+                                    );
+                                }
+                                let chosen = TrackPopupMenuEx(
+                                    menu,
+                                    (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+                                    screen_x,
+                                    screen_y,
+                                    hwnd,
+                                    None,
+                                );
+                                let _ = DestroyMenu(menu);
+                                if chosen.0 > 0 {
+                                    let sel = (chosen.0 - 1) as usize;
+                                    let _ = state.event_tx.send(OverlayEvent::Action(
+                                        OverlayAction::SelectEngine(sel),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ = state.event_tx.send(OverlayEvent::Action(action));
+                        }
+                    }
                     OverlayAction::Close => {
                         let _ = state.event_tx.send(OverlayEvent::Action(OverlayAction::Close));
                         state.emit_close(hwnd);
@@ -885,16 +1004,15 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN
-            if matches!(
-                wparam.0 as u16,
-                x if x == VK_RETURN.0 || x == b'T' as u16 || x == b'P' as u16
-            ) =>
-        {
-            if matches!(state.stage, Stage::Ready { .. }) {
+        WM_KEYDOWN => {
+            if matches!(state.stage, Stage::Ready { .. })
+                && let Some(hk) = state.pin_hotkey
+                && hk.matches(wparam.0 as u16)
+            {
                 let _ = state.event_tx.send(OverlayEvent::Action(OverlayAction::Pin));
+                return LRESULT(0);
             }
-            LRESULT(0)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -906,6 +1024,7 @@ pub fn launch_overlay(
     bounds: PhysicalRect,
     scale_factor: f32,
     loading_label: String,
+    pin_hotkey: String,
 ) -> Result<(WinOverlayHost, mpsc::Receiver<OverlayEvent>), String> {
     let expected = (bounds.width as usize)
         .checked_mul(bounds.height as usize)
@@ -929,6 +1048,7 @@ pub fn launch_overlay(
                 bounds,
                 scale_factor.max(0.5),
                 loading_label,
+                PinHotkey::parse(&pin_hotkey),
                 event_tx.clone(),
                 cmd_rx,
                 hwnd_slot.clone(),
@@ -954,6 +1074,7 @@ fn run_host_thread(
     bounds: PhysicalRect,
     scale: f32,
     loading_label: String,
+    pin_hotkey: Option<PinHotkey>,
     event_tx: mpsc::Sender<OverlayEvent>,
     cmd_rx: mpsc::Receiver<OverlayCommand>,
     hwnd_slot: Arc<AtomicUsize>,
@@ -995,10 +1116,13 @@ fn run_host_thread(
         orig,
         dim,
         buf,
+        origin_x: bounds.x,
+        origin_y: bounds.y,
         width: bounds.width,
         height: bounds.height,
         scale,
         loading_label,
+        pin_hotkey,
         anchor: None,
         current: None,
         prev_rect: None,

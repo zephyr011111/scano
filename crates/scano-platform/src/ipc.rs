@@ -3,6 +3,68 @@ use scano_core::ipc::IpcCommand;
 use std::path::Path;
 use tokio::sync::mpsc::UnboundedSender;
 
+// Keep the same inode across restarts. Unlinking a lock file can split
+// concurrent starters between the old inode and its replacement.
+#[cfg(any(target_os = "linux", windows))]
+fn instance_lock(path: &Path) -> Result<std::fs::File, PlatformError> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        options.mode(0o600);
+        let file = options.open(&name)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw()
+            || std::fs::symlink_metadata(&name)?.is_symlink()
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        }
+        // File::try_lock uses flock on Linux.
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(PlatformError::AlreadyRunning),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // CreateFileW with no sharing atomically excludes other opens and
+        // deletion until the handle closes, including on process termination.
+        match options.share_mode(0).open(name) {
+            Ok(file) => Ok(file),
+            Err(e) if e.raw_os_error() == Some(32) => Err(PlatformError::AlreadyRunning),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+// A losing starter may arrive before the winner publishes its endpoint.
+// Retry only connection setup, never a command whose write may have succeeded.
+#[cfg(any(target_os = "linux", windows))]
+async fn wait_for_endpoint<T, F: Future<Output = std::io::Result<T>>>(
+    mut connect: impl FnMut() -> F,
+) -> Result<T, PlatformError> {
+    use std::{io::ErrorKind, time::Duration};
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(deadline, connect()).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(e)) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset | ErrorKind::TimedOut) => (),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(PlatformError::AlreadyRunning),
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(PlatformError::AlreadyRunning);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
@@ -33,6 +95,7 @@ mod linux {
         listener: UnixListener,
         path: PathBuf,
         identity: (u64, u64),
+        _lock: fs::File,
     }
 
     fn identity(path: &Path) -> std::io::Result<(u64,u64)> {
@@ -54,22 +117,17 @@ mod linux {
     impl IpcServer {
         pub async fn bind(path: impl AsRef<Path>) -> Result<Self, PlatformError> {
             let path = std::path::absolute(path)?;
+            let lock = match instance_lock(&path) {
+                Err(PlatformError::AlreadyRunning) => {
+                    wait_for_endpoint(|| UnixStream::connect(&path)).await?;
+                    return Err(PlatformError::AlreadyRunning);
+                }
+                result => result?,
+            };
             let listener = match UnixListener::bind(&path) {
                 Ok(listener) => listener,
                 Err(e) if e.kind() == ErrorKind::AddrInUse => {
-                    // Serialize stale socket recovery across concurrent starters.
-                    // The abstract address disappears when the guard is dropped.
-                    use std::os::{linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixDatagram}};
                     let original = identity(&path)?;
-                    let name = format!("scano-recover-{}-{}", original.0, original.1);
-                    let address = SocketAddr::from_abstract_name(name.as_bytes())?;
-                    let _guard = UnixDatagram::bind_addr(&address).map_err(|error| {
-                        if error.kind() == ErrorKind::AddrInUse {
-                            PlatformError::AlreadyRunning
-                        } else {
-                            PlatformError::Io(error)
-                        }
-                    })?;
                     match timeout(Duration::from_secs(1), UnixStream::connect(&path)).await {
                         Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => (),
                         Ok(Err(e)) => return Err(e.into()),
@@ -83,7 +141,7 @@ mod linux {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let server = Self { identity: identity(&path)?, path, listener };
+            let server = Self { identity: identity(&path)?, path, listener, _lock: lock };
             fs::set_permissions(&server.path, fs::Permissions::from_mode(0o600))?;
             Ok(server)
         }
@@ -92,9 +150,17 @@ mod linux {
             loop {
                 let (stream, _) = tokio::select! {
                     _ = tx.closed() => return Ok(()),
-                    result = self.listener.accept() => result?,
+                    result = self.listener.accept() => match result {
+                        Ok(connection) => connection,
+                        // A transient accept failure must not release the
+                        // instance lock while the tray is still running.
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    },
                 };
-                if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
+                if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(rustix::process::geteuid().as_raw()) {
                     continue;
                 }
                 // One bounded frame per connection. Empty liveness probes are harmless.
@@ -204,6 +270,7 @@ mod windows {
         path: PathBuf,
         token: String,
         record: String,
+        _lock: fs::File,
     }
 
     impl Drop for IpcServer {
@@ -217,31 +284,40 @@ mod windows {
     impl IpcServer {
         pub async fn bind(path: impl AsRef<Path>) -> Result<Self, PlatformError> {
             let path = std::path::absolute(path)?;
-            if let Ok(content) = fs::read_to_string(&path)
-                && let Some((old_port, _)) = parse_record(&content)
-                && matches!(
-                    timeout(Duration::from_secs(1), TcpStream::connect(("127.0.0.1", old_port))).await,
-                    Ok(Ok(_))
-                )
-            {
-                return Err(PlatformError::AlreadyRunning);
-            }
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let parent = path.parent().ok_or(ErrorKind::InvalidInput)
+                .map_err(std::io::Error::from)?;
+            fs::create_dir_all(parent)?;
+            let lock = match instance_lock(&path) {
+                Err(PlatformError::AlreadyRunning) => {
+                    wait_for_endpoint(|| connect(&path)).await?;
+                    return Err(PlatformError::AlreadyRunning);
+                }
+                result => result?,
+            };
             let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
             let port = listener.local_addr()?.port();
             let token = generate_token();
             let record = format!("{port}:{token}");
-            fs::write(&path, &record)?;
-            Ok(Self { listener, path, token, record })
+            use std::io::Write;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            temp.write_all(record.as_bytes())?;
+            temp.persist(&path).map_err(|e| e.error)?;
+            Ok(Self { listener, path, token, record, _lock: lock })
         }
 
         pub async fn accept_loop(self, tx: UnboundedSender<IpcCommand>) -> Result<(), PlatformError> {
             loop {
                 let (stream, _) = tokio::select! {
                     _ = tx.closed() => return Ok(()),
-                    result = self.listener.accept() => result?,
+                    result = self.listener.accept() => match result {
+                        Ok(connection) => connection,
+                        // A transient accept failure must not release the
+                        // instance lock while the tray is still running.
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    },
                 };
                 let mut line = String::new();
                 let mut reader = BufReader::new(stream.take(2048));
@@ -258,11 +334,17 @@ mod windows {
         }
     }
 
-    pub async fn send_command(path: impl AsRef<Path>, cmd: &IpcCommand) -> Result<(), PlatformError> {
+    async fn connect(path: &Path) -> std::io::Result<(TcpStream, String)> {
         let content = fs::read_to_string(path)?;
         let (port, token) = parse_record(&content)
-            .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidData, "invalid ipc record"))?;
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+            .ok_or_else(|| std::io::Error::from(ErrorKind::ConnectionRefused))?;
+        let stream = timeout(Duration::from_millis(300), TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)))
+            .await.map_err(|_| std::io::Error::from(ErrorKind::ConnectionRefused))??;
+        Ok((stream, token.to_owned()))
+    }
+
+    pub async fn send_command(path: impl AsRef<Path>, cmd: &IpcCommand) -> Result<(), PlatformError> {
+        let (mut stream, token) = connect(path.as_ref()).await?;
         let payload = format!("{token} {}", cmd.to_json_line()?);
         stream.write_all(payload.as_bytes()).await?;
         stream.flush().await?;
@@ -323,4 +405,72 @@ impl IpcServer {
 #[cfg(not(any(target_os = "linux", windows)))]
 pub async fn send_command(_: impl AsRef<Path>, _: &IpcCommand) -> Result<(), PlatformError> {
     Err(PlatformError::Unsupported)
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod startup_tests {
+    use super::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::{Barrier, mpsc};
+
+    #[test]
+    fn lock_excludes_concurrent_starters_until_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scano.ipc");
+        let barrier = std::sync::Barrier::new(16);
+        let guards = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..16).map(|_| scope.spawn(|| {
+                barrier.wait();
+                match instance_lock(&path) {
+                    Ok(guard) => Some(guard),
+                    Err(PlatformError::AlreadyRunning) => None,
+                    Err(e) => panic!("{e}"),
+                }
+            })).collect();
+            tasks.into_iter().filter_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(guards.len(), 1);
+        drop(guards);
+        instance_lock(&path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn simultaneous_launches_forward_to_one_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scano.ipc");
+        const N: usize = 16;
+        let barrier = Arc::new(Barrier::new(N));
+        let mut tasks = Vec::new();
+        for _ in 0..N {
+            let barrier = barrier.clone();
+            let path = path.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                match IpcServer::bind(&path).await {
+                    Ok(server) => Some(server),
+                    Err(PlatformError::AlreadyRunning) => {
+                        send_command(&path, &IpcCommand::OpenSettings).await.unwrap();
+                        None
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }));
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut winner = None;
+        for task in tasks {
+            if let Some(server) = task.await.unwrap() {
+                assert!(winner.is_none());
+                winner = Some(tokio::spawn(server.accept_loop(tx.clone())));
+            }
+        }
+        drop(tx);
+        for _ in 1..N {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+                Some(IpcCommand::OpenSettings));
+        }
+        drop(rx);
+        winner.unwrap().await.unwrap().unwrap();
+        IpcServer::bind(&path).await.unwrap();
+    }
 }

@@ -65,7 +65,7 @@ fn mix(a:Color,b:Color,t:f32) -> Color {
     from_fn(|i| ((1.-t)*a[i] as f32+t*b[i] as f32).round() as u8)
 }
 
-fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF) -> (Color,Color,bool) {
+fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,Color,bool) {
     let (w,h) = img.dimensions();
     let (x0,y0) = (r.x as u32,r.y as u32);
     let (x1,y1) = ((r.right().ceil() as u32).min(w),(r.bottom().ceil() as u32).min(h));
@@ -89,13 +89,24 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF) -> (Color,Color,bool) {
         ring.extend((x0..x1).map(|x| img[(x,y0)].0));
     }
     let bg = median(&ring);
-    let near = ring.iter().filter(|c| (0..3).all(|i| c[i].abs_diff(bg[i])<=8)).count();
+    // Sparse descenders in the sampling ring can dominate its raw variance.
+    let near: Vec<_> = ring.iter().copied()
+        .filter(|c| (0..3).all(|i| c[i].abs_diff(bg[i])<=8)).collect();
     let sigma = spread(&ring);
-    let solid = sigma<=6. && near*10>=ring.len()*9;
+    let solid = near.len()*10>=ring.len()*9 && spread(&near)<=6.;
     let gradient = sigma>6. && edges.chunks_exact(2).any(|pair|
         pair.iter().all(|e| !e.is_empty() && spread(e)<=5.));
     let complex = !solid && !gradient;
 
+    // Repeated texture colors can be far from the median. Exclude common
+    // background bins before Otsu so they don't become a dense stroke mask.
+    let bin_for = |[r,g,b,_]: Color| {
+        ((r as usize >> 5) << 6) | ((g as usize >> 5) << 3) | (b as usize >> 5)
+    };
+    let mut background_bins = [0usize;512];
+    if complex {
+        for &c in &ring { background_bins[bin_for(c)] += 1; }
+    }
     let mut pixels = vec![];
     let mut hist = [0usize;256];
     for y in y0..y1 {
@@ -103,6 +114,10 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF) -> (Color,Color,bool) {
             let c = img[(x,y)].0;
             let d = distance(c,bg);
             let bin = (d/2295) as usize;
+            if complex && background_bins[bin_for(c)] * 10 >= ring.len() {
+                hist[0] += 1;
+                continue;
+            }
             hist[bin]+=1;
             pixels.push((d,bin,x,y,c));
         }
@@ -113,7 +128,47 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF) -> (Color,Color,bool) {
     if half<pixels.len() { pixels.select_nth_unstable_by(half,|a,b| b.0.cmp(&a.0)); }
     let fg = median(&pixels[..half].iter().map(|p| p.4).collect::<Vec<_>>());
 
-    if complex {
+    if solid {
+        let pad = (r.h * 0.07).round().clamp(1., 3.) as u32;
+        let descent = (r.h * 0.14).round().clamp(2., 5.) as u32;
+        let left = x0.saturating_sub(pad);
+        let right = x1.saturating_add(pad).min(w);
+        let mut ceiling = 0;
+        let mut floor = h;
+        for other in lines {
+            let b = other.bbox;
+            if b.right() <= left as f32 || b.x >= right as f32 { continue; }
+            if b.bottom() <= r.y { ceiling = ceiling.max(b.bottom().ceil() as u32); }
+            if b.y >= r.bottom() { floor = floor.min(b.y as u32); }
+        }
+        let top = y0.saturating_sub(pad).max(ceiling.min(y0));
+        let bottom = y1.saturating_add(descent).min(floor.max(y1));
+        for y in top..bottom {
+            for x in left..right { out[(x,y)] = Rgba(bg); }
+        }
+
+        // Extend only short ink runs, including lighter subpixel fringes.
+        // A continuous rule or a dense row is unlikely to be a descender.
+        let ink = |c| {
+            let d = distance(c,bg);
+            d > 9*18*18 && distance(c,fg) < d
+        };
+        let start = left.saturating_sub(3);
+        let end = right.saturating_add(3).min(w);
+        for y in top.saturating_sub(3).max(ceiling)..bottom.saturating_add(3).min(floor) {
+            let outside = y < top || y >= bottom;
+            if outside && (left..right).filter(|&x| ink(img[(x,y)].0)).count() as u32
+                > (right-left)/3 { continue; }
+            for x in start..end {
+                if !outside && (left..right).contains(&x) { continue; }
+                if distance(img[(x,y)].0,bg) > 9*8*8
+                    && (x.saturating_sub(1)..=(x+1).min(w-1)).any(|i| ink(img[(i,y)].0))
+                {
+                    out[(x,y)] = Rgba(bg);
+                }
+            }
+        }
+    } else if complex {
         // Dilate the stroke mask, seed with background and diffuse only inside it.
         let mut mask = vec![false; ((right-left)*(bottom-top)) as usize];
         for (_,_,x,y,_) in pixels {
@@ -149,7 +204,7 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF) -> (Color,Color,bool) {
         let (end_x,end_y) = (right.min(w-1),bottom.min(h-1));
         for y in top..bottom {
             for x in left..right {
-                out[(x,y)] = Rgba(if solid { bg } else {
+                out[(x,y)] = Rgba({
                     let u = (x-l) as f32/(end_x-l).max(1) as f32;
                     let v = (y-t) as f32/(end_y-t).max(1) as f32;
                     mix(mix(img[(l,t)].0,img[(end_x,t)].0,u),
@@ -173,11 +228,58 @@ pub(super) fn paint_block(img: &RgbaImage, out: &mut RgbaImage, p: &mut Paragrap
     let (mut foreground,mut background) = (vec![],vec![]);
     p.style.needs_stroke=false;
     for line in &p.source_lines {
-        let (fg,bg,complex) = erase(img,out,line.bbox);
+        let (fg,bg,complex) = erase(img,out,line.bbox,&p.source_lines);
         foreground.push(fg);
         background.push(bg);
         p.style.needs_stroke |= complex;
     }
     p.style.bg_color=median(&background);
     p.style.fg_color=ensure_wcag_contrast(median(&foreground),p.style.bg_color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLACK: Rgba<u8> = Rgba([0,0,0,255]);
+    const LINE: RectF = RectF { x: 8., y: 4., w: 48., h: 14. };
+
+    #[test]
+    fn clears_descender_and_subpixel_fringe_but_stops_at_next_line() {
+        let mut clean = RgbaImage::from_pixel(64, 32, Rgba([255;4]));
+        clean[(20,22)] = BLACK;
+        let mut img = clean.clone();
+        for y in 8..18 { img[(20,y)] = BLACK; }
+        // OCR ends at exclusive y=18. The second extra row is inside
+        // the original sampling ring, the fourth needs the outer scan.
+        for x in 19..24 {
+            img[(x,19)] = BLACK;
+            img[(x,21)] = BLACK;
+        }
+        img[(18,21)] = Rgba([240,190,130,255]);
+        img[(24,21)] = Rgba([100,180,240,255]);
+        let next = OcrLine {
+            bbox: RectF { y: 22., ..LINE }, text: "next".into(), confidence: 1.,
+        };
+        let mut out = img.clone();
+        assert!(!erase(&img, &mut out, LINE, &[next]).2);
+        assert_eq!(out, clean);
+    }
+
+    #[test]
+    fn high_contrast_texture_changes_only_near_strokes() {
+        let mut img = RgbaImage::from_fn(64, 32, |x,y| {
+            let v = if (x+y)%2 == 0 { 128 } else { 255 };
+            Rgba([v,v,v,255])
+        });
+        for y in 8..18 { img[(20,y)] = BLACK; }
+        let mut out = img.clone();
+        assert!(erase(&img, &mut out, LINE, &[]).2);
+        assert_ne!(out[(20,14)], BLACK);
+        for (x,y,c) in img.enumerate_pixels() {
+            if !(19..=21).contains(&x) || !(7..=18).contains(&y) {
+                assert_eq!(out[(x,y)], *c);
+            }
+        }
+    }
 }
