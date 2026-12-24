@@ -226,6 +226,22 @@ fn two_full_lines_and_short_tail_stays_left_aligned() {
 }
 
 #[test]
+fn ragged_right_mid_sentence_and_same_row_bold_prefix_stay_merged() {
+    let img = RgbaImage::from_pixel(520, 180, Rgba([255; 4]));
+    let lines = vec![
+        line(10., 10., 140., "Instant Itch Relief:"),
+        line(156., 10., 320., "Immediately stop the urge to scratch. This soothing cream"),
+        line(10., 35., 460., "is formulated to relieve burning and intense itching caused by jock itch."),
+        line(10., 61., 340., "It provides a cooling effect upon"),
+        line(10., 87., 420., "application, helping you get through the day without discomfort."),
+    ];
+    let blocks = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].source_text.contains("Instant Itch Relief: Immediately"));
+    assert!(blocks[0].source_text.contains("upon application, helping"));
+}
+
+#[test]
 fn region_pitch_ignores_fragments_and_large_gaps() {
     let img = white();
     let lines = vec![line(10., 98., 100., "far"), line(10., 32., 100., "second"),

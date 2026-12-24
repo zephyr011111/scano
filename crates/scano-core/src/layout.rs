@@ -88,20 +88,95 @@ fn divider(img: &RgbaImage, a: RectF, b: RectF) -> bool {
     })
 }
 
-fn candidate(group: &[OcrLine], b: RectF, img: &RgbaImage) -> Option<f32> {
+fn ends_sentence(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | '”' | '’' | ')' | '）' | ']' | '】' | '》' | '」')
+    });
+    trimmed.chars().last().is_some_and(|c| {
+        matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '…' | ':' | '：' | ';' | '；')
+    })
+}
+
+fn starts_continuation(text: &str) -> bool {
+    text.trim_start().chars().next().is_some_and(|c| {
+        c.is_ascii_lowercase() || matches!(c, ',' | ';' | ')' | ']' | '，' | '、' | '；' | '）')
+    })
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+}
+
+fn merge_same_row_fragments(mut lines: Vec<OcrLine>) -> Vec<OcrLine> {
+    if lines.len() <= 1 {
+        return lines;
+    }
+    lines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    let mut rows: Vec<Vec<OcrLine>> = Vec::new();
+    for line in lines {
+        let mut placed = false;
+        for row in &mut rows {
+            let ref_box = row[0].bbox;
+            let ov_y = (ref_box.bottom().min(line.bbox.bottom()) - ref_box.y.max(line.bbox.y)).max(0.0);
+            let min_h = ref_box.h.min(line.bbox.h).max(1.0);
+            if ov_y >= 0.55 * min_h && (ref_box.h - line.bbox.h).abs() <= 0.35 * min_h {
+                row.push(line.clone());
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            rows.push(vec![line]);
+        }
+    }
+    let mut merged = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+        let mut iter = row.into_iter();
+        let Some(mut cur) = iter.next() else { continue };
+        for next in iter {
+            let h = (cur.bbox.h + next.bbox.h) * 0.5;
+            let gap_x = next.bbox.x - cur.bbox.right();
+            if (-0.35 * h..=1.6 * h).contains(&gap_x) {
+                let x = cur.bbox.x.min(next.bbox.x);
+                let y = cur.bbox.y.min(next.bbox.y);
+                let right = cur.bbox.right().max(next.bbox.right());
+                let bottom = cur.bbox.bottom().max(next.bbox.bottom());
+                let join_no_space = cur.text.trim_end().chars().last().is_some_and(is_cjk_char)
+                    && next.text.trim_start().chars().next().is_some_and(is_cjk_char);
+                let sep = if join_no_space { "" } else { " " };
+                cur.text = format!("{}{}{}", cur.text.trim_end(), sep, next.text.trim_start());
+                cur.bbox = RectF { x, y, w: right - x, h: bottom - y };
+                cur.confidence = (cur.confidence + next.confidence) * 0.5;
+            } else {
+                merged.push(cur);
+                cur = next;
+            }
+        }
+        merged.push(cur);
+    }
+    merged
+}
+
+fn candidate(group: &[OcrLine], next: &OcrLine, img: &RgbaImage) -> Option<f32> {
     let last = group.last()?;
     let a = last.bbox;
+    let b = next.bbox;
     let h = (a.h+b.h)*0.5;
     let gap = b.y-a.bottom();
     let common = overlap(a,b);
-    if (a.h-b.h).abs() > 0.25*a.h.min(b.h) || !(-0.15*h..=0.85*h).contains(&gap) || common <= 0. {
+    if (a.h-b.h).abs() > 0.28*a.h.min(b.h) || !(-0.15*h..=0.85*h).contains(&gap) || common <= 0. {
         return None;
     }
     let max_w = group.iter().map(|l| l.bbox.w).fold(0.0_f32, f32::max);
     let dx = a.x-b.x;
     let dr = a.right()-b.right();
     let indent = group.len()==1 && dx > 0.45*h && dx <= 2.8*h;
-    if (group.len() >= 2 && a.w < 0.82*max_w) || (!indent && a.w < 0.72*b.w) {
+    let mid_sentence = !ends_sentence(&last.text) || starts_continuation(&next.text);
+    let short_tail_ratio = if mid_sentence { 0.45 } else { 0.68 };
+    if (group.len() >= 2 && a.w < short_tail_ratio * max_w)
+        || (group.len() == 1 && !indent && a.w < 0.72 * b.w)
+    {
         return None;
     }
     if group.len() >= 2 {
@@ -109,7 +184,14 @@ fn candidate(group: &[OcrLine], b: RectF, img: &RgbaImage) -> Option<f32> {
             .windows(2)
             .map(|w| (w[1].bbox.y - w[0].bbox.bottom()).max(0.0))
             .fold(0.0_f32, f32::max);
-        if gap > intra_gap.max(2.0) * 1.45 + 3.0 {
+        let intra_pitch = group
+            .windows(2)
+            .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
+            .fold(0.0_f32, f32::max);
+        let pitch = b.center_y() - a.center_y();
+        let gap_limit = intra_gap.max(0.18 * h) * 1.55 + 4.0;
+        let pitch_limit = intra_pitch.max(h) * 1.28 + 2.0;
+        if gap > gap_limit && pitch > pitch_limit {
             return None;
         }
     }
@@ -176,12 +258,13 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         r.y = r.y.max(0.);
         r.w>=1. && r.h>=1. && !line.text.trim().is_empty()
     });
+    lines = merge_same_row_fragments(lines);
     lines.sort_by(|a,b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
     let mut groups: Vec<Vec<OcrLine>> = vec![];
     for line in lines {
         if !LIST.is_match(&line.text) {
             let best = groups.iter().enumerate().filter_map(|(i, lines)| {
-                candidate(lines, line.bbox, img).map(|cost| (cost, i))
+                candidate(lines, &line, img).map(|cost| (cost, i))
             }).min_by(|a,b| a.0.total_cmp(&b.0));
             if let Some((_, i)) = best {
                 groups[i].push(line);

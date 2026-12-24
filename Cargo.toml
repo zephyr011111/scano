@@ -17,3 +17,5 @@ strip = true
 iced_winit = { path = "patches/iced_winit" }
 # Upload screenshots synchronously on the first frame (raise 2 MiB threshold).
 iced_wgpu = { path = "patches/iced_wgpu" }
+# Support ONNX Runtime WebGPU plugin execution provider (Vulkan) via V2 device API.
+ort = { path = "patches/ort" }

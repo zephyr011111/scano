@@ -4,6 +4,7 @@ use oar_ocr::{oarocr::{OAROCR, OAROCRBuilder}, processors::BoundingBox};
 use std::{fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
 
 const LIB: &str = if cfg!(windows) {"onnxruntime.dll"} else {"libonnxruntime.so"};
+const WEBGPU_LIB: &str = "libonnxruntime_providers_webgpu.so";
 const FILES: [&str;4] = ["det.onnx", "rec.onnx", "dict.txt", LIB];
 const VERSION_FILE: &str = "version.txt";
 const PPOCRV6_TAG: &str = "pp-ocrv6-small";
@@ -58,17 +59,20 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
     let accelerator = if cfg!(windows) {
         if local { "DirectML GPU / CPU" } else { "CPU" }
     } else if has_cuda_provider(dir) {
-        "CUDA GPU / CPU"
+        "CUDA GPU"
+    } else if has_webgpu_provider(dir) {
+        "WebGPU (Vulkan) GPU"
     } else {
         "CPU"
     }
     .to_string();
+    let webgpu_bytes = if cfg!(target_os = "linux") { size(&dir.join(WEBGPU_LIB)) } else { 0 };
     LocalOcrStatus {
         models_dir: dir.into(),
         has_det,
         has_rec,
         has_dict,
-        total_bytes: sizes.iter().sum(),
+        total_bytes: sizes.iter().sum::<u64>() + webgpu_bytes,
         ready,
         dylib_path,
         model_tag,
@@ -116,6 +120,13 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
         let initialized = INIT.lock().map_err(provider)?;
         if initialized.get().is_none() {
             let env = ort::init_from(&dylib).map_err(provider)?.build().map_err(provider)?;
+            #[cfg(target_os = "linux")]
+            if has_webgpu_provider(dir) {
+                let webgpu_path = dir.join(WEBGPU_LIB);
+                if let Err(e) = env.register_ep_library("webgpu", &webgpu_path) {
+                    eprintln!("[scano-ocr] WebGPU EP plugin registration failed: {e}");
+                }
+            }
             oar_ocr::core::inference::set_ort_environment(env).map_err(provider)?;
             initialized.get_or_init(||());
         }
@@ -123,29 +134,88 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let physical = (logical / 2).clamp(2, 6);
 
-    // Try GPU acceleration automatically (DirectML on Windows, CUDA on Linux),
-    // and cleanly fall back to tuned CPU execution if the GPU EP fails to initialize.
-    let mut auto_cfg = oar_ocr::core::config::OrtSessionConfig::auto()
-        .with_intra_threads(physical)
-        .with_inter_threads(1);
-    let uses_gpu = auto_cfg
-        .get_execution_providers()
-        .iter()
-        .any(|p| !matches!(p, oar_ocr::core::config::OrtExecutionProvider::CPU));
-    if uses_gpu && has_cuda_provider(dir) {
-        auto_cfg.arena_shrinkage = Some(true);
+    // Try GPU acceleration automatically:
+    // - Windows: DirectML (resolved via probe)
+    // - Linux: CUDA (if cuDNN + provider present), else WebGPU/Vulkan plugin EP
+    // Cleanly fall back to tuned CPU execution if the GPU EP fails to initialize.
+    let (mut gpu_cfg, ep_label) = {
+        #[cfg(target_os = "linux")]
+        {
+            if has_cuda_provider(dir) {
+                let mut cfg = oar_ocr::core::config::OrtSessionConfig::new()
+                    .with_execution_providers(vec![
+                        oar_ocr::core::config::OrtExecutionProvider::CUDA {
+                            device_id: Some(0),
+                            gpu_mem_limit: None,
+                            arena_extend_strategy: None,
+                            cudnn_conv_algo_search: None,
+                            cudnn_conv_use_max_workspace: None,
+                        },
+                        oar_ocr::core::config::OrtExecutionProvider::CPU,
+                    ])
+                    .with_intra_threads(physical)
+                    .with_inter_threads(1);
+                cfg.arena_shrinkage = Some(true);
+                (cfg, "CUDA")
+            } else if has_webgpu_provider(dir) {
+                let cfg = oar_ocr::core::config::OrtSessionConfig::new()
+                    .with_execution_providers(vec![
+                        oar_ocr::core::config::OrtExecutionProvider::WebGPU,
+                        oar_ocr::core::config::OrtExecutionProvider::CPU,
+                    ])
+                    .with_intra_threads(physical)
+                    .with_inter_threads(1);
+                (cfg, "WebGPU")
+            } else {
+                let cfg = oar_ocr::core::config::OrtSessionConfig::new()
+                    .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
+                    .with_intra_threads(physical)
+                    .with_inter_threads(1)
+                    .with_parallel_execution(false)
+                    .with_memory_pattern(true);
+                (cfg, "CPU")
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let cfg = oar_ocr::core::config::OrtSessionConfig::auto()
+                .with_intra_threads(physical)
+                .with_inter_threads(1)
+                .resolve_auto();
+            let label = if cfg
+                .get_execution_providers()
+                .iter()
+                .any(|p| matches!(p, oar_ocr::core::config::OrtExecutionProvider::DirectML { .. }))
+            {
+                "DirectML"
+            } else {
+                "CPU"
+            };
+            (cfg, label)
+        }
+    };
+    let uses_gpu = ep_label != "CPU";
+    if uses_gpu && let Err(probe_err) = gpu_cfg.verify_execution_providers() {
+        eprintln!("[scano-ocr] {ep_label} probe failed ({probe_err}), falling back to CPU");
+        gpu_cfg = oar_ocr::core::config::OrtSessionConfig::new()
+            .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
+            .with_intra_threads(physical)
+            .with_inter_threads(1)
+            .with_parallel_execution(false)
+            .with_memory_pattern(true);
+        return build_with_ort_cfg(dir, gpu_cfg, 8);
     }
     let batch = if uses_gpu { 16 } else { 8 };
-    match build_with_ort_cfg(dir, auto_cfg, batch) {
+    match build_with_ort_cfg(dir, gpu_cfg, batch) {
         Ok(ocr) => {
             eprintln!(
-                "[scano-ocr] loaded {} (gpu={uses_gpu}, threads={physical}, batch={batch})",
+                "[scano-ocr] loaded {} (ep={ep_label}, threads={physical}, batch={batch})",
                 status.model_tag
             );
             Ok(ocr)
         }
         Err(gpu_err) if uses_gpu => {
-            eprintln!("[scano-ocr] GPU init failed ({gpu_err}), falling back to CPU");
+            eprintln!("[scano-ocr] {ep_label} init failed ({gpu_err}), falling back to CPU");
             let cpu_cfg = oar_ocr::core::config::OrtSessionConfig::new()
                 .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
                 .with_intra_threads(physical)
@@ -155,6 +225,18 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
             build_with_ort_cfg(dir, cpu_cfg, 8)
         }
         Err(e) => Err(e),
+    }
+}
+
+fn has_webgpu_provider(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        size(&dir.join(WEBGPU_LIB)) > 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
     }
 }
 
@@ -272,9 +354,17 @@ impl OcrEngine for LocalOarOcrEngine {
 
 const MODELS_V6: &str = "https://www.modelscope.cn/api/v1/models/greatv/oar-ocr/repo?Revision=master&FilePath=";
 const DOWNLOAD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const ORT_VERSION: &str = "1.22.0";
+const ORT_VERSION: &str = "1.24.4";
 #[cfg(windows)]
 const ORT_DIRECTML_VERSION: &str = "1.22.1";
+#[cfg(target_os = "linux")]
+fn webgpu_wheel_url() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("https://files.pythonhosted.org/packages/98/57/656e7b4071d754674fc9f749bcd9dc0229efc685b084ca71932a34d7cad4/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_x86_64.whl"),
+        "aarch64" => Some("https://files.pythonhosted.org/packages/0b/03/9386f307447c5805774f8a870bd1eb0e853db0848a3213d419e17f6f113c/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_aarch64.whl"),
+        _ => None,
+    }
+}
 
 #[cfg(not(windows))]
 fn runtime_package() -> Result<String, OcrError> {
@@ -298,7 +388,22 @@ fn runtime_package() -> Result<String, OcrError> {
 }
 
 #[cfg(not(windows))]
-fn extract_runtime(data: &[u8], _package: &str, out: &mut fs::File) -> io::Result<()> {
+fn extract_runtime(data: &[u8], package: &str, out: &mut fs::File) -> io::Result<()> {
+    if package.ends_with(".whl") {
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(data))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            let name = entry.name().replace('\\', "/");
+            if name.ends_with(&format!("/{WEBGPU_LIB}")) || name == WEBGPU_LIB {
+                io::copy(&mut entry, out)?;
+                return Ok(());
+            }
+        }
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing libonnxruntime_providers_webgpu.so in wheel"));
+    }
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
     for entry in archive.entries()?{
         let mut entry = entry?;
@@ -387,12 +492,31 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
             .map_err(provider)?
             .map_err(provider)?;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(wheel_url) = webgpu_wheel_url() {
+        match client.get(wheel_url).send().await.and_then(|r| r.error_for_status()) {
+            Ok(resp) => match resp.bytes().await {
+                Ok(data) => {
+                    let dest = dir.to_owned();
+                    let res = tokio::task::spawn_blocking(move || {
+                        install(&dest, WEBGPU_LIB, &data, Some("webgpu.whl"))
+                    })
+                    .await;
+                    if let Err(e) = res.map_err(provider).and_then(|r| r.map_err(provider)) {
+                        eprintln!("[scano-ocr] optional WebGPU EP install failed: {e}");
+                    }
+                }
+                Err(e) => eprintln!("[scano-ocr] optional WebGPU EP download failed: {e}"),
+            },
+            Err(e) => eprintln!("[scano-ocr] optional WebGPU EP fetch failed: {e}"),
+        }
+    }
     let _ = tokio::fs::write(dir.join(VERSION_FILE), PPOCRV6_TAG).await;
     Ok(inspect_local_ocr(dir))
 }
 
 pub fn clear_local_ocr_assets(dir: &Path) -> io::Result<()> {
-    for name in FILES.into_iter().chain(std::iter::once(VERSION_FILE)) {
+    for name in FILES.into_iter().chain([VERSION_FILE, WEBGPU_LIB]) {
         for path in [dir.join(name), dir.join(format!("{name}.part"))]{
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
