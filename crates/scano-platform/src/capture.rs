@@ -30,9 +30,30 @@ fn file_path(uri: &str) -> Result<std::path::PathBuf, PlatformError> {
 
 #[cfg(target_os = "linux")]
 async fn portal_capture() -> Result<CapturedScreen, PlatformError> {
-    let response = ashpd::desktop::screenshot::Screenshot::request()
-        .interactive(false).modal(true).send().await.map_err(capture_error)?
-        .response().map_err(capture_error)?;
+    use std::time::Duration;
+    // Guard against xdg-desktop-portal-gnome occasionally stalling a non-interactive
+    // Screenshot request (leaving the top-bar screen-sharing icon stuck and blocking
+    // subsequent hotkey triggers). Explicitly close the D-Bus request on timeout so
+    // GNOME immediately clears the indicator.
+    let timeout = Duration::from_secs(6);
+    let request = tokio::time::timeout(
+        timeout,
+        ashpd::desktop::screenshot::Screenshot::request()
+            .interactive(false)
+            .modal(false)
+            .send(),
+    )
+    .await
+    .map_err(|_| capture_error("Wayland 截图门户请求超时，请重试"))?
+    .map_err(capture_error)?;
+
+    let response = match request.response() {
+        Ok(resp) => resp,
+        Err(e) => {
+            let _ = request.close().await;
+            return Err(capture_error(e));
+        }
+    };
     let path = file_path(response.uri().as_str())?;
     tokio::task::spawn_blocking(move || {
         let decoded = image::open(&path);

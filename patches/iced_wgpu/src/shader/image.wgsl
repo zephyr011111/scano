@@ -110,12 +110,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let scale = input.clip_bounds.zw;
 
     let d = rounded_box_sdf(
-        2.0 * (fragment - position - scale / 2.0),
+        -2.0 * (fragment - position - scale / 2.0),
         scale,
         input.border_radius * 2.0,
     ) / 2.0;
 
-    let antialias: f32 = clamp(1.0 - d, 0.0, 1.0);
+    let antialias: f32 = 1.0 - smoothstep(-0.5, 0.5, d);
     let inside = all(input.uv >= input.atlas.xy) && all(input.uv <= input.atlas.zw);
 
     return textureSample(u_texture, u_sampler, input.uv, input.layer) * vec4<f32>(1.0, 1.0, 1.0, antialias * input.opacity * f32(inside));

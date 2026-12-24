@@ -592,6 +592,7 @@ struct App {
     clipboard: Option<SystemClipboard>,
     cfg: Arc<AppConfig>,
     capturing: bool,
+    capturing_since: Option<std::time::Instant>,
     #[cfg(windows)]
     _tray: Option<scano_platform::tray::WindowsTrayHandle>,
     #[cfg(windows)]
@@ -685,6 +686,7 @@ fn boot(
                         eprintln!("{e}")).ok(),
             cfg: Arc::new(cfg),
             capturing: false,
+            capturing_since: None,
             #[cfg(windows)]
             _tray,
             #[cfg(windows)]
@@ -957,12 +959,23 @@ impl App {
             }
             Msg::Command(c @ (CaptureTranslate | CaptureOcr)) => {
                 let ocr = c == CaptureOcr;
+                // Auto-recover if a previous portal/capture call somehow stalled > 10s.
+                if self.capturing
+                    && self
+                        .capturing_since
+                        .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(10))
+                {
+                    eprintln!("[scano] recovering from stalled capture state");
+                    self.capturing = false;
+                    self.capturing_since = None;
+                }
                 // Pre-warm local OCR worker during drag-selection to hide cold-start latency.
                 pipeline::prewarm_local_ocr_async(self.cfg.clone());
                 #[cfg(windows)]
                 {
                     if !self.capturing && self.win_overlay.is_none() {
                         self.capturing = true;
+                        self.capturing_since = Some(std::time::Instant::now());
                         let pin_hk = self.cfg.hotkeys.pin_overlay.clone();
                         return Task::perform(launch_win_overlay(ocr, pin_hk), move |r| {
                             Msg::WinOverlayStarted(ocr, r)
@@ -973,6 +986,7 @@ impl App {
                 if !self.capturing &&
                         !self.windows.values().any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some())) {
                     self.capturing = true;
+                    self.capturing_since = Some(std::time::Instant::now());
                     return Task::perform(capture_and_select(), move |r| {
                         Msg::Captured(ocr, r)
                     })
@@ -1114,6 +1128,7 @@ impl App {
             }
             Msg::Captured(ocr, result) => {
                 self.capturing = false;
+                self.capturing_since = None;
                 match result {
                     Err(e) => {
                         eprintln!("截图失败 {e}");
@@ -1256,6 +1271,7 @@ impl App {
             #[cfg(windows)]
             Msg::WinOverlayStarted(ocr, result) => {
                 self.capturing = false;
+                self.capturing_since = None;
                 match result {
                     Err(e) => eprintln!("截图启动失败 {e}"),
                     Ok(slot) => {

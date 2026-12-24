@@ -472,6 +472,13 @@ impl Pane {
         self.canvas_with_radius(0.0)
     }
     pub fn canvas_with_radius(&self, corner_radius: f32) -> widget::Stack<'_, Msg> {
+        self.canvas_with_frame(corner_radius, None)
+    }
+    pub fn canvas_with_frame(
+        &self,
+        corner_radius: f32,
+        frame_border: Option<Color>,
+    ) -> widget::Stack<'_, Msg> {
         let mut layers = stack![];
         if let Some(dimmed) = &self.dimmed {
             layers = layers.push(
@@ -482,7 +489,7 @@ impl Pane {
                     .filter_method(FilterMethod::Nearest),
             );
         }
-        layers.push(Element::new(OverlayCanvas(self, corner_radius)))
+        layers.push(Element::new(OverlayCanvas(self, corner_radius, frame_border)))
     }
     pub fn view<'a>(
         &'a self,
@@ -658,7 +665,7 @@ impl Pane {
     }
 }
 
-struct OverlayCanvas<'a>(&'a Pane, f32);
+struct OverlayCanvas<'a>(&'a Pane, f32, Option<Color>);
 
 impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
     fn tag(&self) -> tree::Tag {
@@ -835,6 +842,23 @@ impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
                         renderer.draw_geometry(geometry);
                     }
                 });
+            });
+        }
+        if let Some(border_color) = self.2 {
+            renderer.with_layer(bounds, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: iced::Border {
+                            color: border_color,
+                            width: 1.0,
+                            radius: self.1.into(),
+                        },
+                        shadow: iced::Shadow::default(),
+                        snap: true,
+                    },
+                    Color::TRANSPARENT,
+                );
             });
         }
     }

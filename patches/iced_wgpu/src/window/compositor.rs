@@ -119,7 +119,17 @@ impl Compositor {
                 let format = if color::GAMMA_CORRECTION {
                     formats.find(wgpu::TextureFormat::is_srgb)
                 } else {
-                    formats.find(|format| !wgpu::TextureFormat::is_srgb(format))
+                    // Prefer 8-bit-alpha Bgra8Unorm/Rgba8Unorm over 2-bit-alpha Rgb10a2Unorm
+                    // so transparent window drop shadows are not quantized to 0 / 0.33 / 0.67 / 1.
+                    formats
+                        .clone()
+                        .find(|f| {
+                            matches!(
+                                f,
+                                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                            )
+                        })
+                        .or_else(|| formats.find(|format| !wgpu::TextureFormat::is_srgb(format)))
                 };
 
                 let format = format.or_else(|| {

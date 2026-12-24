@@ -1932,7 +1932,7 @@ mod tests {
         pane.sheet = Some(Sheet::new(Box::new(Document::new(session,vec![None,None]))));
         let mut app = App {
             windows: [(id, WindowKind::Pane(pane))].into(),
-            geometry: Geometry::default(), popup_focused: false, settings_size: None, ocr_size: None, clipboard: None, capturing: false,
+            geometry: Geometry::default(), popup_focused: false, settings_size: None, ocr_size: None, clipboard: None, capturing: false, capturing_since: None,
             cfg: Arc::new(AppConfig { popup_enabled_ids: vec![], ..Default::default() }),
             #[cfg(windows)]
             _tray: None,

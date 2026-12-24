@@ -19,17 +19,19 @@ use std::{
 };
 
 const BORDER_W: f32 = 0.;
-/// Transparent outer shadow gutter matching `just4pepsi/RustPin` (`PinChromeMetrics::shadow_x/top = 12`).
-const SHADOW_PAD: f32 = 12.;
+/// Transparent outer shadow gutter wide enough that a 10px blur shadow never
+/// clips sharply against the transparent Wayland/Win32 window bounds.
+const SHADOW_PAD: f32 = 16.;
 const BAR_GAP: f32 = 8.;
 const BAR_H: f32 = 34.;
 const BAR_SLOT: f32 = BAR_GAP + BAR_H;
 const MIN_BAR_W: f32 = 348.;
 
 /// PixPin-style borderless pin frame:
-/// - Focused: rich configurable colored glow shadow + subtle matching hairline border.
-/// - Unfocused: neutral pure-black elevation shadow (no color tint).
-/// - Optional rounded corners applied to both the frame shadow and the clipped image.
+/// - Focused: soft configurable colored glow shadow.
+/// - Unfocused: subtle natural elevation shadow (no harsh clipping or muddy corners).
+/// - Hairline border is drawn *above* the rounded image inside `OverlayCanvas` so
+///   anti-aliased image corners are crisply sealed with zero dark halo.
 fn image_frame_style(
     focused: bool,
     shadow_rgb: (u8, u8, u8),
@@ -38,27 +40,23 @@ fn image_frame_style(
     let (r, g, b) = shadow_rgb;
     move |_| container::Style {
         text_color: None,
-        background: Some(Background::Color(Color::TRANSPARENT)),
+        background: None,
         border: Border {
-            color: if focused {
-                theme::rgba(r, g, b, 0.55)
-            } else {
-                theme::rgba(0, 0, 0, 0.16)
-            },
-            width: 1.0,
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: corner_radius.into(),
         },
         shadow: if focused {
             Shadow {
-                color: theme::rgba(r, g, b, 0.82),
+                color: theme::rgba(r, g, b, 0.65),
                 offset: Vector::new(0.0, 0.0),
-                blur_radius: 12.0,
+                blur_radius: 10.0,
             }
         } else {
             Shadow {
-                color: theme::rgba(0, 0, 0, 0.58),
+                color: theme::rgba(0, 0, 0, 0.42),
                 offset: Vector::new(0.0, 2.0),
-                blur_radius: 11.0,
+                blur_radius: 10.0,
             }
         },
         snap: true,
@@ -261,8 +259,13 @@ impl Pane {
         let (_, _, left_px, top_px) = self.window_metrics_phys();
         let shadow_rgb = theme::parse_hex_rgb(shadow_color).unwrap_or((0x1D, 0x4E, 0xD8));
         let radius = corner_radius.min(24) as f32;
+        let border_color = if self.focused {
+            theme::rgba(shadow_rgb.0, shadow_rgb.1, shadow_rgb.2, 0.45)
+        } else {
+            theme::rgba(0, 0, 0, 0.14)
+        };
         let framed = container(
-            self.canvas_with_radius(radius)
+            self.canvas_with_frame(radius, Some(border_color))
                 .width(size.width)
                 .height(size.height),
         )

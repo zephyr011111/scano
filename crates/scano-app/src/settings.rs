@@ -166,11 +166,21 @@ fn data() -> PathBuf {
 fn backup() -> PathBuf { home().join("scano-export.toml") }
 fn ocr_provider_label(kind: &str) -> &str {
     match kind {
-        "YoudaoFree" => "有道免费 OCR",
-        "YoudaoCloud" => "有道智云 OCR",
-        "Baidu" => "百度 OCR",
-        "Tencent" => "腾讯云 OCR",
-        "LocalOar" => "本地离线 OCR (PP-OCR)",
+        "YoudaoFree" => "有道在线识别",
+        "YoudaoCloud" => "有道智云识别",
+        "Baidu" => "百度云识别",
+        "Tencent" => "腾讯云识别",
+        "LocalOar" => "本地极速识别",
+        other => other,
+    }
+}
+
+fn friendly_accelerator_label(raw: &str) -> &str {
+    match raw {
+        "WebGPU (Vulkan 独显)" => "独显加速 (Vulkan)",
+        "DirectML GPU / CPU" => "显卡加速 (DirectML)",
+        "CUDA GPU" => "独显加速 (CUDA)",
+        "CPU" => "处理器运行 (CPU)",
         other => other,
     }
 }
@@ -221,12 +231,20 @@ fn profile_display_title(id: &str, kind: &str, ocr: bool) -> (String, Option<Str
     let is_builtin_id = matches!(
         id,
         "youdao" | "volcengine" | "bing" | "google" | "youdao_web"
-            | "bilibili" | "microsoft" | "iciba" | "yandex" | "local-ocr"
+            | "bilibili" | "microsoft" | "iciba" | "yandex" | "local-ocr" | "local-oar"
     );
     if is_builtin_id || id == label || id == clean_label {
-        let sub = label
-            .contains("免 Key")
-            .then(|| "免 Key 内置".to_string());
+        let sub = if ocr {
+            match kind {
+                "LocalOar" => Some("本地离线 · 识别更快".to_string()),
+                "YoudaoFree" => Some("免 Key · 联网".to_string()),
+                _ => None,
+            }
+        } else {
+            label
+                .contains("免 Key")
+                .then(|| "免 Key 内置".to_string())
+        };
         (clean_label.to_string(), sub)
     } else {
         (id.to_string(), Some(clean_label.to_string()))
@@ -741,7 +759,7 @@ impl SettingsState {
             DownloadOcr => {
                 if !self.downloading_ocr {
                     self.downloading_ocr = true;
-                    self.status = "正在下载 PP-OCRv6 模型与 GPU 运行时…".into();
+                    self.status = "正在下载本地识别模型与加速组件（国内高速源，无需代理）…".into();
                     let dir = scano_ocr::default_ocr_models_dir();
                     return Ok(Task::perform(
                         async move {
@@ -759,11 +777,15 @@ impl SettingsState {
                     Ok(status) => {
                         crate::pipeline::unload_local_ocr();
                         self.local_ocr = status;
-                        self.status = "PP-OCRv6 模型已就绪".into();
+                        if !c.ocr_profiles.iter().any(|p| p.id == "local-oar" || p.provider == O::LocalOar) {
+                            c.ocr_profiles.push(Profile::new("local-oar", O::LocalOar));
+                            save = true;
+                        }
+                        self.status = "本地识别模型已就绪，可设为默认以显著加快识别速度".into();
                     }
                     Err(e) => {
                         self.refresh_offline();
-                        self.status = format!("离线 OCR 模型下载失败：{e}");
+                        self.status = format!("本地识别模型下载失败：{e}");
                     }
                 }
             }
@@ -772,15 +794,28 @@ impl SettingsState {
                     crate::pipeline::unload_local_ocr();
                     scano_ocr::clear_local_ocr_assets(&scano_ocr::default_ocr_models_dir())?;
                     self.refresh_offline();
-                    self.status = "离线 OCR 模型已清理".into();
+                    self.status = "本地识别模型已清理".into();
                 }
             }
             AddLocalOcr => {
-                if c.ocr_profiles.iter().any(|p| p.id == "local-oar" || p.provider == O::LocalOar) {
-                    self.status = "本地 OCR 源已存在".into();
+                if let Some(existing) = c
+                    .ocr_profiles
+                    .iter()
+                    .find(|p| p.id == "local-oar" || p.provider == O::LocalOar)
+                {
+                    let target_id = existing.id.clone();
+                    if c.default_ocr_id == target_id {
+                        self.status = "当前已默认使用本地极速识别".into();
+                    } else {
+                        c.default_ocr_id = target_id;
+                        save = true;
+                        self.status = "已切换为默认使用本地极速识别".into();
+                    }
                 } else {
                     c.ocr_profiles.push(Profile::new("local-oar", O::LocalOar));
+                    c.default_ocr_id = "local-oar".into();
                     save = true;
+                    self.status = "已启用并设为默认本地极速识别".into();
                 }
             }
             AddQuickFree(id, kind) => {
@@ -1547,6 +1582,25 @@ impl SettingsState {
                 ]
                 .spacing(10)
                 .width(Fill);
+                if ocr {
+                    let using_local = c.default_ocr_id == "local-oar"
+                        || c.ocr_profiles
+                            .iter()
+                            .any(|p| p.id == c.default_ocr_id && p.provider == O::LocalOar);
+                    if !using_local {
+                        let tip = if self.local_ocr.ready {
+                            "提示：本地极速识别已就绪，将其设为默认可显著加快截图识别速度并支持离线使用。"
+                        } else {
+                            "提示：前往「离线能力」下载本地极速识别模型，可显著加快截图识别速度并支持离线使用。"
+                        };
+                        list_col = list_col.push(
+                            container(text(tip).size(12.5).color(theme::TEXT_SECONDARY))
+                                .width(Fill)
+                                .padding(Padding::from([8, 12]))
+                                .style(theme::card_muted),
+                        );
+                    }
+                }
 
                 for (i, name, kind, default) in items {
                     let builtin = !ocr && BUILTIN_FREE_TRANSLATORS.iter()
@@ -1805,56 +1859,93 @@ impl SettingsState {
                 body = body.push(h_divider()).push(card_wrap(form_col.into()));
             }
             4 => {
+                let local_is_default = c.default_ocr_id == "local-oar"
+                    || c.ocr_profiles
+                        .iter()
+                        .any(|p| p.id == c.default_ocr_id && p.provider == O::LocalOar);
                 let ocr_badge = if self.local_ocr.ready {
-                    badge(
-                        format!(
-                            "已就绪 · {:.1} MB",
-                            self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0)
-                        ),
-                        theme::badge_success,
-                    )
+                    let size_mb = self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0);
+                    if local_is_default {
+                        badge(format!("已启用 · {size_mb:.1} MB"), theme::badge_success)
+                    } else {
+                        badge(format!("已下载 · {size_mb:.1} MB"), theme::badge_accent)
+                    }
                 } else {
-                    badge("未就绪".into(), theme::badge_warn)
+                    badge("未下载".into(), theme::badge_warn)
                 };
 
                 let mut ocr_meta = column![
-                    text(format!(
-                        "当前模型：{} · 加速：{}",
-                        self.local_ocr.model_tag, self.local_ocr.accelerator
-                    ))
-                    .size(13)
-                    .color(theme::TEXT_SECONDARY),
+                    text("使用本地识别模型可显著加快截图识别速度（通常快于云端识别），且无需联网、支持离线使用。")
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY),
                 ]
                 .spacing(6);
-                if !self.local_ocr.ready {
-                    let mut missing = Vec::new();
-                    if !self.local_ocr.has_det {
-                        missing.push("det.onnx");
-                    }
-                    if !self.local_ocr.has_rec {
-                        missing.push("rec.onnx");
-                    }
-                    if !self.local_ocr.has_dict {
-                        missing.push("dict.txt");
-                    }
-                    if self.local_ocr.dylib_path.is_none() {
-                        missing.push(if cfg!(windows) {
-                            "onnxruntime.dll"
-                        } else {
-                            "libonnxruntime.so"
-                        });
-                    }
+                if self.local_ocr.ready {
                     ocr_meta = ocr_meta.push(
-                        text(format!("缺失文件：{}", missing.join("、")))
+                        text(format!(
+                            "加速方式：{}",
+                            friendly_accelerator_label(&self.local_ocr.accelerator)
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    ocr_meta = ocr_meta.push(
+                        text("支持国内高速镜像一键下载，无需代理（约 90 MB）。")
                             .size(12.5)
-                            .color(theme::WARN),
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+
+                let mut ocr_actions = row![].spacing(8);
+                if !self.local_ocr.ready {
+                    ocr_actions = ocr_actions.push(
+                        button(
+                            text(if self.downloading_ocr {
+                                "下载中…"
+                            } else {
+                                "下载本地识别模型"
+                            })
+                            .size(13),
+                        )
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_primary)
+                        .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
+                    );
+                } else {
+                    if !local_is_default {
+                        ocr_actions = ocr_actions.push(
+                            button(text("设为默认识别").size(13))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_primary)
+                                .on_press(AddLocalOcr),
+                        );
+                    }
+                    ocr_actions = ocr_actions.push(
+                        button(
+                            text(if self.downloading_ocr {
+                                "下载中…"
+                            } else {
+                                "重新下载"
+                            })
+                            .size(13),
+                        )
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
+                    );
+                    ocr_actions = ocr_actions.push(
+                        button(text("清理模型").size(13))
+                            .padding(Padding::from([7, 14]))
+                            .style(theme::btn_danger)
+                            .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
                     );
                 }
 
                 let ocr_card = card_wrap(
                     column![
                         row![
-                            section_title("本地文字识别 (PP-OCRv6)").width(Fill),
+                            section_title("本地极速识别").width(Fill),
                             ocr_badge,
                         ]
                         .align_y(Center),
@@ -1862,31 +1953,7 @@ impl SettingsState {
                             .width(Fill)
                             .padding(12)
                             .style(theme::card_muted),
-                        row![
-                            button(
-                                text(if self.downloading_ocr {
-                                    "下载中…"
-                                } else if self.local_ocr.ready {
-                                    "更新 PP-OCRv6 模型"
-                                } else {
-                                    "下载 PP-OCRv6 模型"
-                                })
-                                .size(13),
-                            )
-                            .padding(Padding::from([7, 14]))
-                            .style(theme::btn_primary)
-                            .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
-                            button(text("添加到识别引擎").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(AddLocalOcr),
-                            button(text("清理模型").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_danger)
-                                .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
-                        ]
-                        .spacing(8)
-                        .wrap(),
+                        ocr_actions.wrap(),
                     ]
                     .spacing(12)
                     .into(),
@@ -2229,6 +2296,7 @@ mod tests {
                 clipboard: None,
                 cfg: Arc::default(),
                 capturing: false,
+                capturing_since: None,
                 #[cfg(windows)]
                 _tray: None,
                 #[cfg(windows)]
@@ -2357,7 +2425,12 @@ mod tests {
 
     #[test]
     fn quick_add_free_providers_and_chinese_labels() {
-        assert_eq!(ocr_provider_label("YoudaoFree"), "有道免费 OCR");
+        assert_eq!(ocr_provider_label("YoudaoFree"), "有道在线识别");
+        assert_eq!(ocr_provider_label("LocalOar"), "本地极速识别");
+        assert_eq!(
+            profile_display_title("local-oar", "LocalOar", true),
+            ("本地极速识别".into(), Some("本地离线 · 识别更快".into()))
+        );
         assert_eq!(translate_provider_label("YoudaoFree"), "有道截图一体化 (免 Key)");
         assert_eq!(translate_provider_label("YoudaoWebFree"), "有道网页翻译 (免 Key)");
         let mut cfg = Arc::new(AppConfig::default());

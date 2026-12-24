@@ -207,21 +207,21 @@ fn build_document_from_ocr(
                     region.line_height,
                     &original,
                 ) {
-                    // Conservative whole-paragraph heading bold: only when DocLayout is
-                    // highly confident (>= 0.80), strictly a single short line (<= 60 chars),
-                    // and does not end with sentence punctuation. Never bold body paragraphs.
+                    // Whole-paragraph heading bold via DocLayout: accept title boxes with
+                    // moderate-to-high confidence (>= 0.55), 1-2 short lines (<= 80 chars),
+                    // and no sentence-ending punctuation.
                     let is_confident_title = matches!(
                         region.layout_kind.as_deref(),
                         Some("doc_title" | "paragraph_title")
-                    ) && region.layout_score.unwrap_or(0.0) >= 0.80;
+                    ) && region.layout_score.unwrap_or(0.0) >= 0.55;
                     let trimmed_src = p.source_text.trim();
                     let ends_punct = trimmed_src
                         .chars()
                         .last()
                         .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
                     if is_confident_title
-                        && p.source_lines.len() == 1
-                        && trimmed_src.chars().count() <= 60
+                        && p.source_lines.len() <= 2
+                        && trimmed_src.chars().count() <= 80
                         && !ends_punct
                     {
                         p.style.is_heading = true;
@@ -249,6 +249,40 @@ fn build_document_from_ocr(
         (paragraphs, integrated)
     };
     let mut paragraphs = paragraphs;
+    // Secondary heading heuristic (works for both local & cloud OCR): when a page
+    // has multiple paragraphs, a standalone short 1-line block whose font size is
+    // clearly larger (>= 1.18x) than the page's median body font size is a heading.
+    if paragraphs.len() >= 2 {
+        let mut body_sizes: Vec<f32> = paragraphs
+            .iter()
+            .filter(|p| p.source_lines.len() >= 2 || p.source_text.chars().count() > 40)
+            .map(|p| p.style.orig_font_size)
+            .collect();
+        if body_sizes.is_empty() {
+            body_sizes = paragraphs.iter().map(|p| p.style.orig_font_size).collect();
+        }
+        body_sizes.sort_by(f32::total_cmp);
+        let median_body = body_sizes[body_sizes.len() / 2];
+        if median_body > 0.0 {
+            for p in &mut paragraphs {
+                if p.style.is_heading || p.style.bold_prefix || p.source_lines.len() != 1 {
+                    continue;
+                }
+                let trimmed = p.source_text.trim();
+                let chars = trimmed.chars().count();
+                let ends_punct = trimmed
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
+                if (2..=60).contains(&chars)
+                    && !ends_punct
+                    && p.style.orig_font_size >= median_body * 1.18
+                {
+                    p.style.is_heading = true;
+                }
+            }
+        }
+    }
     let base = Arc::new(analyze_and_inpaint(&original, &mut paragraphs));
     let mut doc = Document::new(
         TranslationOverlaySession {

@@ -161,7 +161,10 @@ fn has_heading_prefix(text: &str) -> bool {
     if body.starts_with("//") || (prefix.chars().all(|c| c.is_ascii_digit()) && body.chars().next().is_some_and(|c| c.is_ascii_digit())) {
         return false;
     }
-    if prefix.chars().any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ',' | '，' | ';' | '；')) {
+    if prefix.chars().any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ';' | '；')) {
+        return false;
+    }
+    if prefix.chars().filter(|&c| matches!(c, ',' | '，')).count() > 1 {
         return false;
     }
     let first = prefix.chars().next().unwrap();
@@ -615,8 +618,9 @@ fn make_paragraph(id: u32, lines: Vec<OcrLine>, img: &RgbaImage) -> ParagraphBlo
     make_paragraph_with_hint(id, lines, None, img)
 }
 
-/// Conservative check for inline bold heading prefix (e.g. "Instant Itch Relief: Stop...").
-/// Prefers false negatives over false positives so irregular screenshots never get spurious bold.
+/// Balanced check for inline bold heading prefix (e.g. "Instant Itch Relief: Stop...").
+/// Allows both single-line and multi-line label/heading paragraphs while rejecting URLs,
+/// timestamps, and mid-sentence colons in lowercase prose.
 fn has_strong_bold_prefix(text: &str) -> bool {
     if !has_heading_prefix(text) {
         return false;
@@ -631,10 +635,10 @@ fn has_strong_bold_prefix(text: &str) -> bool {
     let b_chars = body.chars().count();
     let has_cjk = prefix.chars().any(is_cjk_char);
     if has_cjk {
-        p_chars <= 12 && b_chars >= 12 && b_chars >= p_chars
+        (2..=16).contains(&p_chars) && b_chars >= 4
     } else {
         let words = prefix.split_whitespace().count();
-        words <= 5 && p_chars <= 36 && b_chars >= 18 && b_chars * 2 >= p_chars * 3
+        (1..=7).contains(&words) && (2..=48).contains(&p_chars) && b_chars >= 8
     }
 }
 
@@ -696,7 +700,7 @@ fn make_paragraph_with_hint(
         .trim_start()
         .trim_start_matches(|c: char| matches!(c, '•' | '·' | '●' | '○' | '▪' | '▸' | '◆' | '■' | '□' | '-' | '*'))
         .trim_start();
-    let bold_prefix = lines.len() >= 2 && has_strong_bold_prefix(source_clean);
+    let bold_prefix = has_strong_bold_prefix(source_clean);
     let mut block = ParagraphBlock {
         id,
         source_bbox: bbox,

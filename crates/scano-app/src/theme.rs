@@ -259,9 +259,10 @@ pub fn uses_custom_window_chrome() -> bool {
     }
 }
 
-/// Whether the current OS needs outer transparent padding for a software drop shadow (Windows 10).
+/// Whether the current OS needs outer transparent padding for a software drop shadow
+/// (Windows 10 and Linux Wayland where frameless CSD windows have no compositor shadow).
 pub fn uses_win10_shadow_pad() -> bool {
-    cfg!(windows) && uses_custom_window_chrome()
+    uses_custom_window_chrome()
 }
 
 /// Soft vertical gradient rising from the bottom edge into transparent ivory paper,
@@ -343,9 +344,9 @@ pub fn window_frame(_: &Theme) -> container::Style {
         },
         shadow: if win10 {
             Shadow {
-                color: rgba(20, 18, 15, 0.22),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 12.0,
+                color: rgba(18, 16, 14, 0.30),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 10.0,
             }
         } else {
             SHADOW_NONE
@@ -356,8 +357,7 @@ pub fn window_frame(_: &Theme) -> container::Style {
 
 /// Wraps a frameless window root with the platform-appropriate chrome shell:
 /// - Win11: flush opaque frame (DWM provides native rounded corners, border & shadow).
-/// - Win10: 12px transparent outer gutter + rounded ivory card with 1px border & soft shadow.
-/// - Linux: 1px inset rounded ivory frame with hairline border.
+/// - Win10 / Linux Wayland: 16px transparent outer gutter + rounded ivory card with 1px border & soft shadow.
 pub fn wrap_window_frame<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     let inner = container(content)
         .width(Fill)
@@ -366,7 +366,7 @@ pub fn wrap_window_frame<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Eleme
         .style(window_frame);
 
     if uses_win10_shadow_pad() {
-        container(inner).width(Fill).height(Fill).padding(12).into()
+        container(inner).width(Fill).height(Fill).padding(16).into()
     } else {
         inner.into()
     }
