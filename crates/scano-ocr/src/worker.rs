@@ -1,4 +1,4 @@
-use crate::{OcrError, OcrLine, OcrOutput, local};
+use crate::{OcrError, OcrLine, OcrOutput, OcrRegionResult, local};
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,6 +13,8 @@ use std::{
 struct WorkerReply {
     ok: bool,
     lines: Vec<OcrLine>,
+    #[serde(default)]
+    regions: Vec<OcrRegionResult>,
     error: Option<String>,
     ep: String,
     elapsed_ms: u64,
@@ -46,7 +48,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
     let mut r = io::BufReader::new(stdin.lock());
     let mut w = io::BufWriter::new(stdout.lock());
 
-    let mut engine: Option<(oar_ocr::oarocr::OAROCR, String)> = None;
+    let mut engine: Option<(local::LoadedLocalOcr, String)> = None;
 
     loop {
         let mut header = [0u8; 12];
@@ -69,6 +71,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
             let reply = WorkerReply {
                 ok: false,
                 lines: Vec::new(),
+                regions: Vec::new(),
                 error: Some("invalid RGB frame size".into()),
                 ep: String::new(),
                 elapsed_ms: 0,
@@ -88,6 +91,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
                     let reply = WorkerReply {
                         ok: false,
                         lines: Vec::new(),
+                        regions: Vec::new(),
                         error: Some(e.to_string()),
                         ep: "none".into(),
                         elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -104,6 +108,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
                 Ok(out) => WorkerReply {
                     ok: true,
                     lines: out.lines,
+                    regions: out.regions,
                     error: None,
                     ep: ep.clone(),
                     elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -111,6 +116,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
                 Err(e) => WorkerReply {
                     ok: false,
                     lines: Vec::new(),
+                    regions: Vec::new(),
                     error: Some(e.to_string()),
                     ep: ep.clone(),
                     elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -119,6 +125,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
             None => WorkerReply {
                 ok: false,
                 lines: Vec::new(),
+                regions: Vec::new(),
                 error: Some("RGB buffer mismatch".into()),
                 ep: ep.clone(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -303,13 +310,15 @@ impl WorkerOcrClient {
                 ));
             }
             eprintln!(
-                "[scano-ocr] worker ep={} elapsed={}ms lines={}",
+                "[scano-ocr] worker ep={} elapsed={}ms lines={} regions={}",
                 reply.ep,
                 reply.elapsed_ms,
-                reply.lines.len()
+                reply.lines.len(),
+                reply.regions.len()
             );
             Ok(OcrOutput {
                 lines: reply.lines,
+                regions: reply.regions,
                 provider_id: "local-oar".into(),
                 ..Default::default()
             })

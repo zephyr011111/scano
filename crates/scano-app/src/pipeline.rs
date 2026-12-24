@@ -217,7 +217,7 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned);
-                if region_tr.is_some() {
+                if region_tr.is_some() || out.provider_id == "local-oar" {
                     if let Some(mut p) = scano_core::layout::paragraph_from_region_with_line_height(
                         region.lines.clone(),
                         region.line_height,

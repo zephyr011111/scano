@@ -1,10 +1,15 @@
-use super::{OcrEngine, OcrError, OcrLine, OcrOutput, RectF};
+use super::{OcrEngine, OcrError, OcrLine, OcrOutput, OcrRegionResult, RectF};
 use async_trait::async_trait;
-use oar_ocr::{oarocr::{OAROCR, OAROCRBuilder}, processors::BoundingBox};
+use oar_ocr::{
+    oarocr::{OAROCR, OAROCRBuilder},
+    predictors::LayoutDetectionPredictor,
+    processors::BoundingBox,
+};
 use std::{fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
 
 const LIB: &str = if cfg!(windows) {"onnxruntime.dll"} else {"libonnxruntime.so"};
 const WEBGPU_LIB: &str = "libonnxruntime_providers_webgpu.so";
+const LAYOUT_MODEL: &str = "layout.onnx";
 const FILES: [&str;4] = ["det.onnx", "rec.onnx", "dict.txt", LIB];
 const VERSION_FILE: &str = "version.txt";
 const PPOCRV6_TAG: &str = "pp-ocrv6-small";
@@ -67,12 +72,13 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
     }
     .to_string();
     let webgpu_bytes = if cfg!(target_os = "linux") { size(&dir.join(WEBGPU_LIB)) } else { 0 };
+    let layout_bytes = size(&dir.join(LAYOUT_MODEL));
     LocalOcrStatus {
         models_dir: dir.into(),
         has_det,
         has_rec,
         has_dict,
-        total_bytes: sizes.iter().sum::<u64>() + webgpu_bytes,
+        total_bytes: sizes.iter().sum::<u64>() + webgpu_bytes + layout_bytes,
         ready,
         dylib_path,
         model_tag,
@@ -144,7 +150,39 @@ pub fn preferred_discrete_vulkan_icd() -> Option<&'static str> {
     }
 }
 
-pub(crate) fn load_with_ep(dir: &Path) -> Result<(OAROCR, String), OcrError> {
+pub(crate) struct LoadedLocalOcr {
+    ocr: OAROCR,
+    layout: Option<LayoutDetectionPredictor>,
+}
+
+fn load_layout_predictor(dir: &Path, threads: usize) -> Option<LayoutDetectionPredictor> {
+    let path = dir.join(LAYOUT_MODEL);
+    if size(&path) == 0 {
+        return None;
+    }
+    let cpu_cfg = oar_ocr::core::config::OrtSessionConfig::new()
+        .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
+        .with_intra_threads(threads)
+        .with_inter_threads(1)
+        .with_parallel_execution(false)
+        .with_memory_pattern(true);
+    match LayoutDetectionPredictor::builder()
+        .model_name("pp_doclayout_m")
+        .with_ort_config(cpu_cfg)
+        .build(&path)
+    {
+        Ok(pred) => {
+            eprintln!("[scano-ocr] loaded PP-DocLayout-M (ep=CPU, parallel with OCR)");
+            Some(pred)
+        }
+        Err(e) => {
+            eprintln!("[scano-ocr] optional PP-DocLayout-M load failed: {e}");
+            None
+        }
+    }
+}
+
+pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> {
     let status = inspect_local_ocr(dir);
     let Some(dylib) = status.dylib_path.filter(|_|status.ready) else {
         return Err(provider(format!("本地 OCR 资源缺失或为空，请下载 det.onnx、rec.onnx、dict.txt 和 {LIB} 到 {}", dir.display())))
@@ -183,8 +221,9 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(OAROCR, String), OcrError> {
 
     if force_cpu {
         let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
+        let layout = load_layout_predictor(dir, physical);
         eprintln!("[scano-ocr] loaded {} (ep=CPU, threads={physical}, batch=8)", status.model_tag);
-        return Ok((ocr, "CPU".into()));
+        return Ok((LoadedLocalOcr { ocr, layout }, "CPU".into()));
     }
 
     // Try GPU acceleration automatically:
@@ -245,27 +284,30 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(OAROCR, String), OcrError> {
     if uses_gpu && let Err(probe_err) = gpu_cfg.verify_execution_providers() {
         eprintln!("[scano-ocr] {ep_label} probe failed ({probe_err}), falling back to CPU");
         let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
-        return Ok((ocr, "CPU".into()));
+        let layout = load_layout_predictor(dir, physical);
+        return Ok((LoadedLocalOcr { ocr, layout }, "CPU".into()));
     }
     let batch = if uses_gpu { 16 } else { 8 };
     match build_with_ort_cfg(dir, gpu_cfg, batch) {
         Ok(ocr) => {
+            let layout = load_layout_predictor(dir, physical);
             eprintln!(
                 "[scano-ocr] loaded {} (ep={ep_label}, threads={physical}, batch={batch})",
                 status.model_tag
             );
-            Ok((ocr, ep_label.into()))
+            Ok((LoadedLocalOcr { ocr, layout }, ep_label.into()))
         }
         Err(gpu_err) if uses_gpu => {
             eprintln!("[scano-ocr] {ep_label} init failed ({gpu_err}), falling back to CPU");
             let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
-            Ok((ocr, "CPU".into()))
+            let layout = load_layout_predictor(dir, physical);
+            Ok((LoadedLocalOcr { ocr, layout }, "CPU".into()))
         }
         Err(e) => Err(e),
     }
 }
 
-fn load(dir: &Path) -> Result<OAROCR, OcrError> {
+fn load(dir: &Path) -> Result<LoadedLocalOcr, OcrError> {
     load_with_ep(dir).map(|(ocr, _)| ocr)
 }
 
@@ -300,7 +342,7 @@ fn rect(b: &BoundingBox) -> RectF {
     RectF {x, y, w: right - x, h: bottom - y}
 }
 
-struct Inner<T = OAROCR> {
+struct Inner<T = LoadedLocalOcr> {
     engine: Option<Arc<T>>, generation: u64
 }
 
@@ -385,13 +427,115 @@ impl LocalOarOcrEngine {
     }
 }
 
-pub(crate) fn predict_rgb_inner(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
-    predict_rgb(ocr, rgb)
+pub(crate) fn predict_rgb_inner(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
+    predict_rgb(loaded, rgb)
 }
 
-fn predict_rgb(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
+fn overlap_ratio(line: RectF, region: RectF) -> f32 {
+    let x0 = line.x.max(region.x);
+    let y0 = line.y.max(region.y);
+    let x1 = line.right().min(region.right());
+    let y1 = line.bottom().min(region.bottom());
+    let inter = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+    let area = (line.w * line.h).max(1.0);
+    inter / area
+}
+
+fn build_layout_regions(
+    lines: &[OcrLine],
+    layout_boxes: &[RectF],
+) -> Vec<OcrRegionResult> {
+    if lines.is_empty() || layout_boxes.is_empty() {
+        return Vec::new();
+    }
+    let mut buckets: Vec<(RectF, Vec<OcrLine>)> = layout_boxes
+        .iter()
+        .copied()
+        .map(|b| (b, Vec::new()))
+        .collect();
+    let mut assigned = 0usize;
+    let mut unassigned = Vec::new();
+    for line in lines {
+        let best = buckets
+            .iter()
+            .enumerate()
+            .map(|(i, (rb, _))| (i, overlap_ratio(line.bbox, *rb)))
+            .filter(|&(_, ratio)| ratio >= 0.45)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((idx, _)) = best {
+            buckets[idx].1.push(line.clone());
+            assigned += 1;
+        } else {
+            unassigned.push(line.clone());
+        }
+    }
+    // Require layout regions to cover at least 70% of detected lines; otherwise fall back
+    // to geometric clustering so screenshots of non-document UI are never fragmented.
+    if assigned * 10 < lines.len() * 7 {
+        return Vec::new();
+    }
+    let mut regions: Vec<OcrRegionResult> = Vec::new();
+    for (bbox, mut rlines) in buckets {
+        if rlines.is_empty() {
+            continue;
+        }
+        rlines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+        let source_text = rlines
+            .iter()
+            .map(|l| l.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        regions.push(OcrRegionResult {
+            bbox,
+            source_text,
+            translated_text: None,
+            lines: rlines,
+            line_height: None,
+        });
+    }
+    for line in unassigned {
+        regions.push(OcrRegionResult {
+            bbox: line.bbox,
+            source_text: line.text.trim().to_string(),
+            translated_text: None,
+            lines: vec![line],
+            line_height: None,
+        });
+    }
+    regions.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    regions
+}
+
+fn predict_rgb(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
     let mut out = OcrOutput {provider_id: "local-oar".into(), ..Default::default()};
-    for page in ocr.predict(&[rgb]).map_err(provider)?{
+    let (ocr_res, layout_boxes) = if let Some(layout_pred) = &loaded.layout {
+        let rgb_for_layout = rgb.clone();
+        std::thread::scope(|s| {
+            let layout_handle = s.spawn(move || {
+                layout_pred.predict(&[rgb_for_layout]).ok().map(|res| {
+                    res.elements
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|el| {
+                            !matches!(
+                                el.element_type.as_str(),
+                                "image" | "figure" | "seal" | "chart"
+                            )
+                        })
+                        .map(|el| rect(&el.bbox))
+                        .collect::<Vec<_>>()
+                })
+            });
+            let ocr_res = loaded.ocr.predict(&[rgb]);
+            let boxes = layout_handle.join().ok().flatten().unwrap_or_default();
+            (ocr_res, boxes)
+        })
+    } else {
+        (loaded.ocr.predict(&[rgb]), Vec::new())
+    };
+    for page in ocr_res.map_err(provider)? {
         for region in page.text_regions {
             let Some(text) = region.text.filter(|s|!s.trim().is_empty()) else {
                 continue
@@ -400,6 +544,9 @@ fn predict_rgb(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError
             let line = OcrLine {bbox, text: text.to_string(), confidence: region.confidence.unwrap_or_default()};
             out.lines.push(line);
         }
+    }
+    if !layout_boxes.is_empty() {
+        out.regions = build_layout_regions(&out.lines, &layout_boxes);
     }
     Ok(out)
 }
@@ -582,12 +729,34 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
             Err(e) => eprintln!("[scano-ocr] optional WebGPU EP fetch failed: {e}"),
         }
     }
+    // Download optional PP-DocLayout-M model (~22 MB) for AI visual paragraph segmentation.
+    match client
+        .get(format!("{MODELS_V6}pp-doclayout-m.onnx"))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+    {
+        Ok(resp) => match resp.bytes().await {
+            Ok(data) => {
+                let dest = dir.to_owned();
+                let res = tokio::task::spawn_blocking(move || {
+                    install(&dest, LAYOUT_MODEL, &data, None)
+                })
+                .await;
+                if let Err(e) = res.map_err(provider).and_then(|r| r.map_err(provider)) {
+                    eprintln!("[scano-ocr] optional PP-DocLayout-M install failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("[scano-ocr] optional PP-DocLayout-M download failed: {e}"),
+        },
+        Err(e) => eprintln!("[scano-ocr] optional PP-DocLayout-M fetch failed: {e}"),
+    }
     let _ = tokio::fs::write(dir.join(VERSION_FILE), PPOCRV6_TAG).await;
     Ok(inspect_local_ocr(dir))
 }
 
 pub fn clear_local_ocr_assets(dir: &Path) -> io::Result<()> {
-    for name in FILES.into_iter().chain([VERSION_FILE, WEBGPU_LIB]) {
+    for name in FILES.into_iter().chain([VERSION_FILE, WEBGPU_LIB, LAYOUT_MODEL]) {
         for path in [dir.join(name), dir.join(format!("{name}.part"))]{
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),

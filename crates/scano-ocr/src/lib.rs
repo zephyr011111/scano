@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use md5::{Digest, Md5};
 use scano_core::{config::OcrProfile, model::{OcrLine, RectF}};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use reqwest::multipart::{Form, Part};
 
@@ -35,7 +35,7 @@ pub enum OcrError {
     #[error("No enabled OCR engine")]
     Unavailable,
 }
-#[derive(Debug,Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrRegionResult {
     pub bbox: RectF,
     pub source_text: String,
