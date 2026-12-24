@@ -236,7 +236,7 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
         let sz = paragraphs[idx].style.orig_font_size;
         if let Some(group) = groups.last_mut() {
             let base_sz = paragraphs[group[0]].style.orig_font_size;
-            if base_sz > 0. && (sz - base_sz) / base_sz <= 0.20 {
+            if base_sz > 0. && (sz - base_sz) / base_sz <= 0.25 {
                 group.push(idx);
                 continue;
             }
@@ -254,15 +254,29 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
             .collect());
         for i in group {
             let individual = paragraphs[i].style.fitted_font_size;
-            let target = preferred.min(individual).max(individual * 0.92);
-            if individual > target {
-                let (buf, line_height, needed, _) = shape(fonts, &paragraphs[i], target);
+            if individual > preferred {
+                let target = preferred.max(individual * 0.92);
+                if individual > target {
+                    let (buf, line_height, needed, _) = shape(fonts, &paragraphs[i], target);
+                    let h = paragraphs[i].source_bbox.h;
+                    paragraphs[i].render_bbox.h = h.max(needed.min(h + extras[i]));
+                    paragraphs[i].style.fitted_font_size = target;
+                    paragraphs[i].style.line_height = line_height;
+                    paragraphs[i].style.is_truncated = needed > paragraphs[i].render_bbox.h;
+                    buffers[i] = Some(buf);
+                }
+            } else if individual < preferred {
+                // DBNet box-height jitter can slightly under-estimate `orig_font_size` on one
+                // peer paragraph; promote it to the peer median `preferred` whenever it fits cleanly.
+                let (buf, line_height, needed, max_w) = shape(fonts, &paragraphs[i], preferred);
                 let h = paragraphs[i].source_bbox.h;
-                paragraphs[i].render_bbox.h = h.max(needed.min(h + extras[i]));
-                paragraphs[i].style.fitted_font_size = target;
-                paragraphs[i].style.line_height = line_height;
-                paragraphs[i].style.is_truncated = needed > paragraphs[i].render_bbox.h;
-                buffers[i] = Some(buf);
+                if max_w <= paragraphs[i].render_bbox.w + 0.5 && needed <= h + extras[i] {
+                    paragraphs[i].render_bbox.h = h.max(needed.min(h + extras[i]));
+                    paragraphs[i].style.fitted_font_size = preferred;
+                    paragraphs[i].style.line_height = line_height;
+                    paragraphs[i].style.is_truncated = false;
+                    buffers[i] = Some(buf);
+                }
             }
         }
     }
