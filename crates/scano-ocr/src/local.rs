@@ -5,6 +5,8 @@ use std::{fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Dur
 
 const LIB: &str = if cfg!(windows) {"onnxruntime.dll"} else {"libonnxruntime.so"};
 const FILES: [&str;4] = ["det.onnx", "rec.onnx", "dict.txt", LIB];
+const VERSION_FILE: &str = "version.txt";
+const PPOCRV6_TAG: &str = "pp-ocrv6-small";
 
 pub fn default_ocr_models_dir() -> PathBuf {
     let home = std::env::home_dir().unwrap_or_default();
@@ -22,6 +24,8 @@ pub struct LocalOcrStatus {
     pub dylib_path: Option<PathBuf>,
     pub total_bytes: u64,
     pub ready: bool,
+    pub model_tag: String,
+    pub accelerator: String,
 }
 
 fn size(path: &Path) -> u64 {
@@ -40,11 +44,65 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
     let sizes = FILES.map(|name|size(&dir.join(name)));
     let [has_det, has_rec, has_dict, local] = sizes.map(|n|n > 0);
     let dylib_path = local.then(||dir.join(LIB)).or_else(system_lib);
-    LocalOcrStatus {models_dir: dir.into(), has_det, has_rec, has_dict, total_bytes: sizes.iter().sum(), ready: has_det && has_rec && has_dict && dylib_path.is_some(), dylib_path}
+    let ready = has_det && has_rec && has_dict && dylib_path.is_some();
+    let model_tag = match fs::read_to_string(dir.join(VERSION_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .as_deref()
+    {
+        Some(PPOCRV6_TAG) => "PP-OCRv6 Small".to_string(),
+        Some(other) if !other.is_empty() => other.to_string(),
+        _ if has_det && has_rec => "PP-OCRv5 (建议重新下载升级至 v6)".to_string(),
+        _ => "未安装".to_string(),
+    };
+    let accelerator = if cfg!(windows) {
+        if local { "DirectML GPU / CPU" } else { "CPU" }
+    } else if has_cuda_provider(dir) {
+        "CUDA GPU / CPU"
+    } else {
+        "CPU"
+    }
+    .to_string();
+    LocalOcrStatus {
+        models_dir: dir.into(),
+        has_det,
+        has_rec,
+        has_dict,
+        total_bytes: sizes.iter().sum(),
+        ready,
+        dylib_path,
+        model_tag,
+        accelerator,
+    }
 }
 
 fn provider(e: impl std::fmt::Display) -> OcrError {
     OcrError::Provider(e.to_string())
+}
+
+fn ppocrv6_det_config() -> oar_ocr::predictors::TextDetectionConfig {
+    oar_ocr::predictors::TextDetectionConfig {
+        score_threshold: 0.3,
+        box_threshold: 0.55,
+        unclip_ratio: 1.5,
+        max_candidates: 3000,
+        limit_side_len: Some(64),
+        limit_type: Some(oar_ocr::processors::LimitType::Min),
+        max_side_len: Some(4000),
+    }
+}
+
+fn build_with_ort_cfg(
+    dir: &Path,
+    ort_cfg: oar_ocr::core::config::OrtSessionConfig,
+    batch_size: usize,
+) -> Result<OAROCR, OcrError> {
+    OAROCRBuilder::new(dir.join(FILES[0]), dir.join(FILES[1]), dir.join(FILES[2]))
+        .ort_session(ort_cfg)
+        .text_detection_config(ppocrv6_det_config())
+        .region_batch_size(batch_size)
+        .build()
+        .map_err(provider)
 }
 
 fn load(dir: &Path) -> Result<OAROCR, OcrError> {
@@ -63,20 +121,41 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
         }
     }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let physical = (logical / 2).clamp(2, 4);
-    let mut ort_cfg = oar_ocr::core::config::OrtSessionConfig::new()
+    let physical = (logical / 2).clamp(2, 6);
+
+    // Try GPU acceleration automatically (DirectML on Windows, CUDA on Linux),
+    // and cleanly fall back to tuned CPU execution if the GPU EP fails to initialize.
+    let mut auto_cfg = oar_ocr::core::config::OrtSessionConfig::auto()
         .with_intra_threads(physical)
-        .with_inter_threads(1)
-        .with_parallel_execution(false)
-        .with_memory_pattern(true);
-    if has_cuda_provider(dir) {
-        ort_cfg.arena_shrinkage = Some(true);
+        .with_inter_threads(1);
+    let uses_gpu = auto_cfg
+        .get_execution_providers()
+        .iter()
+        .any(|p| !matches!(p, oar_ocr::core::config::OrtExecutionProvider::CPU));
+    if uses_gpu && has_cuda_provider(dir) {
+        auto_cfg.arena_shrinkage = Some(true);
     }
-    OAROCRBuilder::new(dir.join(FILES[0]), dir.join(FILES[1]), dir.join(FILES[2]))
-        .ort_session(ort_cfg)
-        .region_batch_size(32)
-        .build()
-        .map_err(provider)
+    let batch = if uses_gpu { 16 } else { 8 };
+    match build_with_ort_cfg(dir, auto_cfg, batch) {
+        Ok(ocr) => {
+            eprintln!(
+                "[scano-ocr] loaded {} (gpu={uses_gpu}, threads={physical}, batch={batch})",
+                status.model_tag
+            );
+            Ok(ocr)
+        }
+        Err(gpu_err) if uses_gpu => {
+            eprintln!("[scano-ocr] GPU init failed ({gpu_err}), falling back to CPU");
+            let cpu_cfg = oar_ocr::core::config::OrtSessionConfig::new()
+                .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
+                .with_intra_threads(physical)
+                .with_inter_threads(1)
+                .with_parallel_execution(false)
+                .with_memory_pattern(true);
+            build_with_ort_cfg(dir, cpu_cfg, 8)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn has_cuda_provider(dir: &Path) -> bool {
@@ -132,6 +211,12 @@ impl LocalOarOcrEngine {
     pub fn is_loaded(&self) -> bool {
         self.inner.lock().is_ok_and(|s|s.engine.is_some())
     }
+    pub fn unload(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.engine = None;
+            state.generation = state.generation.wrapping_add(1);
+        }
+    }
     pub async fn recognize_rgb(&self, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
         let inner = self.inner.clone();
         let dir = self.models_dir.clone();
@@ -153,7 +238,7 @@ impl LocalOarOcrEngine {
 
 fn predict_rgb(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
     let mut out = OcrOutput {provider_id: "local-oar".into(), ..Default::default()};
-    for page in ocr.predict(vec![rgb]).map_err(provider)?{
+    for page in ocr.predict(&[rgb]).map_err(provider)?{
         for region in page.text_regions {
             let Some(text) = region.text.filter(|s|!s.trim().is_empty()) else {
                 continue
@@ -185,19 +270,30 @@ impl OcrEngine for LocalOarOcrEngine {
     }
 }
 
-const MODELS: &str = "https://github.com/GreatV/oar-ocr/releases/download/v0.3.0";
+const MODELS_V6: &str = "https://www.modelscope.cn/models/greatv/oar-ocr/resolve/master";
 const ORT_VERSION: &str = "1.22.0";
+#[cfg(windows)]
+const ORT_DIRECTML_VERSION: &str = "1.22.1";
 
+#[cfg(not(windows))]
 fn runtime_package() -> Result<String, OcrError> {
-    let platform = match(std::env::consts::OS, std::env::consts::ARCH) {
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "linux-x64",
         ("linux", "aarch64") => "linux-aarch64",
-        ("windows", "x86_64") => "win-x64",
-        ("windows", "aarch64") => "win-arm64",
-        ("windows", "x86") => "win-x86",
         _ => return Err(provider("当前平台不支持自动下载 ONNX Runtime")),
     };
     Ok(format!("onnxruntime-{platform}-{ORT_VERSION}"))
+}
+
+#[cfg(windows)]
+fn runtime_package() -> Result<String, OcrError> {
+    let rid = match std::env::consts::ARCH {
+        "x86_64" => "win-x64",
+        "aarch64" => "win-arm64",
+        "x86" => "win-x86",
+        _ => return Err(provider("当前架构不支持自动下载 DirectML ONNX Runtime")),
+    };
+    Ok(format!("runtimes/{rid}/native/{LIB}"))
 }
 
 #[cfg(not(windows))]
@@ -219,26 +315,26 @@ fn extract_runtime(data: &[u8], _package: &str, out: &mut fs::File) -> io::Resul
 }
 
 #[cfg(windows)]
-fn extract_runtime(data: &[u8], package: &str, out: &mut fs::File) -> io::Result<()> {
-    use std::process::{Command, Stdio};
-    use std::io::Write;
-    // Windows ships bsdtar, which also reads ZIP archives.
-    let tar = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(||io::Error::other("missing SystemRoot"))?).join("System32/tar.exe");
-    let mut child = Command::new(tar).args(["-xOf", "-", &format!("{package}/lib/{LIB}")])
-    .stdin(Stdio::piped()).stdout(out.try_clone()?).spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    let written = input.write_all(data);
-    drop(input);
-    if !child.wait()?.success() {
-        return Err(io::Error::other("failed to extract onnxruntime.dll"))
+fn extract_runtime(data: &[u8], target_entry: &str, out: &mut fs::File) -> io::Result<()> {
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(data))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let name = entry.name().replace('\\', "/");
+        if name.eq_ignore_ascii_case(target_entry) || name.ends_with(&format!("/{LIB}")) {
+            io::copy(&mut entry, out)?;
+            return Ok(());
+        }
     }
-    // bsdtar may stop reading once the selected member has been extracted.
-    written.or_else(|e|if e.kind() == io::ErrorKind::BrokenPipe {Ok(())} else {Err(e)})
+    Err(io::Error::new(io::ErrorKind::InvalidData, "missing onnxruntime.dll in archive"))
 }
 
 fn install(dir: &Path, name: &str, data: &[u8], package: Option<&str>) -> io::Result<()> {
     use std::io::Write;
     let part = dir.join(format!("{name}.part"));
+    let _ = fs::remove_file(&part);
     let mut file = fs::File::create_new(&part)?;
     let result = (move|| {
         if let Some(package) = package {
@@ -261,24 +357,36 @@ fn install(dir: &Path, name: &str, data: &[u8], package: Option<&str>) -> io::Re
 
 pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, OcrError> {
     let package = runtime_package()?;
-    let ext = if cfg!(windows) {"zip"} else {"tgz"};
-    let runtime = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{package}.{ext}");
+    #[cfg(windows)]
+    let runtime = format!(
+        "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/{ORT_DIRECTML_VERSION}/microsoft.ml.onnxruntime.directml.{ORT_DIRECTML_VERSION}.nupkg"
+    );
+    #[cfg(not(windows))]
+    let runtime = format!(
+        "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{package}.tgz"
+    );
     tokio::fs::create_dir_all(dir).await.map_err(provider)?;
     let client = crate::apply_proxy(reqwest::Client::builder().timeout(Duration::from_secs(300))).build()?;
     for (name, url) in FILES.into_iter().zip([
-    format!("{MODELS}/pp-ocrv5_mobile_det.onnx"),
-    format!("{MODELS}/pp-ocrv5_mobile_rec.onnx"),
-    format!("{MODELS}/ppocrv5_dict.txt"), runtime]) {
+        format!("{MODELS_V6}/pp-ocrv6_small_det.onnx"),
+        format!("{MODELS_V6}/pp-ocrv6_small_rec.onnx"),
+        format!("{MODELS_V6}/ppocrv6_dict.txt"),
+        runtime,
+    ]) {
         let data = client.get(url).send().await?.error_for_status()?.bytes().await?;
         let dest = dir.to_owned();
-        let archive = (name == LIB).then(||package.clone());
-        tokio::task::spawn_blocking(move||install(&dest, name, &data, archive.as_deref())).await.map_err(provider)?.map_err(provider)?;
+        let archive = (name == LIB).then(|| package.clone());
+        tokio::task::spawn_blocking(move || install(&dest, name, &data, archive.as_deref()))
+            .await
+            .map_err(provider)?
+            .map_err(provider)?;
     }
+    let _ = tokio::fs::write(dir.join(VERSION_FILE), PPOCRV6_TAG).await;
     Ok(inspect_local_ocr(dir))
 }
 
 pub fn clear_local_ocr_assets(dir: &Path) -> io::Result<()> {
-    for name in FILES {
+    for name in FILES.into_iter().chain(std::iter::once(VERSION_FILE)) {
         for path in [dir.join(name), dir.join(format!("{name}.part"))]{
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),

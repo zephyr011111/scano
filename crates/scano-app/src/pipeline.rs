@@ -136,9 +136,8 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
         let mut router = OcrRouter::default();
         let mut profiles = cfg.ocr_profiles.clone();
         profiles.sort_by_key(|p| p.id != cfg.default_ocr_id);
-        let has_local_oar = profiles.iter().any(|p| p.provider == OcrProviderKind::LocalOar);
         for p in profiles {
-            if prefer_local && p.provider == OcrProviderKind::LocalOar {
+            if p.provider == OcrProviderKind::LocalOar {
                 continue;
             }
             let profile = p.clone();
@@ -147,21 +146,27 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                 Err(e) => eprintln!("OCR {}: {e}", p.id),
             }
         }
-        if !prefer_local && !has_local_oar {
-            let ready = tokio::task::spawn_blocking(|| {
-                scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()).ready
-            })
-            .await?;
-            if ready {
-                router.register(
-                    OcrProfile::new("local-oar", OcrProviderKind::LocalOar),
-                    local_ocr_engine(),
-                );
+        match router.recognize(&jpeg, "auto", TARGET).await {
+            Ok(mut out) => {
+                rescale_ocr_output(&mut out, sx, sy);
+                out
             }
+            Err(cloud_err) if !prefer_local => {
+                // Fall back to lossless RGB local OCR directly (never feed compressed JPEG).
+                let ready = tokio::task::spawn_blocking(|| {
+                    scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()).ready
+                })
+                .await?;
+                if ready {
+                    let src_fb = original.clone();
+                    let rgb = tokio::task::spawn_blocking(move || rgba_to_rgb(&src_fb)).await?;
+                    local_ocr_engine().recognize_rgb(rgb).await.map_err(|_| cloud_err)?
+                } else {
+                    return Err(cloud_err.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
-        let mut out = router.recognize(&jpeg, "auto", TARGET).await?;
-        rescale_ocr_output(&mut out, sx, sy);
-        out
     };
     let ocr_ms = ocr_start.elapsed().as_millis();
     let ocr_id = out.provider_id.clone();
@@ -170,8 +175,16 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     out.lines.retain(|l| !l.text.trim().is_empty());
     if out.lines.is_empty() { return Err("未识别到文字".into()) }
     if ocr_only {
-        out.lines.sort_by(|a, b|
-                a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+        // Group lines with >50% vertical overlap as the same row and sort left-to-right.
+        out.lines.sort_by(|a, b| {
+            let overlap_y = (a.bbox.bottom().min(b.bbox.bottom()) - a.bbox.y.max(b.bbox.y)).max(0.0);
+            let min_h = a.bbox.h.min(b.bbox.h).max(1.0);
+            if overlap_y / min_h > 0.5 {
+                a.bbox.x.total_cmp(&b.bbox.x)
+            } else {
+                a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x))
+            }
+        });
         eprintln!("[scano] ocr({ocr_id})={ocr_ms}ms total={}ms", t0.elapsed().as_millis());
         return Ok(Output::Text(out.lines.into_iter().map(|l|
                                     l.text).collect::<Vec<_>>().join("\n")))
@@ -268,6 +281,10 @@ fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
     ENGINE
         .get_or_init(|| Arc::new(scano_ocr::LocalOarOcrEngine::new(scano_ocr::default_ocr_models_dir())))
         .clone()
+}
+
+pub fn unload_local_ocr() {
+    local_ocr_engine().unload();
 }
 
 fn youdao_slot() -> &'static Mutex<Option<Arc<YoudaoFreeOcrClient>>> {

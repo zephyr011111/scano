@@ -752,7 +752,7 @@ impl SettingsState {
             DownloadOcr => {
                 if !self.downloading_ocr {
                     self.downloading_ocr = true;
-                    self.status = "正在下载离线 OCR 模型与 ONNX Runtime…".into();
+                    self.status = "正在下载 PP-OCRv6 模型与 GPU 运行时…".into();
                     let dir = scano_ocr::default_ocr_models_dir();
                     return Ok(Task::perform(
                         async move {
@@ -768,11 +768,12 @@ impl SettingsState {
                 self.downloading_ocr = false;
                 match result {
                     Ok(status) => {
+                        crate::pipeline::unload_local_ocr();
                         self.local_ocr = status;
                         self.local_llm = scano_translate::inspect_local_llm(
                             &scano_translate::default_llm_models_dir(),
                         );
-                        self.status = "离线 OCR 模型下载完成".into();
+                        self.status = "PP-OCRv6 模型已就绪".into();
                     }
                     Err(e) => {
                         self.refresh_offline();
@@ -782,6 +783,7 @@ impl SettingsState {
             }
             ClearOcr => {
                 if !self.downloading_ocr {
+                    crate::pipeline::unload_local_ocr();
                     scano_ocr::clear_local_ocr_assets(&scano_ocr::default_ocr_models_dir())?;
                     self.refresh_offline();
                     self.status = "离线 OCR 模型已清理".into();
@@ -1857,7 +1859,15 @@ impl SettingsState {
                     badge("未就绪".into(), theme::badge_warn)
                 };
 
-                let mut ocr_meta = column![].spacing(6);
+                let mut ocr_meta = column![
+                    text(format!(
+                        "当前模型：{} · 加速：{}",
+                        self.local_ocr.model_tag, self.local_ocr.accelerator
+                    ))
+                    .size(13)
+                    .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(6);
                 if !self.local_ocr.ready {
                     let mut missing = Vec::new();
                     if !self.local_ocr.has_det {
@@ -1878,33 +1888,15 @@ impl SettingsState {
                     }
                     ocr_meta = ocr_meta.push(
                         text(format!("缺失文件：{}", missing.join("、")))
-                            .size(13)
+                            .size(12.5)
                             .color(theme::WARN),
                     );
                 }
-                let dylib = self
-                    .local_ocr
-                    .dylib_path
-                    .as_ref()
-                    .map_or_else(|| "未找到".into(), |p| p.display().to_string());
-                ocr_meta = ocr_meta
-                    .push(
-                        text(format!("ONNX Runtime：{dylib}"))
-                            .size(13)
-                            .font(Font::MONOSPACE)
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .push(
-                        text(format!("OCR 目录：{}", self.local_ocr.models_dir.display()))
-                            .size(13)
-                            .font(Font::MONOSPACE)
-                            .color(theme::TEXT_SECONDARY),
-                    );
 
                 let ocr_card = card_wrap(
                     column![
                         row![
-                            section_title("本地文字识别 (PP-OCR)").width(Fill),
+                            section_title("本地文字识别 (PP-OCRv6)").width(Fill),
                             ocr_badge,
                         ]
                         .align_y(Center),
@@ -1916,19 +1908,21 @@ impl SettingsState {
                             button(
                                 text(if self.downloading_ocr {
                                     "下载中…"
+                                } else if self.local_ocr.ready {
+                                    "更新 PP-OCRv6 模型"
                                 } else {
-                                    "下载离线 OCR 模型"
+                                    "下载 PP-OCRv6 模型"
                                 })
                                 .size(13),
                             )
                             .padding(Padding::from([7, 14]))
                             .style(theme::btn_primary)
                             .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
-                            button(text("添加本地 OCR 源").size(13))
+                            button(text("添加到识别引擎").size(13))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_secondary)
                                 .on_press(AddLocalOcr),
-                            button(text("清理 OCR 模型").size(13))
+                            button(text("清理模型").size(13))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_danger)
                                 .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
