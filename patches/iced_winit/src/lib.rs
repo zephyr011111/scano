@@ -277,10 +277,9 @@ where
             event: winit::event::WindowEvent,
         ) {
             #[cfg(target_os = "windows")]
-            let is_move_or_resize = matches!(
+            let is_resize = matches!(
                 event,
                 winit::event::WindowEvent::Resized(_)
-                    | winit::event::WindowEvent::Moved(_)
             );
 
             self.process_event(
@@ -294,10 +293,13 @@ where
             // TODO: Remove when unnecessary
             // On Windows, we emulate an `AboutToWait` event after every `Resized` event
             // since the event loop does not resume during resize interaction.
+            // Do NOT fire this on `Moved` — window dragging should be a zero-redraw
+            // DWM surface translation instead of forcing a synchronous VSync present
+            // on every pixel of cursor movement.
             // More details: https://github.com/rust-windowing/winit/issues/3272
             #[cfg(target_os = "windows")]
             {
-                if is_move_or_resize {
+                if is_resize {
                     self.process_event(
                         event_loop,
                         Event::EventLoopAwakened(

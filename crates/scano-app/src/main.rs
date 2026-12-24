@@ -141,7 +141,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         App::view,
     )
         .default_font(theme::ui_font())
-        .antialiasing(true)
         .title(|app: &App, id: window::Id| match app.windows.get(&id) {
             Some(WindowKind::Settings(_)) => "Scano Settings".into(),
             Some(WindowKind::Popup(_)) => "Scano Translate".into(),
@@ -160,7 +159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => theme::app_theme(),
         })
-        .subscription(|_| events())
+        .subscription(App::subscription)
         .run()?;
     Ok(())
 }
@@ -523,16 +522,10 @@ fn events() -> Subscription<Msg> {
                             return Some(Msg::WindowFocus(id, false)),
                         Event::Window(window::Event::Resized(size)) =>
                             return Some(Msg::WindowResized(id, size)),
-                        Event::Window(window::Event::Moved(pos)) =>
-                            return Some(Msg::Popup(id, popup::Event::Move(pos))),
                         Event::Window(window::Event::Rescaled(factor)) =>
                             return Some(Msg::Rescaled(id, factor)),
                         Event::Window(window::Event::Closed) =>
                             return Some(Msg::Closed(id)),
-                        Event::Mouse(mouse::Event::CursorMoved { position }) =>
-                            return Some(Msg::SplitCursor(id, position.x)),
-                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) =>
-                            return Some(Msg::SplitRelease(id)),
                         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
                             => RightClose,
                         Event::Mouse(mouse::Event::WheelScrolled { delta }) =>
@@ -548,6 +541,18 @@ fn events() -> Subscription<Msg> {
                     };
                 Some(Msg::Do(id, a))
             })
+}
+
+fn split_drag_events() -> Subscription<Msg> {
+    iced::event::listen_with(|event, _, id| match event {
+        Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Msg::SplitCursor(id, position.x))
+        }
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Some(Msg::SplitRelease(id))
+        }
+        _ => None,
+    })
 }
 
 struct App {
@@ -700,6 +705,18 @@ fn resizable_frame<'a>(id: window::Id, content: Element<'a, Msg>) -> Element<'a,
 }
 
 impl App {
+    fn subscription(&self) -> Subscription<Msg> {
+        let dragging_split = self
+            .windows
+            .values()
+            .any(|w| matches!(w, WindowKind::Popup(p) if p.dragging_split));
+        if dragging_split {
+            Subscription::batch([events(), split_drag_events()])
+        } else {
+            events()
+        }
+    }
+
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
         let p = match self.windows.get(&id) {
             Some(WindowKind::Settings(s)) => {
@@ -1135,7 +1152,12 @@ impl App {
             Msg::WindowFocus(id, focused) => match self.windows.get_mut(&id) {
                 Some(WindowKind::Pane(p)) => p.focused = focused,
                 Some(WindowKind::Popup(_)) if !focused => {
-                    return self.update(Msg::Popup(id, popup::Event::Blur));
+                    let save_pos = window::position(id)
+                        .and_then(move |pos| Task::done(Msg::Popup(id, popup::Event::Move(pos))));
+                    return Task::batch([
+                        save_pos,
+                        self.update(Msg::Popup(id, popup::Event::Blur)),
+                    ]);
                 }
                 _ => {}
             },
