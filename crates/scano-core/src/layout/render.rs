@@ -111,6 +111,18 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
     for (i,c) in text.char_indices() {
         if c=='\n' || (c=='\r' && !text[i+1..].starts_with('\n')) { starts.push(i+1); }
     }
+    // When `keep_top` aligns a bulleted/list paragraph to line 0, cosmic-text's
+    // top half-leading ((line_height - font_size) / 2) pushes line 0 ink below the
+    // preserved left bullet dot. Trim that top half-leading so line 0 centers with "•".
+    let top_trim = if p.style.keep_top {
+        let first_h = p.source_lines.first().map_or(p.style.fitted_font_size, |l| l.bbox.h);
+        ((p.style.line_height - p.style.fitted_font_size) * 0.5)
+            .min(((p.style.line_height - first_h) * 0.5).max(0.))
+            .max(0.)
+    } else {
+        0.
+    };
+    let clip_top = (r.y - top_trim).max(0.);
     for (index,run) in buf.layout_runs().enumerate() {
         let y = r.y+y_offset+run.line_top;
         if y>=r.bottom() { break; }
@@ -122,7 +134,7 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
         };
         if run.line_w>r.w { p.style.is_truncated=true; }
         let Some(&base) = starts.get(run.line_i) else { continue };
-        let baseline = (r.y + y_offset + run.line_y).round();
+        let baseline = (r.y + y_offset + run.line_y - top_trim).round();
         for g in run.glyphs {
             let physical = g.physical((x,baseline),1.);
             let mask = cache.get_image(fonts, physical.cache_key).as_ref()
@@ -131,7 +143,11 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
                 let px = physical.x+dx;
                 let py = physical.y+dy;
                 let mut blend = |a:i32,b:i32,ink:Rgba<u8>| {
-                    if r.contains(a as f32,b as f32) && (a as u32)<img.width() && (b as u32)<img.height() {
+                    let fx = a as f32;
+                    let fy = b as f32;
+                    if fx >= r.x && fx < r.right() && fy >= clip_top && fy < r.bottom()
+                        && (a as u32)<img.width() && (b as u32)<img.height()
+                    {
                         img[(a as u32,b as u32)].blend(&ink);
                     }
                 };
