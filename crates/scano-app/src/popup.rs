@@ -407,10 +407,11 @@ fn source_lang(input: &str) -> &'static str {
 
 async fn fetch_audio(url: &str) -> Option<Vec<u8>> {
     const MAX_BYTES: usize = 2 * 1024 * 1024;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .ok()?;
+    let client = scano_translate::apply_proxy(
+        reqwest::Client::builder().timeout(Duration::from_secs(6)),
+    )
+    .build()
+    .ok()?;
     let mut resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
     if resp.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
         return None;

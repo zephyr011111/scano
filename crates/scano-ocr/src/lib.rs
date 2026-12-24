@@ -154,10 +154,28 @@ pub struct YoudaoFreeOcrClient {
     http: reqwest::Client,
     secret: String,
 }
+pub(crate) fn apply_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let cfg = scano_core::config::runtime_proxy();
+    if !cfg.custom_proxy.is_empty()
+        && let Ok(proxy) = reqwest::Proxy::all(&cfg.custom_proxy)
+    {
+        return builder.no_proxy().proxy(proxy);
+    }
+    if !cfg.use_system_proxy {
+        return builder.no_proxy();
+    }
+    if let Some(url) = scano_core::config::detect_desktop_system_proxy()
+        && let Ok(proxy) = reqwest::Proxy::all(&url)
+    {
+        return builder.proxy(proxy);
+    }
+    builder
+}
+
 impl YoudaoFreeOcrClient {
     pub fn new(secret: String) -> Result<Self, OcrError> {
         Ok(Self {
-                http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
+                http: apply_proxy(reqwest::Client::builder().timeout(Duration::from_secs(30))).build()?,
                 secret,
             })
     }

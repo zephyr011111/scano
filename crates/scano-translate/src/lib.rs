@@ -59,8 +59,26 @@ pub trait Translator: Send + Sync {
     async fn translate(&self, request: &TranslateRequest) -> Response;
 }
 
+pub fn apply_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let cfg = scano_core::config::runtime_proxy();
+    if !cfg.custom_proxy.is_empty()
+        && let Ok(proxy) = reqwest::Proxy::all(&cfg.custom_proxy)
+    {
+        return builder.no_proxy().proxy(proxy);
+    }
+    if !cfg.use_system_proxy {
+        return builder.no_proxy();
+    }
+    if let Some(url) = scano_core::config::detect_desktop_system_proxy()
+        && let Ok(proxy) = reqwest::Proxy::all(&url)
+    {
+        return builder.proxy(proxy);
+    }
+    builder
+}
+
 fn client() -> reqwest::ClientBuilder {
-    Client::builder().timeout(Duration::from_secs(8)).user_agent("Scano/0.1")
+    apply_proxy(Client::builder().timeout(Duration::from_secs(8)).user_agent("Scano/0.1"))
 }
 
 fn response(id: &str, name: &str) -> TranslateResponse {

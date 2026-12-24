@@ -173,10 +173,12 @@ pub struct CambridgeDictClient(Client);
 impl CambridgeDictClient {
     pub fn new() -> Result<Self, TranslateError> {
         Ok(Self(
-            Client::builder()
-                .timeout(Duration::from_secs(7))
-                .user_agent("Mozilla/5.0 (compatible; ScanoDictionary/1.0)")
-                .build()?,
+            crate::apply_proxy(
+                Client::builder()
+                    .timeout(Duration::from_secs(7))
+                    .user_agent("Mozilla/5.0 (compatible; ScanoDictionary/1.0)"),
+            )
+            .build()?,
         ))
     }
 

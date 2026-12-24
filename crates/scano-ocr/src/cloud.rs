@@ -119,7 +119,7 @@ fn tencent(v: Value) -> Output {
 }
 
 fn http() -> Result<Client, OcrError> {
-    Ok(Client::builder().timeout(Duration::from_secs(30)).build()?)
+    Ok(crate::apply_proxy(Client::builder().timeout(Duration::from_secs(30))).build()?)
 }
 pub struct YoudaoCloudOcrClient {
     http: Client,

@@ -159,10 +159,12 @@ impl BilibiliFreeTranslator {
             .filter(|s| !s.is_empty())
             .unwrap_or(BILIBILI_DEFAULT_MODEL)
             .to_owned();
-        let http = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent(CHROME_UA)
-            .build()?;
+        let http = crate::apply_proxy(
+            Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent(CHROME_UA),
+        )
+        .build()?;
         Ok(Self {
             http,
             endpoint: format!("{}/chat/completions", base_url.trim_end_matches('/')),

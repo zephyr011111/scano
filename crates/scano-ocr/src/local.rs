@@ -264,7 +264,7 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
     let ext = if cfg!(windows) {"zip"} else {"tgz"};
     let runtime = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{package}.{ext}");
     tokio::fs::create_dir_all(dir).await.map_err(provider)?;
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build()?;
+    let client = crate::apply_proxy(reqwest::Client::builder().timeout(Duration::from_secs(300))).build()?;
     for (name, url) in FILES.into_iter().zip([
     format!("{MODELS}/pp-ocrv5_mobile_det.onnx"),
     format!("{MODELS}/pp-ocrv5_mobile_rec.onnx"),

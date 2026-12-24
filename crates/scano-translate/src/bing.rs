@@ -110,11 +110,13 @@ const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, lik
 impl BingFreeTranslator {
     pub fn new() -> Result<Self,TranslateError> {
         Ok(Self {
-            http: Client::builder()
-                .timeout(Duration::from_secs(8))
-                .user_agent(UA)
-                .cookie_store(true)
-                .build()?,
+            http: crate::apply_proxy(
+                Client::builder()
+                    .timeout(Duration::from_secs(8))
+                    .user_agent(UA)
+                    .cookie_store(true),
+            )
+            .build()?,
             session: Mutex::new(None),
         })
     }

@@ -571,7 +571,6 @@ fn boot(
     #[allow(unused_variables)] tray_tx: mpsc::UnboundedSender<TrayAction>,
     #[allow(unused_variables)] cmd_tx: mpsc::UnboundedSender<IpcCommand>,
 ) -> (App, Task<Msg>) {
-    std::thread::spawn(pipeline::warmup);
     let mut cfg =
         AppConfig::default_path().and_then(AppConfig::load).unwrap_or_else(|e|
                 {
@@ -607,6 +606,8 @@ fn boot(
             *id = "volcengine".into();
         }
     }
+    scano_core::config::set_runtime_proxy(cfg.general.use_system_proxy, &cfg.general.custom_proxy);
+    std::thread::spawn(pipeline::warmup);
     let commands =
         iced::futures::stream::unfold(rx,
             |rx|
@@ -952,7 +953,18 @@ impl App {
                 }
                 if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
                     let was_rec = s.is_recording_hotkey();
+                    let prev_sys_proxy = self.cfg.general.use_system_proxy;
+                    let prev_custom_proxy = self.cfg.general.custom_proxy.clone();
                     let task = s.update(event,&mut self.cfg,AppConfig::default_path());
+                    if self.cfg.general.use_system_proxy != prev_sys_proxy
+                        || self.cfg.general.custom_proxy != prev_custom_proxy
+                    {
+                        scano_core::config::set_runtime_proxy(
+                            self.cfg.general.use_system_proxy,
+                            &self.cfg.general.custom_proxy,
+                        );
+                        pipeline::reset_http_clients();
+                    }
                     let now_rec = s.is_recording_hotkey();
                     let cleared = std::mem::take(&mut s.cleared);
                     let changed = std::mem::take(&mut s.hotkeys_changed);

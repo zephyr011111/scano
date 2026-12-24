@@ -46,7 +46,7 @@ fn image_frame_style(
         },
         shadow: if focused {
             Shadow {
-                color: theme::rgba(r, g, b, 0.56),
+                color: theme::rgba(r, g, b, 0.52),
                 offset: Vector::new(0.0, 0.0),
                 blur_radius: 12.0,
             }
@@ -254,7 +254,7 @@ impl Pane {
         let sf = self.scale_factor.max(0.5);
         let size = self.scaled();
         let (_, _, left_px, top_px) = self.window_metrics_phys();
-        let shadow_rgb = theme::parse_hex_rgb(shadow_color).unwrap_or((0x3B, 0x82, 0xF6));
+        let shadow_rgb = theme::parse_hex_rgb(shadow_color).unwrap_or((0x1D, 0x4E, 0xD8));
         let radius = corner_radius.min(24) as f32;
         let framed = container(
             self.canvas_with_radius(radius)

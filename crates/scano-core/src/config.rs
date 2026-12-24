@@ -1,5 +1,85 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, env, fs, io, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::{OnceLock, RwLock},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeProxyConfig {
+    pub use_system_proxy: bool,
+    pub custom_proxy: String,
+}
+
+impl Default for RuntimeProxyConfig {
+    fn default() -> Self {
+        Self {
+            use_system_proxy: true,
+            custom_proxy: String::new(),
+        }
+    }
+}
+
+static RUNTIME_PROXY: OnceLock<RwLock<RuntimeProxyConfig>> = OnceLock::new();
+
+pub fn set_runtime_proxy(use_system_proxy: bool, custom_proxy: &str) {
+    let lock = RUNTIME_PROXY.get_or_init(|| RwLock::new(RuntimeProxyConfig::default()));
+    if let Ok(mut guard) = lock.write() {
+        guard.use_system_proxy = use_system_proxy;
+        guard.custom_proxy = custom_proxy.trim().to_string();
+    }
+}
+
+pub fn runtime_proxy() -> RuntimeProxyConfig {
+    RUNTIME_PROXY
+        .get_or_init(|| RwLock::new(RuntimeProxyConfig::default()))
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// On Linux desktop sessions (GNOME), desktop-launched apps often lack shell
+/// `HTTP_PROXY` / `HTTPS_PROXY` env vars even when System Proxy is enabled.
+/// Read GNOME gsettings as a fallback when no proxy env var is present.
+#[cfg(target_os = "linux")]
+pub fn detect_desktop_system_proxy() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        if env::var(key).ok().is_some_and(|v| !v.trim().is_empty()) {
+            return None;
+        }
+    }
+    let gget = |schema: &str, key: &str| -> Option<String> {
+        let out = std::process::Command::new("gsettings")
+            .args(["get", schema, key])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string())
+    };
+    if gget("org.gnome.system.proxy", "mode")?.as_str() != "manual" {
+        return None;
+    }
+    for (schema, scheme) in [
+        ("org.gnome.system.proxy.http", "http"),
+        ("org.gnome.system.proxy.https", "http"),
+        ("org.gnome.system.proxy.socks", "socks5"),
+    ] {
+        let host = gget(schema, "host").unwrap_or_default();
+        let port: u16 = gget(schema, "port").and_then(|p| p.parse().ok()).unwrap_or(0);
+        if !host.is_empty() && port > 0 {
+            return Some(format!("{scheme}://{host}:{port}"));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_desktop_system_proxy() -> Option<String> {
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum OcrProviderKind { YoudaoFree, YoudaoCloud, Baidu, Tencent, LocalOar }
@@ -38,6 +118,8 @@ pub struct GeneralConfig {
     pub font_size: u8,
     pub pin_shadow_color: String,
     pub pin_corner_radius: u8,
+    pub use_system_proxy: bool,
+    pub custom_proxy: String,
     pub popup_size: Option<[f32; 2]>,
     pub settings_size: Option<[f32; 2]>,
     pub ocr_size: Option<[f32; 2]>,
@@ -50,8 +132,10 @@ impl Default for GeneralConfig {
             history_limit: 200,
             language_direction: "auto-zh-en".into(),
             font_size: 18,
-            pin_shadow_color: "#3B82F6".into(),
+            pin_shadow_color: "#1D4ED8".into(),
             pin_corner_radius: 8,
+            use_system_proxy: true,
+            custom_proxy: String::new(),
             popup_size: None,
             settings_size: None,
             ocr_size: None,

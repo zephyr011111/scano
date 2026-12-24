@@ -270,33 +270,69 @@ fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
         .clone()
 }
 
+fn youdao_slot() -> &'static Mutex<Option<Arc<YoudaoFreeOcrClient>>> {
+    static CLIENT: OnceLock<Mutex<Option<Arc<YoudaoFreeOcrClient>>>> = OnceLock::new();
+    CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+fn google_slot() -> &'static Mutex<Option<Arc<GoogleFreeTranslator>>> {
+    static CLIENT: OnceLock<Mutex<Option<Arc<GoogleFreeTranslator>>>> = OnceLock::new();
+    CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+fn bing_slot() -> &'static Mutex<Option<Arc<BingFreeTranslator>>> {
+    static CLIENT: OnceLock<Mutex<Option<Arc<BingFreeTranslator>>>> = OnceLock::new();
+    CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn reset_http_clients() {
+    if let Ok(mut g) = youdao_slot().lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = google_slot().lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = bing_slot().lock() {
+        *g = None;
+    }
+}
+
 fn cached_youdao_ocr() -> Result<Arc<dyn OcrEngine>, Error> {
-    static CLIENT: OnceLock<Arc<YoudaoFreeOcrClient>> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
+    if let Ok(g) = youdao_slot().lock()
+        && let Some(c) = g.as_ref()
+    {
         return Ok(c.clone());
     }
     let c = Arc::new(YoudaoFreeOcrClient::new(IMAGE_TRANSLATE_SECRET.into())?);
-    let _ = CLIENT.set(c.clone());
+    if let Ok(mut g) = youdao_slot().lock() {
+        *g = Some(c.clone());
+    }
     Ok(c)
 }
 
 fn cached_google() -> Result<Arc<dyn Translator>, Error> {
-    static CLIENT: OnceLock<Arc<GoogleFreeTranslator>> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
+    if let Ok(g) = google_slot().lock()
+        && let Some(c) = g.as_ref()
+    {
         return Ok(c.clone());
     }
     let c = Arc::new(GoogleFreeTranslator::new()?);
-    let _ = CLIENT.set(c.clone());
+    if let Ok(mut g) = google_slot().lock() {
+        *g = Some(c.clone());
+    }
     Ok(c)
 }
 
 pub(crate) fn cached_bing_raw() -> Result<Arc<BingFreeTranslator>, Error> {
-    static CLIENT: OnceLock<Arc<BingFreeTranslator>> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
+    if let Ok(g) = bing_slot().lock()
+        && let Some(c) = g.as_ref()
+    {
         return Ok(c.clone());
     }
     let c = Arc::new(BingFreeTranslator::new()?);
-    let _ = CLIENT.set(c.clone());
+    if let Ok(mut g) = bing_slot().lock() {
+        *g = Some(c.clone());
+    }
     Ok(c)
 }
 

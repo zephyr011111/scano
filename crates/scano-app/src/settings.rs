@@ -77,7 +77,12 @@ pub enum Event {
     PinShadowPreset(&'static str),
     PinShadowInput(String),
     SavePinShadow,
-    PinCornerRadius(u8),
+    PinCornerInput(String),
+    SavePinCorner,
+    PinCornerStep(i8),
+    ToggleSystemProxy(bool),
+    CustomProxyInput(String),
+    SaveCustomProxy,
     DragWindow,
     MinimizeWindow,
     MaximizeWindow,
@@ -134,6 +139,8 @@ pub struct SettingsState {
     page: usize,
     limit: String,
     pin_shadow_input: String,
+    pin_corner_input: String,
+    custom_proxy_input: String,
     auto: bool,
     form: Form,
     status: String,
@@ -448,6 +455,8 @@ impl SettingsState {
             page: 0,
             limit: cfg.general.history_limit.to_string(),
             pin_shadow_input: cfg.general.pin_shadow_color.clone(),
+            pin_corner_input: cfg.general.pin_corner_radius.to_string(),
+            custom_proxy_input: cfg.general.custom_proxy.clone(),
             auto: cfg.general.autostart,
             form: Form::default(),
             status: String::new(),
@@ -552,13 +561,54 @@ impl SettingsState {
                 save = true;
                 self.status = format!("贴图焦点阴影已设为 {normalized}");
             }
-            PinCornerRadius(r) => {
-                c.general.pin_corner_radius = r.min(24);
+            PinCornerInput(s) => self.pin_corner_input = s,
+            SavePinCorner => {
+                let raw: u16 = self
+                    .pin_corner_input
+                    .trim()
+                    .trim_end_matches("px")
+                    .trim()
+                    .parse()
+                    .map_err(|_| "请输入 0–24 的整数像素值")?;
+                let clamped = raw.min(24) as u8;
+                c.general.pin_corner_radius = clamped;
+                self.pin_corner_input = clamped.to_string();
                 save = true;
-                self.status = if c.general.pin_corner_radius == 0 {
-                    "贴图圆角已关闭".into()
+                self.status = if clamped == 0 {
+                    "贴图圆角已设为 0px".into()
                 } else {
-                    format!("贴图圆角已设为 {}px", c.general.pin_corner_radius)
+                    format!("贴图圆角已设为 {clamped}px")
+                };
+            }
+            PinCornerStep(delta) => {
+                let next = (c.general.pin_corner_radius as i16 + delta as i16).clamp(0, 24) as u8;
+                c.general.pin_corner_radius = next;
+                self.pin_corner_input = next.to_string();
+                save = true;
+                self.status = format!("贴图圆角已设为 {next}px");
+            }
+            ToggleSystemProxy(on) => {
+                c.general.use_system_proxy = on;
+                save = true;
+                self.status = if on {
+                    "已启用跟随系统代理".into()
+                } else {
+                    "已关闭系统代理（直连网络）".into()
+                };
+            }
+            CustomProxyInput(s) => self.custom_proxy_input = s,
+            SaveCustomProxy => {
+                let trimmed = self.custom_proxy_input.trim().to_string();
+                if !trimmed.is_empty() && reqwest::Proxy::all(&trimmed).is_err() {
+                    return Err("代理地址格式无效，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890".into());
+                }
+                c.general.custom_proxy = trimmed.clone();
+                self.custom_proxy_input = trimmed.clone();
+                save = true;
+                self.status = if trimmed.is_empty() {
+                    "已清除自定义代理".into()
+                } else {
+                    format!("自定义代理已设为 {trimmed}")
                 };
             }
             DragWindow | MinimizeWindow | MaximizeWindow | ShowWindowMenu | CloseWindow => {}
@@ -591,6 +641,8 @@ impl SettingsState {
                                 "导入失败，请检查 TOML 格式和系统密钥环")?;
                 self.limit = c.general.history_limit.to_string();
                 self.pin_shadow_input = c.general.pin_shadow_color.clone();
+                self.pin_corner_input = c.general.pin_corner_radius.to_string();
+                self.custom_proxy_input = c.general.custom_proxy.clone();
                 self.recording_hotkey = None;
                 self.hotkeys_changed = true;
                 save = true
@@ -1103,17 +1155,17 @@ impl SettingsState {
                 );
 
                 let pin_presets: [(&str, &str); 6] = [
-                    ("蓝", "#3B82F6"),
-                    ("青", "#06B6D4"),
-                    ("紫", "#8B5CF6"),
-                    ("橙", "#F97316"),
-                    ("绿", "#22C55E"),
-                    ("灰", "#1F1E1B"),
+                    ("深蓝", "#1D4ED8"),
+                    ("深青", "#0E7490"),
+                    ("深紫", "#6D28D9"),
+                    ("深橙", "#C2410C"),
+                    ("深绿", "#15803D"),
+                    ("墨灰", "#1F1E1B"),
                 ];
                 let active_hex = theme::normalize_hex_rgb(&c.general.pin_shadow_color)
-                    .unwrap_or_else(|| "#3B82F6".into());
+                    .unwrap_or_else(|| "#1D4ED8".into());
                 let swatches = pin_presets.into_iter().fold(row![].spacing(8).align_y(Center), |r, (_name, hex)| {
-                    let (cr, cg, cb) = theme::parse_hex_rgb(hex).unwrap_or((0x3B, 0x82, 0xF6));
+                    let (cr, cg, cb) = theme::parse_hex_rgb(hex).unwrap_or((0x1D, 0x4E, 0xD8));
                     let selected = active_hex.eq_ignore_ascii_case(hex);
                     r.push(
                         button(Space::new().width(18).height(18))
@@ -1128,7 +1180,7 @@ impl SettingsState {
                                         } else if hovered {
                                             theme::SECONDARY
                                         } else {
-                                            theme::rgba(0, 0, 0, 0.14)
+                                            theme::rgba(0, 0, 0, 0.18)
                                         },
                                         width: if selected { 2.2 } else { 1.0 },
                                         radius: 9.0.into(),
@@ -1153,7 +1205,7 @@ impl SettingsState {
                             .spacing(2)
                             .width(Fill),
                             swatches,
-                            text_input("#3B82F6", &self.pin_shadow_input)
+                            text_input("#1D4ED8", &self.pin_shadow_input)
                                 .style(theme::input)
                                 .padding(Padding::from([5, 8]))
                                 .on_input(PinShadowInput)
@@ -1169,33 +1221,64 @@ impl SettingsState {
                         row![
                             column![
                                 text("贴图圆角").size(14).color(theme::TEXT_PRIMARY),
-                                text("调整贴图窗口与阴影的圆角弧度")
+                                text("范围 0–24 px，同时应用于贴图画面与外框阴影")
                                     .size(12)
                                     .color(theme::TEXT_MUTED),
                             ]
                             .spacing(2)
                             .width(Fill),
-                            [
-                                ("无", 0u8),
-                                ("小", 4u8),
-                                ("中", 8u8),
-                                ("大", 12u8),
-                                ("超大", 16u8),
+                            button(text("-").size(14))
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::btn_secondary)
+                                .on_press(PinCornerStep(-2)),
+                            text_input("8", &self.pin_corner_input)
+                                .style(theme::input)
+                                .padding(Padding::from([5, 8]))
+                                .on_input(PinCornerInput)
+                                .width(56),
+                            text("px").size(13).color(theme::TEXT_MUTED),
+                            button(text("+").size(14))
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::btn_secondary)
+                                .on_press(PinCornerStep(2)),
+                            button(text("应用").size(12.5))
+                                .padding(Padding::from([6, 12]))
+                                .style(theme::btn_secondary)
+                                .on_press(SavePinCorner),
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
+                    ]
+                    .spacing(12)
+                    .into(),
+                );
+
+                let network_card = card_wrap(
+                    column![
+                        text("网络代理").size(15).color(theme::TEXT_PRIMARY),
+                        checkbox(c.general.use_system_proxy)
+                            .label("跟随系统代理（Google 等海外源需要代理时请保持开启）")
+                            .style(theme::checkbox)
+                            .on_toggle(ToggleSystemProxy),
+                        h_divider(),
+                        row![
+                            column![
+                                text("自定义代理（可选）").size(14).color(theme::TEXT_PRIMARY),
+                                text("留空则按上方系统代理开关；填写后优先走指定地址（支持 http / socks5）")
+                                    .size(12)
+                                    .color(theme::TEXT_MUTED),
                             ]
-                            .into_iter()
-                            .fold(row![].spacing(6), |r, (lbl, radius)| {
-                                let active = c.general.pin_corner_radius == radius;
-                                r.push(
-                                    button(text(lbl).size(12.5))
-                                        .padding(Padding::from([6, 12]))
-                                        .style(if active {
-                                            theme::btn_primary
-                                        } else {
-                                            theme::btn_secondary
-                                        })
-                                        .on_press(PinCornerRadius(radius)),
-                                )
-                            }),
+                            .spacing(2)
+                            .width(Fill),
+                            text_input("http://127.0.0.1:7890", &self.custom_proxy_input)
+                                .style(theme::input)
+                                .padding(Padding::from([6, 10]))
+                                .on_input(CustomProxyInput)
+                                .width(200),
+                            button(text("应用").size(13))
+                                .padding(Padding::from([6, 12]))
+                                .style(theme::btn_secondary)
+                                .on_press(SaveCustomProxy),
                         ]
                         .spacing(8)
                         .align_y(Center),
@@ -1257,7 +1340,7 @@ impl SettingsState {
                     .into(),
                 );
 
-                body = body.push(behavior_card).push(pin_card).push(backup_card);
+                body = body.push(behavior_card).push(network_card).push(pin_card).push(backup_card);
             }
             1 => {
                 let mut rows = column![
