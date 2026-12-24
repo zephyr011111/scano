@@ -302,6 +302,59 @@ fn hanging_bullet_included_in_first_line_box_merges_with_body() {
 }
 
 #[test]
+fn real_dbnet_height_jitter_at_uniform_pitch_stays_five_paragraphs() {
+    let img = RgbaImage::from_pixel(520, 725, Rgba([255; 4]));
+    let row = |x: f32, y: f32, w: f32, h: f32, text: &str| OcrLine {
+        bbox: RectF { x, y, w, h },
+        text: text.into(),
+        confidence: 1.,
+    };
+    // Exact DBNet boxes (14px..21px height jitter on the same CSS font size, pitch=24px)
+    let lines = vec![
+        row(12., 1., 451., 19., "• Instant Itch Relief: Stop the urge to scratch immediately."),
+        row(31., 25., 410., 19., "This soothing ointment is formulated to calm burning"),
+        row(30., 49., 442., 20., "sensations and intense itching caused by jock itch, thrush,"),
+        row(30., 74., 359., 17., "or sweat rash. It provides a cooling effect upon"),
+        row(30., 99., 407., 17., "application, helping you get through the day or sleep"),
+        row(30., 123., 291., 16., "through the night without discomfort"),
+        row(12., 151., 411., 17., "• Defends Against Bacteria: Maintain proper intimate"),
+        row(30., 175., 429., 17., "hygiene with our targeted cream. It acts as an antiseptic"),
+        row(30., 199., 427., 13., "barrier to fight harmful bacteria and fungi that thrive in"),
+        row(30., 223., 442., 18., "warm, damp areas like the groin. Regular use helps create"),
+        row(29., 247., 422., 17., "a healthy skin environment and prevents recurring skin"),
+        row(29., 270., 81., 19., "infections"),
+        row(13., 300., 416., 17., "• Gentle on Sensitive Areas: Your private parts require"),
+        row(31., 325., 436., 17., "delicate care. Unlike harsh generic creams, our formula is"),
+        row(31., 348., 388., 17., "pH-balanced and specifically designed for the thin,"),
+        row(31., 373., 428., 15., "sensitive skin of the intimate zone. It is suitable for both"),
+        row(31., 397., 434., 17., "men and women, reducing redness and soreness without"),
+        row(30., 422., 218., 17., "causing stinging or irritation"),
+        row(13., 448., 462., 19., "• Non-Greasy & Fast Absorbing: This lightweight skin cream"),
+        row(30., 475., 398., 17., "absorbs rapidly into the skin, leaving no oily residue"),
+        row(30., 498., 420., 18., "behind. You can apply it and get dressed straight away,"),
+        row(29., 521., 422., 20., "feeling fresh, dry, and comfortable, whether you are at"),
+        row(30., 546., 129., 19., "work or the gym"),
+        row(11., 573., 419., 21., "• Double Value Pack (2x20g): You will receive two 20g"),
+        row(30., 599., 434., 17., "tubes, ensuring you always have relief at hand. Keep one"),
+        row(30., 624., 433., 17., "in your bathroom cabinet for daily routine and the other"),
+        row(30., 647., 417., 17., "in your gym bag or travel kit. This practical set ensures"),
+        row(31., 673., 389., 14., "consistent treatment to fully clear up irritation and"),
+        row(31., 695., 212., 17., "protect your skin long-term"),
+    ];
+    let blocks = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks[0].source_lines.len(), 6);
+    assert_eq!(blocks[1].source_lines.len(), 6);
+    assert_eq!(blocks[2].source_lines.len(), 6);
+    assert_eq!(blocks[3].source_lines.len(), 5);
+    assert_eq!(blocks[4].source_lines.len(), 6);
+    // All 5 paragraphs should have nearly identical orig_font_size anchored to pitch=24px.
+    let min_fs = blocks.iter().map(|b| b.style.orig_font_size).fold(f32::INFINITY, f32::min);
+    let max_fs = blocks.iter().map(|b| b.style.orig_font_size).fold(0.0_f32, f32::max);
+    assert!((max_fs - min_fs) < 0.8, "font sizes drifted: min={min_fs} max={max_fs}");
+}
+
+#[test]
 fn region_pitch_ignores_fragments_and_large_gaps() {
     let img = white();
     let lines = vec![line(10., 98., 100., "far"), line(10., 32., 100., "second"),

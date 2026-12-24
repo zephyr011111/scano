@@ -333,7 +333,7 @@ fn estimate_column_model(lines: &[LogicalLine]) -> ColumnModel {
     let (pitch, s_eff, has_pitch_model) = if pitches.len() >= 3 {
         let med = median_value(pitches.clone());
         let mad = median_value(pitches.iter().map(|&p| (p - med).abs()).collect());
-        (med, (1.4826 * mad).max(0.08 * median_h), true)
+        (med, (1.4826 * mad).max(0.14 * median_h), true)
     } else if !pitches.is_empty() {
         let med = median_value(pitches);
         (med, 0.12 * median_h, false)
@@ -360,7 +360,16 @@ fn candidate(group: &[LogicalLine], next: &LogicalLine, col: &ColumnModel, img: 
     let gap = b.y - a.bottom();
     let common = overlap(a, b);
     // Hard geometric boundaries
-    if (a.h - b.h).abs() > 0.28 * a.h.min(b.h) || !(-0.15 * h..=0.85 * h).contains(&gap) || common <= 0. {
+    // DBNet ink-tight boxes on the SAME CSS font size can vary by 30-45% (e.g. 14px vs 20px
+    // depending on ascenders/descenders). When `next` sits at the exact column line pitch,
+    // allow up to 45% ink-box height jitter; otherwise keep the strict 28% heading/body guard.
+    let pitch = b.center_y() - a.center_y();
+    let at_col_pitch = col.has_pitch_model && (pitch - col.pitch).abs() <= col.pitch * 0.16;
+    let max_h_ratio = if at_col_pitch { 0.45 } else { 0.28 };
+    if (a.h - b.h).abs() > max_h_ratio * a.h.min(b.h)
+        || !(-0.15 * h..=0.85 * h).contains(&gap)
+        || common <= 0.
+    {
         return None;
     }
     let dx = a.x - b.x;
@@ -399,7 +408,6 @@ fn candidate(group: &[LogicalLine], next: &LogicalLine, col: &ColumnModel, img: 
     // Independent soft-evidence boundary scoring (positive => break, negative => continue)
     let a_end = classify_text_end(&last.line.text);
     let b_cont = starts_continuation(&next.line.text);
-    let pitch = b.center_y() - a.center_y();
     let max_w = group.iter().map(|l| l.line.bbox.w).fold(0.0_f32, f32::max);
 
     let mut score = 0.0_f32;
@@ -605,7 +613,15 @@ fn make_paragraph_with_hint(
     let keep_top = LIST.is_match(&first.text)
         || first.bbox.x - bbox.x > 0.45 * median_h
         || has_left_bullet(img, first.bbox, median_h);
-    let orig_font_size = median_h * 0.68;
+    // DBNet ink-tight boxes (e.g. h=17px on 24px CSS line-height) are ~25% shorter than
+    // cloud OCR's CSS lineheight, making local translations look smaller and jittery.
+    // On normal prose spacing (1.28x..=1.55x), anchor `orig_font_size` to `source_line_pitch`.
+    let effective_h = if source_line_pitch > median_h * 1.15 && source_line_pitch <= median_h * 1.55 {
+        median_h.max(source_line_pitch * 0.82)
+    } else {
+        median_h
+    };
+    let orig_font_size = effective_h * 0.68;
     let align = detect_alignment(&lines, median_h);
     let mut block = ParagraphBlock {
         id,
