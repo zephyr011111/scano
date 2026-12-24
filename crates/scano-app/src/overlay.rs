@@ -584,34 +584,39 @@ impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
         // vector overlays into dedicated renderer layers.
         if let Some(sheet) = &self.0.sheet {
             let is_orig = sheet.original();
-            let (handle, filter) = if self.0.screen.is_some() {
-                (
-                    if is_orig { &sheet.original } else { &sheet.rendered },
-                    FilterMethod::Nearest,
-                )
-            } else if let Some((orig, _, _, cached)) = &sheet.scaled_cache
-                && *orig == is_orig
-                && self.0.zoom < 0.999
-            {
-                let exact = (self.0.scale_factor - self.0.scale_factor.round()).abs() < 0.001;
-                (
-                    cached,
-                    if exact { FilterMethod::Nearest } else { FilterMethod::Linear },
-                )
-            } else {
-                let raw = if is_orig { &sheet.original } else { &sheet.rendered };
-                let one_to_one = (self.0.zoom - 1.0).abs() < 0.001
-                    && (self.0.scale_factor - self.0.scale_factor.round()).abs() < 0.001;
-                (
-                    raw,
-                    if one_to_one { FilterMethod::Nearest } else { FilterMethod::Linear },
-                )
-            };
             let dst = Rectangle {
                 x: bounds.x + r.x,
                 y: bounds.y + r.y,
                 width: r.width,
                 height: r.height,
+            };
+            let sf = self.0.scale_factor.max(0.5);
+            let dst_w_px = ((dst.x + dst.width) * sf).round() - (dst.x * sf).round();
+            let dst_h_px = ((dst.y + dst.height) * sf).round() - (dst.y * sf).round();
+            let (handle, tex_w, tex_h) = if self.0.screen.is_some() {
+                (
+                    if is_orig { &sheet.original } else { &sheet.rendered },
+                    sheet.doc.session.image_width,
+                    sheet.doc.session.image_height,
+                )
+            } else if let Some((orig, cw, ch, cached)) = &sheet.scaled_cache
+                && *orig == is_orig
+                && self.0.zoom < 0.999
+            {
+                (cached, *cw, *ch)
+            } else {
+                (
+                    if is_orig { &sheet.original } else { &sheet.rendered },
+                    sheet.doc.session.image_width,
+                    sheet.doc.session.image_height,
+                )
+            };
+            let filter = if self.0.screen.is_some()
+                || ((dst_w_px - tex_w as f32).abs() < 0.5 && (dst_h_px - tex_h as f32).abs() < 0.5)
+            {
+                FilterMethod::Nearest
+            } else {
+                FilterMethod::Linear
             };
             renderer.with_layer(bounds, |renderer| {
                 renderer.draw_image(

@@ -100,7 +100,7 @@ fn candidate(group: &[OcrLine], b: RectF, img: &RgbaImage) -> Option<f32> {
     let max_w = group.iter().map(|l| l.bbox.w).fold(0.0_f32, f32::max);
     let dx = a.x-b.x;
     let dr = a.right()-b.right();
-    let indent = group.len()==1 && (1.2*h..=2.8*h).contains(&dx);
+    let indent = group.len()==1 && dx > 0.45*h && dx <= 2.8*h;
     if (group.len() >= 2 && a.w < 0.82*max_w) || (!indent && a.w < 0.72*b.w) {
         return None;
     }
@@ -191,23 +191,7 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         groups.push(vec![line]);
     }
     groups.into_iter().enumerate().map(|(id, lines)| {
-        let bbox = lines.iter().map(|l| l.bbox).reduce(|a,b| {
-            let x = a.x.min(b.x);
-            let y = a.y.min(b.y);
-            RectF { x,y,w:a.right().max(b.right())-x,h:a.bottom().max(b.bottom())-y }
-        }).unwrap();
-        let mut heights: Vec<_> = lines.iter().map(|l| l.bbox.h).collect();
-        heights.sort_by(f32::total_cmp);
-        let n = heights.len();
-        let median_h = (heights[n/2]+heights[(n-1)/2])*0.5;
-        let orig_font_size = median_h * 0.68;
-        let align = detect_alignment(&lines, median_h);
-        ParagraphBlock {
-            id:id as u32, source_bbox:bbox, render_bbox:bbox,
-            source_text:lines.iter().map(|l| l.text.trim()).collect::<Vec<_>>().join(" "),
-            source_lines:lines, translated_text:String::new(), glyph_hitboxes:vec![],
-            style:ParagraphStyle { align, orig_font_size, ..Default::default() },
-        }
+        make_paragraph(id as u32, lines, img)
     }).collect()
 }
 
@@ -227,6 +211,18 @@ pub fn paragraph_from_region(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Option
         return None;
     }
     lines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    Some(make_paragraph(0, lines, img))
+}
+
+fn median_value(mut values: Vec<f32>) -> f32 {
+    let n = values.len();
+    if n == 0 { return 0.; }
+    values.sort_by(f32::total_cmp);
+    (values[n / 2] + values[(n - 1) / 2]) * 0.5
+}
+
+// Both entry points supply nonempty lines in reading order.
+fn make_paragraph(id: u32, lines: Vec<OcrLine>, img: &RgbaImage) -> ParagraphBlock {
     let bbox = lines
         .iter()
         .map(|l| l.bbox)
@@ -239,15 +235,20 @@ pub fn paragraph_from_region(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Option
                 w: a.right().max(b.right()) - x,
                 h: a.bottom().max(b.bottom()) - y,
             }
-        })?;
-    let mut heights: Vec<_> = lines.iter().map(|l| l.bbox.h).collect();
-    heights.sort_by(f32::total_cmp);
-    let n = heights.len();
-    let median_h = (heights[n / 2] + heights[(n - 1) / 2]) * 0.5;
+        }).unwrap();
+    let median_h = median_value(lines.iter().map(|l| l.bbox.h).collect());
+    let source_line_pitch = median_value(lines.windows(2)
+        .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
+        .filter(|&d| d > 0.45 * median_h && d <= 2.5 * median_h)
+        .collect());
+    let first = &lines[0];
+    let keep_top = LIST.is_match(&first.text)
+        || first.bbox.x - bbox.x > 0.45 * median_h
+        || has_left_bullet(img, first.bbox, median_h);
     let orig_font_size = median_h * 0.68;
     let align = detect_alignment(&lines, median_h);
-    Some(ParagraphBlock {
-        id: 0,
+    let mut block = ParagraphBlock {
+        id,
         source_bbox: bbox,
         render_bbox: bbox,
         source_text: lines
@@ -261,9 +262,35 @@ pub fn paragraph_from_region(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Option
         style: ParagraphStyle {
             align,
             orig_font_size,
+            source_line_pitch,
+            keep_top,
             ..Default::default()
         },
-    })
+    };
+    // OCR sometimes includes a hanging bullet in the first box but omits
+    // it from the transcript. Check the gutter relative to the body text.
+    if let Some(x) = hanging_indent(&block) {
+        let first = block.source_lines[0].bbox;
+        if has_left_bullet(img, RectF { x, ..first }, first.h) {
+            block.style.keep_top = true;
+            block.style.align = TextAlign::Left;
+        }
+    }
+    block
+}
+
+fn hanging_indent(p: &ParagraphBlock) -> Option<f32> {
+    let (first, rest) = p.source_lines.split_first()?;
+    let x = rest.iter().map(|l| l.bbox.x).reduce(f32::min)?;
+    let indent = (x - first.bbox.x) / first.bbox.h;
+    ((0.45..=1.8).contains(&indent) && x < first.bbox.right()).then_some(x)
+}
+
+// Reserve the same gutter during inpainting, wrapping and hit testing.
+// If the translation supplies its own marker, erase and redraw it once.
+fn preserved_gutter(p: &ParagraphBlock) -> Option<f32> {
+    if !p.style.keep_top || LIST.is_match(&p.translated_text) { return None; }
+    hanging_indent(p)
 }
 
 pub fn paragraphs_from_regions(
@@ -286,12 +313,7 @@ pub fn paragraphs_from_regions(
 pub fn render_session(original: Arc<RgbaImage>, mut paragraphs: Vec<ParagraphBlock>,
     fonts: &mut FontSystem, cache: &mut SwashCache) -> TranslationOverlaySession {
     // Preserve the original pixels when a translation provider returns no text.
-    let mut base = (*original).clone();
-    for p in &mut paragraphs {
-        if !p.translated_text.trim().is_empty() {
-            paint::paint_block(&original, &mut base, p);
-        }
-    }
+    let base = paint::paint_blocks(&original, &mut paragraphs, true);
     let rendered = layout_and_rasterize(&base,&mut paragraphs,fonts,cache);
     TranslationOverlaySession {
         image_width:original.width(), image_height:original.height(), dpi_scale:1.,

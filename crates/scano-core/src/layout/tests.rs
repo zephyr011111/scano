@@ -159,11 +159,11 @@ fn short_translation_enlarges_and_stays_inside_block() {
         assert!(b.x >= r.x && b.y >= r.y && b.right() <= r.right() && b.bottom() <= r.bottom());
     }
     let top = p.glyph_hitboxes.first().unwrap().rect.y;
-    assert!((top - r.y).abs() < 0.01);
+    assert!((top - r.y - 12.).abs() < 0.01);
 }
 
 #[test]
-fn five_bullet_list_items_stay_separate_left_aligned_and_normalized() {
+fn five_bullet_list_items_stay_separate_left_aligned_and_top_aligned() {
     let mut img = RgbaImage::from_pixel(480, 420, Rgba([255; 4]));
     let mut lines = Vec::new();
     let starts = [
@@ -205,9 +205,9 @@ fn five_bullet_list_items_stay_separate_left_aligned_and_normalized() {
     }
 
     layout_and_rasterize(&img, &mut blocks, &mut FontSystem::new(), &mut SwashCache::new());
-    let first_size = blocks[0].style.fitted_font_size;
     for p in &blocks {
-        assert!((p.style.fitted_font_size - first_size).abs() < 0.01);
+        assert!(p.style.keep_top);
+        assert_eq!(p.glyph_hitboxes[0].rect.y, p.source_bbox.y);
     }
 }
 
@@ -223,4 +223,155 @@ fn two_full_lines_and_short_tail_stays_left_aligned() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].source_lines.len(), 3);
     assert_eq!(blocks[0].style.align, TextAlign::Left);
+}
+
+#[test]
+fn region_pitch_ignores_fragments_and_large_gaps() {
+    let img = white();
+    let lines = vec![line(10., 98., 100., "far"), line(10., 32., 100., "second"),
+        line(90., 6., 60., "fragment"), line(10., 4., 70., "first")];
+    let p = paragraph_from_region(lines, &img).unwrap();
+    assert_eq!(p.style.source_line_pitch, 26.);
+    for n in 1..=2 {
+        let p = paragraph_from_region(p.source_lines[..n].to_vec(), &img).unwrap();
+        assert_eq!(p.style.source_line_pitch, 0.);
+    }
+}
+
+#[test]
+fn wide_pitch_follows_source_then_tightens_before_shrinking() {
+    let img = white();
+    let mut ps = cluster_lines_to_paragraphs(
+        (0..3).map(|i| line(10., 8. + 32. * i as f32, 280., "source")).collect(), &img);
+    assert_eq!(ps.len(), 1);
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    for (text, height) in [("A\nB", 32.), ("A\nB\nC", 28.), ("A\nB\nC\nD", 21.)] {
+        ps[0].translated_text = text.into();
+        layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+        let p = &ps[0];
+        assert_eq!(p.style.source_line_pitch, 32.);
+        assert_eq!(p.style.line_height, height);
+        assert_eq!(p.style.fitted_font_size, p.style.orig_font_size * 1.38);
+        assert!(!p.style.is_truncated);
+        assert_eq!(p.glyph_hitboxes[1].rect.y - p.glyph_hitboxes[0].rect.y, height);
+    }
+}
+
+#[test]
+fn long_peer_cannot_shrink_short_translation_by_more_than_eight_percent() {
+    let img = white();
+    let mut ps = cluster_lines_to_paragraphs(vec![line(10., 5., 220., "a"),
+        line(10., 30., 220., "b"), line(10., 75., 80., "c")], &img);
+    assert_eq!(ps.len(), 2);
+    ps[0].translated_text = "A\nB".into();
+    ps[1].translated_text = "very long ".repeat(100);
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps[..1], &mut fonts, &mut cache);
+    let individual = ps[0].style.fitted_font_size;
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    assert_eq!(ps[1].style.fitted_font_size, 11.);
+    assert_eq!(ps[0].style.fitted_font_size, individual * 0.92);
+    assert_eq!(ps[0].style.line_height, 22.5);
+    assert!(!ps[0].style.is_truncated);
+    let mut third = ps[0].clone();
+    third.translated_text = "C".into();
+    ps.push(third);
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    assert_eq!(ps[0].style.fitted_font_size, individual);
+}
+
+#[test]
+fn moderate_contrast_preserves_color() {
+    let fg = [90, 115, 150, 255];
+    let bg = [255; 4];
+    assert!((4.5..6.).contains(&contrast_ratio(fg, bg)));
+    let adjusted = ensure_wcag_contrast(fg, bg);
+    assert!(contrast_ratio(adjusted, bg) >= 6.);
+    assert!(0 < adjusted[0] && adjusted[0] < adjusted[1] && adjusted[1] < adjusted[2]);
+}
+
+#[test]
+fn hanging_bullet_inside_ocr_box_is_preserved_or_redrawn_once() {
+    let mut img = white();
+    let ink = Rgba([0, 0, 0, 255]);
+    for y in 17..23 {
+        for x in 14..20 { img[(x, y)] = ink; }
+    }
+    for x in 35..100 { img[(x, 19)] = ink; }
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    for (source, translation, redraw) in [
+        ("• source", "translation", false),
+        ("source", "translation", false),
+        ("• source", "• translation", true),
+    ] {
+        let mut ps = cluster_lines_to_paragraphs(vec![line(10., 10., 200., source),
+            line(30., 35., 180., "tail")], &img);
+        assert_eq!(ps.len(), 1);
+        ps[0].translated_text = translation.into();
+        let session = render_session(Arc::new(img.clone()), ps, &mut fonts, &mut cache);
+        let p = &session.paragraphs[0];
+        assert_eq!(session.inpainted_image[(16, 19)], if redraw { Rgba([255; 4]) } else { ink });
+        assert_eq!(session.inpainted_image[(60, 19)], Rgba([255; 4]));
+        assert_eq!(p.render_bbox.x, if redraw { 10. } else { 30. });
+        assert_eq!(p.glyph_hitboxes[0].rect.y, 10.);
+        assert_eq!(p.glyph_hitboxes.len(), translation.chars().count());
+    }
+}
+
+#[test]
+fn leading_icon_is_untouched_on_texture_or_inside_another_block() {
+    for textured in [false, true] {
+        let mut img = RgbaImage::from_fn(200, 80, |x, y| {
+            let c = if textured && (x + y) % 2 == 0 { 128 } else { 255 };
+            Rgba([c, c, c, 255])
+        });
+        for x in 23..39 {
+            for y in 12..28 { img[(x, y)] = Rgba([255, 120, 0, 255]); }
+        }
+        let mut ps = cluster_lines_to_paragraphs(vec![line(42., 10., 130., "head"),
+            line(20., 35., 100., "tail")], &img);
+        assert_eq!(ps.len(), 1);
+        ps[0].translated_text = "text".into();
+        if !textured {
+            ps.push(paragraph_from_region(vec![line(22., 10., 18., "other")], &img).unwrap());
+        }
+        let base = paint::paint_blocks(&img, &mut ps, true);
+        assert_eq!(base[(30, 20)], img[(30, 20)]);
+    }
+}
+
+#[test]
+fn fractional_baselines_round_without_drift_and_clip_at_bottom() {
+    let img = white();
+    let mut ps = cluster_lines_to_paragraphs(
+        (0..4).map(|i| line(10., 5.25 + 24.5 * i as f32, 230., "source")).collect(), &img);
+    assert_eq!(ps.len(), 1);
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    ps[0].translated_text = "A\nA\nA".into();
+    let out = layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    let p = &ps[0];
+    assert_eq!(p.style.line_height, 24.5);
+    let tops: Vec<_> = p.glyph_hitboxes.iter().map(|hit| {
+        let r = hit.rect;
+        (r.y.ceil() as u32..r.bottom().ceil() as u32)
+            .find(|&y| (10..240).any(|x| out[(x, y)] != img[(x, y)])).unwrap()
+    }).collect();
+    assert_eq!(tops.len(), 3);
+    assert!((24..=25).contains(&(tops[1] - tops[0])));
+    assert_eq!(tops[2] - tops[0], 49);
+
+    ps[0].translated_text = "g\n".repeat(20);
+    let out = layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    let p = &ps[0];
+    assert!(p.style.is_truncated);
+    assert!(p.glyph_hitboxes.iter().all(|hit| hit.rect.bottom() <= p.render_bbox.bottom()));
+    for (x, y, pixel) in out.enumerate_pixels() {
+        if !p.render_bbox.contains(x as f32, y as f32) {
+            assert_eq!(*pixel, img[(x, y)]);
+        }
+    }
 }

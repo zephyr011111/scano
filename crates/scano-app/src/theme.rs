@@ -48,7 +48,8 @@ pub const BORDER_STRONG: Color = rgb(0xD6, 0xD0, 0xC4);
 
 // ── Typography Ink Steps ────────────────────────────────────────────────────
 pub const INK: Color = rgb(0x1F, 0x1E, 0x1B); // Warm near-black, never #000000
-pub const REPLY: Color = rgb(0x6B, 0x67, 0x5F); // Translated text / replies
+pub const TRANSLATION_TEXT: Color = rgb(0x38, 0x36, 0x32); // High-contrast translation body
+pub const REPLY: Color = rgb(0x6B, 0x67, 0x5F); // Secondary replies & muted text
 pub const SECONDARY: Color = rgb(0x8A, 0x86, 0x7E); // Captions, meta, inactive filters
 pub const TERTIARY: Color = rgb(0xB3, 0xAE, 0xA5); // Counts, placeholders
 pub const GLYPH: Color = rgb(0x76, 0x72, 0x6A); // Bare top-bar line icons

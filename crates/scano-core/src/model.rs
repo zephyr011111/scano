@@ -12,6 +12,7 @@ pub struct RectF {
 
 impl RectF {
     pub fn right(self) -> f32 { self.x + self.w }
+    pub fn center_y(&self) -> f32 { self.y + self.h * 0.5 }
     pub fn bottom(self) -> f32 { self.y + self.h }
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
@@ -74,6 +75,10 @@ pub struct SourceLineSpan {
 pub struct ParagraphStyle {
     pub align: TextAlign,
     pub orig_font_size: f32,
+    #[serde(default)]
+    pub source_line_pitch: f32,
+    #[serde(default)]
+    pub keep_top: bool,
     pub fitted_font_size: f32,
     pub line_height: f32,
     pub fg_color: [u8; 4],

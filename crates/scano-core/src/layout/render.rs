@@ -1,18 +1,41 @@
 use super::*;
-use cosmic_text::{Attrs, Buffer, Color, Metrics, Shaping, Wrap};
+use cosmic_text::{Attrs, Buffer, Color, Metrics, Shaping, SwashContent, Wrap};
 use image::{Pixel, Rgba};
 use unicode_segmentation::UnicodeSegmentation;
 
+static MASK_ALPHA: LazyLock<[u8; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| ((i as f32 / 255.).powf(0.90) * 255.).round() as u8)
+});
+
 fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,f32) {
     let ratio = (size/p.style.orig_font_size-0.62)/0.13;
-    let height = size*(1.1+0.1*ratio.clamp(0.,1.));
+    let pitch = p.style.source_line_pitch;
+    let follow_pitch = p.source_lines.len() > 1 && pitch > 0.;
+    let mut height = if follow_pitch {
+        pitch.clamp(size * 1.18, size * 1.85)
+    } else {
+        size * (1.1 + 0.1 * ratio.clamp(0., 1.))
+    };
     let mut buf = Buffer::new(fonts,Metrics::new(size,height));
-    buf.set_size(fonts,Some(p.source_bbox.w),None);
+    buf.set_size(fonts,Some(p.render_bbox.w),None);
     buf.set_wrap(fonts,Wrap::WordOrGlyph);
     buf.set_text(fonts,&p.translated_text,Attrs::new(),Shaping::Advanced);
     buf.shape_until_scroll(fonts,false);
+    if follow_pitch {
+        // At a fixed width and font size, line spacing does not affect wrapping.
+        // Solve directly for the largest spacing that fits all runs.
+        let rows = buf.layout_runs().count().max(1);
+        let available = p.source_bbox.h / rows as f32;
+        if available < height {
+            height = available.max(size * 1.10);
+            buf.set_metrics(fonts, Metrics::new(size, height));
+            buf.shape_until_scroll(fonts, false);
+        }
+    }
     let needed = buf.layout_runs().map(|run| run.line_top+run.line_height).fold(0.,f32::max);
     let max_line_w = buf.layout_runs().map(|run| run.line_w).fold(0.,f32::max);
+    // Fractional run heights can accumulate a few ulps at the lower edge.
+    let needed = if (needed - p.source_bbox.h).abs() < 0.001 { p.source_bbox.h } else { needed };
     (buf,height,needed,max_line_w)
 }
 
@@ -22,12 +45,14 @@ fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> Buffer {
             .min(p.style.orig_font_size * 1.45)
             .max(p.style.orig_font_size)
     } else {
-        (p.style.orig_font_size * 1.30).min(p.source_bbox.h / 1.15)
+        let pitch = p.style.source_line_pitch;
+        let pitch_cap = if pitch > 0. { pitch * 0.88 } else { p.source_bbox.h / 1.15 };
+        (p.style.orig_font_size * 1.38).min(pitch_cap)
     }
-    .min(p.source_bbox.w.max(p.style.orig_font_size));
+    .min(p.render_bbox.w.max(p.style.orig_font_size));
     let mut low = high.min(11_f32.max(p.style.orig_font_size*0.62));
     let h = p.source_bbox.h;
-    let fits = |needed_h:f32, max_line_w:f32| needed_h <= h && max_line_w <= p.source_bbox.w + 1.;
+    let fits = |needed_h:f32, max_line_w:f32| needed_h <= h && max_line_w <= p.render_bbox.w + 1.;
     let mut best = shape(fonts,p,high);
     if fits(best.2,best.3) {
         low=high;
@@ -56,8 +81,14 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
     fonts:&mut FontSystem,cache:&mut SwashCache) {
     let r = p.render_bbox;
     let content_h = buf.layout_runs().map(|run| run.line_top+run.line_height).fold(0.,f32::max);
-    let y_offset = if p.source_lines.len() >= 2 {
+    let y_offset = if p.style.keep_top {
         0.
+    } else if p.source_lines.len() >= 2 {
+        if buf.layout_runs().count() < p.source_lines.len() {
+            ((r.h - content_h).max(0.) * 0.30).min(p.style.source_line_pitch * 0.5)
+        } else {
+            0.
+        }
     } else {
         (r.h - content_h).max(0.) * 0.5
     };
@@ -80,8 +111,11 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
         };
         if run.line_w>r.w { p.style.is_truncated=true; }
         let Some(&base) = starts.get(run.line_i) else { continue };
+        let baseline = (r.y + y_offset + run.line_y).round();
         for g in run.glyphs {
-            let physical = g.physical((x,r.y+y_offset+run.line_y),1.);
+            let physical = g.physical((x,baseline),1.);
+            let mask = cache.get_image(fonts, physical.cache_key).as_ref()
+                .is_some_and(|image| matches!(image.content, SwashContent::Mask));
             cache.with_pixels(fonts,physical.cache_key,color,|dx,dy,c| {
                 let px = physical.x+dx;
                 let py = physical.y+dy;
@@ -94,7 +128,9 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
                     let shade = if contrast_ratio(p.style.fg_color,[255;4])>4.5 {255} else {0};
                     blend(px+1,py+1,Rgba([shade,shade,shade,c.a()/3]));
                 }
-                blend(px,py,Rgba(c.as_rgba()));
+                let mut rgba = c.as_rgba();
+                if mask { rgba[3] = MASK_ALPHA[rgba[3] as usize]; }
+                blend(px,py,Rgba(rgba));
             });
             let Some(cluster) = text.get(base+g.start..base+g.end) else { continue };
             let count = cluster.graphemes(true).count();
@@ -136,6 +172,10 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
     for p in paragraphs.iter_mut() {
         let r=p.source_bbox;
         p.render_bbox=r;
+        if let Some(x) = preserved_gutter(p) {
+            p.render_bbox.x = x;
+            p.render_bbox.w = r.right() - x;
+        }
         p.glyph_hitboxes.clear();
         if p.translated_text.is_empty() || p.style.orig_font_size<=0. {
             buffers.push(None);
@@ -181,12 +221,14 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
         if group.len() <= 1 {
             continue;
         }
-        let target = group
+        let preferred = median_value(group
             .iter()
             .map(|&i| paragraphs[i].style.fitted_font_size)
-            .fold(f32::INFINITY, f32::min);
+            .collect());
         for i in group {
-            if paragraphs[i].style.fitted_font_size > target + 0.01 {
+            let individual = paragraphs[i].style.fitted_font_size;
+            let target = preferred.min(individual).max(individual * 0.92);
+            if individual > target {
                 let (buf, line_height, needed, _) = shape(fonts, &paragraphs[i], target);
                 let h = paragraphs[i].source_bbox.h;
                 paragraphs[i].render_bbox.h = h.max(needed.min(h + extras[i]));

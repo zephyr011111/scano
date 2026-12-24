@@ -1397,7 +1397,7 @@ impl PopupState {
                                 text(ready_text.clone().unwrap_or_default())
                                     .size(body_sz)
                                     .line_height(1.52)
-                                    .color(theme::REPLY),
+                                    .color(theme::TRANSLATION_TEXT),
                             );
                         }
                     }
@@ -1518,13 +1518,13 @@ impl PopupState {
                                 let line = if pos.is_empty() {
                                     row![text(meaning.clone())
                                         .size(sub_sz)
-                                        .color(theme::REPLY)]
+                                        .color(theme::TRANSLATION_TEXT)]
                                 } else {
                                     row![
                                         text(pos.clone()).size(12.5).color(theme::SECONDARY),
                                         text(meaning.clone())
                                             .size(sub_sz)
-                                            .color(theme::REPLY),
+                                            .color(theme::TRANSLATION_TEXT),
                                     ]
                                     .spacing(6)
                                     .align_y(Alignment::End)
@@ -1537,7 +1537,7 @@ impl PopupState {
                                         text(a.clone())
                                             .size(sub_sz)
                                             .line_height(1.45)
-                                            .color(theme::REPLY),
+                                            .color(theme::TRANSLATION_TEXT),
                                         text(b.clone())
                                             .size((sub_sz - 1.5).max(13.0))
                                             .line_height(1.45)

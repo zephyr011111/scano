@@ -104,32 +104,46 @@ fn resize_window(id: window::Id, next: Size) -> Task<Msg> {
 }
 
 impl Pane {
-    fn scaled(&self) -> Size {
-        let sf = self.scale_factor.max(0.5);
-        Size::new(
-            (self.size.width * self.zoom / sf).round().max(1.),
-            (self.size.height * self.zoom / sf).round().max(1.),
+    fn scaled_phys(&self) -> (f32, f32) {
+        (
+            (self.size.width * self.zoom).round().max(1.),
+            (self.size.height * self.zoom).round().max(1.),
         )
     }
 
-    fn frame_width(&self) -> f32 {
-        self.scaled().width + BORDER_W
+    fn scaled(&self) -> Size {
+        let sf = self.scale_factor.max(0.5);
+        let (w_px, h_px) = self.scaled_phys();
+        Size::new(w_px / sf, h_px / sf)
     }
 
     fn show_bar_slot(&self) -> bool {
         true
     }
 
-    fn window_size(&self) -> Size {
-        let s = self.scaled();
-        let fw = (s.width + BORDER_W).ceil();
-        let fh = (s.height + BORDER_W).ceil();
-        let pad_x = SHADOW_PAD * 2.0;
-        if self.show_bar_slot() {
-            Size::new((fw + pad_x).max(MIN_BAR_W + pad_x), fh + SHADOW_PAD + BAR_SLOT)
+    /// Computes exact physical-pixel window dimensions and integer physical `(left, top)`
+    /// origin for the screenshot frame so fractional DPIs (125%/150%/175%) stay strictly 1:1.
+    fn window_metrics_phys(&self) -> (f32, f32, f32, f32) {
+        let sf = self.scale_factor.max(0.5);
+        let (img_w_px, img_h_px) = self.scaled_phys();
+        let pad_px = (SHADOW_PAD * sf).round();
+        let min_bar_px = (MIN_BAR_W * sf).ceil();
+        let bar_slot_px = (BAR_SLOT * sf).ceil();
+        let win_w_px = (img_w_px + pad_px * 2.0).max(min_bar_px + pad_px * 2.0);
+        let win_h_px = if self.show_bar_slot() {
+            img_h_px + pad_px + bar_slot_px
         } else {
-            Size::new(fw + pad_x, fh + pad_x)
-        }
+            img_h_px + pad_px * 2.0
+        };
+        let left_px = ((win_w_px - img_w_px) * 0.5).floor();
+        let top_px = pad_px;
+        (win_w_px, win_h_px, left_px, top_px)
+    }
+
+    fn window_size(&self) -> Size {
+        let sf = self.scale_factor.max(0.5);
+        let (win_w_px, win_h_px, _, _) = self.window_metrics_phys();
+        Size::new(win_w_px / sf, win_h_px / sf)
     }
 
     pub fn set_hovered(&mut self, hovered: bool) -> Task<Msg> {
@@ -167,9 +181,8 @@ impl Pane {
         let mut pinned = Self::empty_pinned(region, sheet, index, ocr, scale_factor);
         let [x, y, _, _] = region;
         let sf = pinned.scale_factor.max(0.5);
-        let win = pinned.window_size();
-        let frame_w = pinned.frame_width();
-        let center_offset_x = ((win.width - frame_w) * 0.5).max(0.0);
+        let (win_w_px, win_h_px, left_px, top_px) = pinned.window_metrics_phys();
+        let win = Size::new(win_w_px / sf, win_h_px / sf);
         let (id, open) = window::open(window::Settings {
             #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific {
@@ -184,8 +197,8 @@ impl Pane {
             min_size: Some(win),
             max_size: Some(win),
             position: window::Position::Specific(Point::new(
-                (((origin_phys.0 + x as i32) as f32 / sf) - center_offset_x).round(),
-                (((origin_phys.1 + y as i32) as f32 / sf) - SHADOW_PAD).round(),
+                ((origin_phys.0 + x as i32) as f32 - left_px) / sf,
+                ((origin_phys.1 + y as i32) as f32 - top_px) / sf,
             )),
             ..Default::default()
         });
@@ -225,13 +238,20 @@ impl Pane {
     /// - When hovered, a compact dark vector-icon capsule appears *below* the image
     ///   so it never covers a single translated word.
     pub fn pin_view(&self) -> Element<'_, Msg> {
+        let sf = self.scale_factor.max(0.5);
         let size = self.scaled();
-        let frame_w = self.frame_width();
+        let (_, _, left_px, top_px) = self.window_metrics_phys();
         let framed = container(self.canvas().width(size.width).height(size.height))
-            .width(frame_w)
+            .width(size.width + BORDER_W)
             .height(size.height + BORDER_W)
             .padding(0)
             .style(image_frame_style(self.hovered));
+        let framed_row = container(framed).width(Fill).padding(Padding {
+            top: top_px / sf,
+            right: 0.0,
+            bottom: 0.0,
+            left: left_px / sf,
+        });
 
         let bar_slot: Element<'_, Msg> = if self.hovered {
             let is_original = self.sheet.as_ref().is_some_and(Sheet::original);
@@ -301,19 +321,10 @@ impl Pane {
         };
 
         let content = container(
-            column![framed, bar_slot]
-                .width(Fill)
-                .align_x(Center),
+            column![framed_row, bar_slot].width(Fill),
         )
         .width(Fill)
-        .height(Fill)
-        .padding(Padding {
-            top: SHADOW_PAD,
-            right: SHADOW_PAD,
-            bottom: 0.0,
-            left: SHADOW_PAD,
-        })
-        .align_x(Center);
+        .height(Fill);
 
         mouse_area(content)
             .on_enter(Msg::Do(self.id, Hover(true)))
@@ -365,6 +376,22 @@ mod tests {
         pane.zoom = 0.4;
         assert_eq!(pane.scaled(), Size::new(100., 80.));
         assert_eq!(pane.window_size(), Size::new(MIN_BAR_W + pad_x, 80. + slot));
+
+        // Fractional DPI (125% / 150% / 175%) with odd source dimensions must keep exact
+        // integer physical pixel origin and 1:1 physical image size.
+        let odd_img = Arc::new(RgbaImage::new(501, 333));
+        for sf in [1.25_f32, 1.5_f32, 1.75_f32] {
+            let mut p = Pane::new(window::Id::unique(), odd_img.clone(), false, 0);
+            p.screen = None;
+            let _ = p.set_scale_factor(sf);
+            let s = p.scaled();
+            let (win_w_px, _win_h_px, left_px, top_px) = p.window_metrics_phys();
+            assert!((s.width * sf - 501.0).abs() < 0.001);
+            assert!((s.height * sf - 333.0).abs() < 0.001);
+            assert_eq!(left_px.fract(), 0.0);
+            assert_eq!(top_px.fract(), 0.0);
+            assert!(left_px + 501.0 <= win_w_px);
+        }
     }
 
     #[test]

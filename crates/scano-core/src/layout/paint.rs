@@ -35,9 +35,22 @@ pub fn contrast_ratio(a: Color,b: Color) -> f32 {
 
 pub fn ensure_wcag_contrast(mut fg: Color,bg: Color) -> Color {
     fg[3] = 255;
-    if contrast_ratio(fg,bg)>=4.5 { return fg; }
-    let black = [0,0,0,255];
-    if contrast_ratio(black,bg)>contrast_ratio([255;4],bg) { black } else { [255;4] }
+    let ratio = contrast_ratio(fg, bg);
+    if ratio >= 6. { return fg; }
+    let black = [0, 0, 0, 255];
+    let white = [255; 4];
+    let best = if contrast_ratio(black, bg) > contrast_ratio(white, bg) { black } else { white };
+    if ratio < 4.5 { return best; }
+
+    // Move along the same hue toward the endpoint on this side of the background.
+    let end = if luminance(fg) < luminance(bg) { black } else { white };
+    let goal = contrast_ratio(end, bg).min(6.);
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..10 {
+        let mid = (lo + hi) * 0.5;
+        if contrast_ratio(mix(fg, end, mid), bg) >= goal { hi = mid; } else { lo = mid; }
+    }
+    mix(fg, end, hi)
 }
 
 fn distance(a: Color,b: Color) -> u32 {
@@ -65,11 +78,12 @@ fn mix(a:Color,b:Color,t:f32) -> Color {
     from_fn(|i| ((1.-t)*a[i] as f32+t*b[i] as f32).round() as u8)
 }
 
-fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,Color,bool) {
+fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine], guard_left:bool) -> (Color,Color,bool,bool) {
     let (w,h) = img.dimensions();
     let (x0,y0) = (r.x as u32,r.y as u32);
     let (x1,y1) = ((r.right().ceil() as u32).min(w),(r.bottom().ceil() as u32).min(h));
-    if x0>=x1 || y0>=y1 { return ([0;4],[255;4],false); }
+    if x0>=x1 || y0>=y1 { return ([0;4],[255;4],false,false); }
+    let limit = if guard_left { x0 } else { 0 };
     let left = x0.saturating_sub(1);
     let top = y0.saturating_sub(1);
     let right = (x1+1).min(w);
@@ -131,7 +145,7 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,
     if solid {
         let pad = (r.h * 0.07).round().clamp(1., 3.) as u32;
         let descent = (r.h * 0.14).round().clamp(2., 5.) as u32;
-        let left = x0.saturating_sub(pad);
+        let left = x0.saturating_sub(pad).max(limit);
         let right = x1.saturating_add(pad).min(w);
         let mut ceiling = 0;
         let mut floor = h;
@@ -153,7 +167,7 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,
             let d = distance(c,bg);
             d > 9*18*18 && distance(c,fg) < d
         };
-        let start = left.saturating_sub(3);
+        let start = left.saturating_sub(3).max(limit);
         let end = right.saturating_add(3).min(w);
         for y in top.saturating_sub(3).max(ceiling)..bottom.saturating_add(3).min(floor) {
             let outside = y < top || y >= bottom;
@@ -173,7 +187,7 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,
         let mut mask = vec![false; ((right-left)*(bottom-top)) as usize];
         for (_,_,x,y,_) in pixels {
             for j in y.saturating_sub(1)..=(y+1).min(h-1) {
-                for i in x.saturating_sub(1)..=(x+1).min(w-1) {
+                for i in x.saturating_sub(1).max(limit)..=(x+1).min(w-1) {
                     mask[((j-top)*(right-left)+i-left) as usize]=true;
                 }
             }
@@ -191,7 +205,7 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,
                 let mut sum = [0u32;4];
                 let mut n = 0;
                 for j in y.saturating_sub(1)..=(y+1).min(h-1) {
-                    for i in x.saturating_sub(1)..=(x+1).min(w-1) {
+                    for i in x.saturating_sub(1).max(limit)..=(x+1).min(w-1) {
                         for (s,v) in sum.iter_mut().zip(out[(i,j)].0) { *s+=v as u32; }
                         n+=1;
                     }
@@ -203,7 +217,7 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,
         let (l,t) = (left.saturating_sub(1),top.saturating_sub(1));
         let (end_x,end_y) = (right.min(w-1),bottom.min(h-1));
         for y in top..bottom {
-            for x in left..right {
+            for x in left.max(limit)..right {
                 out[(x,y)] = Rgba({
                     let u = (x-l) as f32/(end_x-l).max(1) as f32;
                     let v = (y-t) as f32/(end_y-t).max(1) as f32;
@@ -213,28 +227,116 @@ fn erase(img:&RgbaImage,out:&mut RgbaImage,r:RectF, lines:&[OcrLine]) -> (Color,
             }
         }
     }
-    (fg,bg,complex)
+    (fg,bg,complex,solid)
+}
+
+// Inspect the original pixels, before text padding can split a component.
+// A one-pixel halo detects connections across any side of the search window.
+fn erase_icon(img: &RgbaImage, out: &mut RgbaImage, area: RectF, bg: Color, line_h: f32) {
+    let x0 = area.x.ceil() as u32;
+    let x1 = (area.right() as u32).min(img.width());
+    let y0 = area.y.floor() as u32;
+    let y1 = (area.bottom().ceil() as u32).min(img.height());
+    if x0 >= x1 || y0 >= y1 { return; }
+    let width = (x1 - x0) as usize;
+    let mut seen = vec![false; width * (y1 - y0) as usize];
+    let index = |x: u32, y: u32| (y - y0) as usize * width + (x - x0) as usize;
+    let ink = |x, y| distance(img[(x, y)].0, bg) > 9 * 12 * 12;
+    let mut component = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if seen[index(x, y)] || !ink(x, y) { continue; }
+            component.clear();
+            component.push((x, y));
+            seen[index(x, y)] = true;
+            let (mut left, mut right, mut bottom) = (x, x, y);
+            let mut isolated = true;
+            let mut cursor = 0;
+            while cursor < component.len() {
+                let (i, j) = component[cursor];
+                cursor += 1;
+                left = left.min(i);
+                right = right.max(i);
+                bottom = bottom.max(j);
+                for ny in j.saturating_sub(1)..=(j + 1).min(img.height() - 1) {
+                    for nx in i.saturating_sub(1)..=(i + 1).min(img.width() - 1) {
+                        if !ink(nx, ny) { continue; }
+                        if !(x0..x1).contains(&nx) || !(y0..y1).contains(&ny) {
+                            isolated = false;
+                        } else if !seen[index(nx, ny)] {
+                            seen[index(nx, ny)] = true;
+                            component.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            let w = (right - left + 1) as f32;
+            let h = (bottom - y + 1) as f32;
+            if isolated && (0.45 * line_h..=1.3 * line_h).contains(&h)
+                && (0.4 * line_h..=1.5 * line_h).contains(&w)
+                && (0.5..=1.8).contains(&(w / h))
+                && component.len() as f32 >= 0.12 * w * h
+            {
+                for &point in &component { out[point] = Rgba(bg); }
+            }
+        }
+    }
+}
+
+fn icon_area(lines: &[OcrLine]) -> Option<RectF> {
+    let (first, rest) = lines.split_first()?;
+    let r = first.bbox;
+    let x = rest.iter().map(|line| line.bbox.x).reduce(f32::min)?;
+    let w = r.x - x;
+    if w <= 0.45 * r.h || w > 2.4 * r.h { return None; }
+    let top = (r.h * 0.07).round().clamp(1., 3.);
+    let bottom = (r.h * 0.14).round().clamp(2., 5.);
+    Some(RectF { x, y: r.y - top, w, h: r.h + top + bottom })
+}
+
+fn intersects(a: RectF, b: RectF) -> bool {
+    overlap(a, b) > 0. && a.bottom() > b.y && b.bottom() > a.y
 }
 
 pub fn analyze_and_inpaint(img:&RgbaImage, paragraphs:&mut [ParagraphBlock]) -> RgbaImage {
-    let mut out = img.clone();
-    for p in paragraphs {
-        paint_block(img, &mut out, p);
-    }
-    out
+    paint_blocks(img, paragraphs, false)
 }
 
-pub(super) fn paint_block(img: &RgbaImage, out: &mut RgbaImage, p: &mut ParagraphBlock) {
-    let (mut foreground,mut background) = (vec![],vec![]);
-    p.style.needs_stroke=false;
-    for line in &p.source_lines {
-        let (fg,bg,complex) = erase(img,out,line.bbox,&p.source_lines);
-        foreground.push(fg);
-        background.push(bg);
-        p.style.needs_stroke |= complex;
+pub(super) fn paint_blocks(img: &RgbaImage, paragraphs: &mut [ParagraphBlock], translated_only: bool) -> RgbaImage {
+    let mut out = img.clone();
+    let boxes: Vec<_> = paragraphs.iter().map(|p| p.source_bbox).collect();
+    for (i, p) in paragraphs.iter_mut().enumerate() {
+        if translated_only && p.translated_text.trim().is_empty() { continue; }
+        let area = icon_area(&p.source_lines);
+        let (mut foreground, mut background) = (vec![], vec![]);
+        p.style.needs_stroke = false;
+        for (j, line) in p.source_lines.iter().enumerate() {
+            let guard_left = j == 0 && (area.is_some() || p.style.keep_top);
+            let mut rect = line.bbox;
+            if j == 0 {
+                if let Some(x) = preserved_gutter(p) {
+                    rect.w = rect.right() - x;
+                    rect.x = x;
+                }
+            }
+            let (fg, bg, complex, solid) = erase(img, &mut out, rect, &p.source_lines, guard_left);
+            if j == 0 && solid {
+                if let Some(a) = area {
+                    if !boxes.iter().enumerate().any(|(k, &b)| k != i && intersects(a, b))
+                        && !p.source_lines[1..].iter().any(|l| intersects(a, l.bbox))
+                    {
+                        erase_icon(img, &mut out, a, bg, line.bbox.h);
+                    }
+                }
+            }
+            foreground.push(fg);
+            background.push(bg);
+            p.style.needs_stroke |= complex;
+        }
+        p.style.bg_color = median(&background);
+        p.style.fg_color = ensure_wcag_contrast(median(&foreground), p.style.bg_color);
     }
-    p.style.bg_color=median(&background);
-    p.style.fg_color=ensure_wcag_contrast(median(&foreground),p.style.bg_color);
+    out
 }
 
 #[cfg(test)]
@@ -262,7 +364,7 @@ mod tests {
             bbox: RectF { y: 22., ..LINE }, text: "next".into(), confidence: 1.,
         };
         let mut out = img.clone();
-        assert!(!erase(&img, &mut out, LINE, &[next]).2);
+        assert!(!erase(&img, &mut out, LINE, &[next], false).2);
         assert_eq!(out, clean);
     }
 
@@ -274,12 +376,39 @@ mod tests {
         });
         for y in 8..18 { img[(20,y)] = BLACK; }
         let mut out = img.clone();
-        assert!(erase(&img, &mut out, LINE, &[]).2);
+        assert!(erase(&img, &mut out, LINE, &[], false).2);
         assert_ne!(out[(20,14)], BLACK);
         for (x,y,c) in img.enumerate_pixels() {
             if !(19..=21).contains(&x) || !(7..=18).contains(&y) {
                 assert_eq!(out[(x,y)], *c);
             }
+        }
+    }
+
+    #[test]
+    fn isolated_icon_erasure_preserves_bullets_and_connected_neighbors() {
+        for (start, end, erase_expected) in [(30, 45, true), (18, 34, false), (34, 50, false)] {
+            let mut img = RgbaImage::from_pixel(180, 80, Rgba([255; 4]));
+            for y in 17..23 {
+                for x in 14..20 { img[(x, y)] = BLACK; }
+                for x in 21..26 { img[(x, y)] = BLACK; }
+            }
+            let mut expected = img.clone();
+            for y in 12..28 {
+                for x in start..end {
+                    img[(x, y)] = Rgba([255, 170, 0, 255]);
+                    if !erase_expected && x < 48 { expected[(x, y)] = img[(x, y)]; }
+                }
+            }
+            for x in 52..140 { img[(x, 20)] = BLACK; }
+            let lines = [RectF { x: 48., y: 10., w: 110., h: 20. },
+                RectF { x: 20., y: 36., w: 100., h: 20. }].map(|bbox| OcrLine {
+                    bbox, text: "text".into(), confidence: 1.,
+                });
+            let mut ps = cluster_lines_to_paragraphs(lines.into(), &img);
+            assert_eq!(ps.len(), 1);
+            assert!(ps[0].style.keep_top);
+            assert_eq!(analyze_and_inpaint(&img, &mut ps), expected);
         }
     }
 }
