@@ -840,6 +840,7 @@ async fn run_instance<P>(
                     ) => {
                         let now = Instant::now();
 
+                        #[allow(unused_variables)]
                         for (id, window) in window_manager.iter_mut() {
                             #[cfg(windows)]
                             if let Some(deadline) = window.cloak_deadline
@@ -1276,6 +1277,7 @@ async fn run_instance<P>(
 
                         let mut uis_stale = false;
 
+                        #[allow(unused_variables)]
                         for (id, window) in window_manager.iter_mut() {
                             let interact_span = debug::interact(id);
                             let mut window_events = vec![];

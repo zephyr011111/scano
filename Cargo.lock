@@ -5209,7 +5209,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "scano-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cosmic-text 0.12.1",
  "iced",
@@ -5228,7 +5228,7 @@ dependencies = [
 
 [[package]]
 name = "scano-cloud-auth"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "hmac",
@@ -5242,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "scano-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cosmic-text 0.12.1",
  "image",
@@ -5255,7 +5255,7 @@ dependencies = [
 
 [[package]]
 name = "scano-ocr"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5278,7 +5278,7 @@ dependencies = [
 
 [[package]]
 name = "scano-platform"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "ashpd",
@@ -5301,7 +5301,7 @@ dependencies = [
 
 [[package]]
 name = "scano-translate"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5326,7 +5326,7 @@ dependencies = [
 
 [[package]]
 name = "scano-win"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "windows",
 ]
