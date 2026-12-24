@@ -22,7 +22,10 @@ use iced::{
     },
 };
 use image::RgbaImage;
-use scano_core::{layout::{hit_test, slice_selected_text}, model::*};
+use scano_core::{
+    layout::{hit_test, hit_test_nearest, selected_ranges, slice_selected_paragraphs},
+    model::*,
+};
 use std::{sync::Arc, time::{Duration, Instant}};
 
 const FLOAT_ERROR_TEXT: Color = Color {
@@ -131,8 +134,7 @@ impl Sheet {
         let s = &self.doc.session;
         if matches!(action,CopySelection) {
             let selection = s.selection.as_ref()?;
-            return s.paragraphs.iter().find_map(|p|
-                            slice_selected_text(p, selection)).map(String::from)
+            return slice_selected_paragraphs(&s.paragraphs, selection);
         }
         Some(s.paragraphs.iter().map(|p|
                             if matches!(action,CopySource) {
@@ -144,22 +146,24 @@ impl Sheet {
     fn select(&mut self, point: Point, start: bool) {
         if self.original() { return }
         let s = &mut self.doc.session;
-        if start { s.selection = None }
-        for p in &s.paragraphs {
-            if let Some(i) = hit_test(p, point.x, point.y) {
-                if start {
-                    s.selection =
-                        Some(TextSelection {
-                                para_id: p.id,
-                                start_char_idx: i,
-                                end_char_idx: i,
-                            })
-                } else if let Some(sel) = &mut s.selection &&
-                        sel.para_id == p.id {
-                    sel.end_char_idx = i
+        if start {
+            s.selection = None;
+            for p in &s.paragraphs {
+                if let Some(i) = hit_test(p, point.x, point.y) {
+                    s.selection = Some(TextSelection {
+                        start_para_id: p.id,
+                        start_char_idx: i,
+                        end_para_id: p.id,
+                        end_char_idx: i,
+                    });
+                    break;
                 }
-                break
             }
+        } else if let Some(sel) = &mut s.selection
+            && let Some((pid, idx)) = hit_test_nearest(&s.paragraphs, point.x, point.y)
+        {
+            sel.end_para_id = pid;
+            sel.end_char_idx = idx;
         }
     }
 }
@@ -342,11 +346,16 @@ impl Pane {
                 } else {
                     Switch
                 };
+                let sw_fg = if self.engine_menu_open {
+                    theme::INK
+                } else {
+                    theme::FLOAT_TEXT
+                };
                 let switch_btn = tooltip(
                     button(
                         row![
-                            text(source).size(12).color(theme::FLOAT_TEXT),
-                            icon(Icon::ChevronDown, 11.0, theme::FLOAT_TEXT),
+                            text(source).size(12).color(sw_fg),
+                            icon(Icon::ChevronDown, 11.0, sw_fg),
                         ]
                         .spacing(4)
                         .align_y(Center),
@@ -767,23 +776,32 @@ impl canvas::Program<Msg> for Pane {
         }
         if let Some(sheet) = &self.sheet {
             let s = &sheet.doc.session;
-            if !sheet.original() && let Some(sel) = &s.selection &&
-                    let Some(p) =
-                        s.paragraphs.iter().find(|p| p.id == sel.para_id) {
-                let mut high = canvas::Frame::new(renderer, size);
-                let (a, b) = (sel.start_char_idx, sel.end_char_idx);
-                let (sx, sy) =
-                    (r.width / s.image_width as f32,
-                        r.height / s.image_height as f32);
-                for hit in &p.glyph_hitboxes[a.min(b)..=a.max(b)] {
-                    let t = hit.rect;
-                    high.fill_rectangle(
-                        Point::new(r.x + t.x * sx, r.y + t.y * sy),
-                        Size::new(t.w * sx, t.h * sy),
-                        Color::from_rgba(theme::ACCENT.r, theme::ACCENT.g, theme::ACCENT.b, 0.34),
+            if !sheet.original() && let Some(sel) = &s.selection {
+                let ranges = selected_ranges(&s.paragraphs, sel);
+                if !ranges.is_empty() {
+                    let mut high = canvas::Frame::new(renderer, size);
+                    let (sx, sy) = (
+                        r.width / s.image_width as f32,
+                        r.height / s.image_height as f32,
                     );
+                    let fill = Color::from_rgba(
+                        theme::ACCENT.r,
+                        theme::ACCENT.g,
+                        theme::ACCENT.b,
+                        0.34,
+                    );
+                    for (pi, lo, hi) in ranges {
+                        for hit in &s.paragraphs[pi].glyph_hitboxes[lo..=hi] {
+                            let t = hit.rect;
+                            high.fill_rectangle(
+                                Point::new(r.x + t.x * sx, r.y + t.y * sy),
+                                Size::new(t.w * sx, t.h * sy),
+                                fill,
+                            );
+                        }
+                    }
+                    layers.push(high.into_geometry());
                 }
-                layers.push(high.into_geometry());
             }
         }
         layers

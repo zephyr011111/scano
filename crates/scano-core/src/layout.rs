@@ -304,13 +304,92 @@ pub fn hit_test(p: &ParagraphBlock, x:f32, y:f32) -> Option<usize> {
     p.glyph_hitboxes.iter().position(|h| h.rect.contains(x,y))
 }
 
-/// Both endpoints are inclusive indices in logical reading order.
+/// Finds the glyph hitbox under `(x, y)`, or the nearest glyph across all paragraphs
+/// when dragging across inter-paragraph whitespace so multi-paragraph selection stays fluid.
+pub fn hit_test_nearest(paragraphs: &[ParagraphBlock], x: f32, y: f32) -> Option<(u32, usize)> {
+    for p in paragraphs {
+        if let Some(i) = hit_test(p, x, y) {
+            return Some((p.id, i));
+        }
+    }
+    let mut best: Option<(u32, usize, f32)> = None;
+    for p in paragraphs {
+        for (i, h) in p.glyph_hitboxes.iter().enumerate() {
+            let cx = h.rect.x + h.rect.w * 0.5;
+            let cy = h.rect.y + h.rect.h * 0.5;
+            let dx = x - cx;
+            let dy = y - cy;
+            // Weight vertical distance slightly higher so dragging horizontally on a line
+            // prefers glyphs on the same line over adjacent lines.
+            let d2 = dx * dx + (dy * 1.6) * (dy * 1.6);
+            if best.is_none_or(|(_, _, b)| d2 < b) {
+                best = Some((p.id, i, d2));
+            }
+        }
+    }
+    best.map(|(pid, idx, _)| (pid, idx))
+}
+
+/// Returns inclusive `(paragraph_vec_index, start_char_idx, end_char_idx)` spans in reading order
+/// for a single- or multi-paragraph selection (supports forward and reverse dragging).
+pub fn selected_ranges(
+    paragraphs: &[ParagraphBlock],
+    s: &TextSelection,
+) -> Vec<(usize, usize, usize)> {
+    let Some(sp) = paragraphs.iter().position(|p| p.id == s.start_para_id) else {
+        return Vec::new();
+    };
+    let Some(ep) = paragraphs.iter().position(|p| p.id == s.end_para_id) else {
+        return Vec::new();
+    };
+    let ((p0, c0), (p1, c1)) = if (sp, s.start_char_idx) <= (ep, s.end_char_idx) {
+        ((sp, s.start_char_idx), (ep, s.end_char_idx))
+    } else {
+        ((ep, s.end_char_idx), (sp, s.start_char_idx))
+    };
+    let mut out = Vec::with_capacity(p1 - p0 + 1);
+    for pi in p0..=p1 {
+        let len = paragraphs[pi].glyph_hitboxes.len();
+        if len == 0 {
+            continue;
+        }
+        let lo = if pi == p0 { c0.min(len - 1) } else { 0 };
+        let hi = if pi == p1 { c1.min(len - 1) } else { len - 1 };
+        if lo <= hi {
+            out.push((pi, lo, hi));
+        }
+    }
+    out
+}
+
+/// Both endpoints are inclusive indices in logical reading order (single-paragraph helper).
 pub fn slice_selected_text<'a>(p: &'a ParagraphBlock, s: &TextSelection) -> Option<&'a str> {
-    if p.id != s.para_id { return None; }
+    if p.id != s.start_para_id || p.id != s.end_para_id {
+        return None;
+    }
     let (a,b) = (s.start_char_idx,s.end_char_idx);
     let start = p.glyph_hitboxes.get(a.min(b))?.byte_range.start;
     let end = p.glyph_hitboxes.get(a.max(b))?.byte_range.end;
     p.translated_text.get(start..end)
+}
+
+/// Slices selected text across one or more paragraphs in logical reading order,
+/// joining distinct paragraphs with `\n`.
+pub fn slice_selected_paragraphs(
+    paragraphs: &[ParagraphBlock],
+    s: &TextSelection,
+) -> Option<String> {
+    let ranges = selected_ranges(paragraphs, s);
+    let mut parts = Vec::with_capacity(ranges.len());
+    for (pi, lo, hi) in ranges {
+        let p = &paragraphs[pi];
+        let start = p.glyph_hitboxes.get(lo)?.byte_range.start;
+        let end = p.glyph_hitboxes.get(hi)?.byte_range.end;
+        if let Some(chunk) = p.translated_text.get(start..end) {
+            parts.push(chunk);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 #[cfg(test)]

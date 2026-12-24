@@ -242,8 +242,20 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 line(&mut frame, 8.2, 8.4, 10.6, 9.8);
             }
             Icon::Settings => {
-                frame.stroke(&Path::circle(p(8.0, 8.0), 2.3 * s), stroke);
-                frame.stroke(&Path::circle(p(8.0, 8.0), 5.0 * s), stroke);
+                // Classic 8-tooth gear: inner bore + outer rim + 8 evenly spaced radial teeth
+                frame.stroke(&Path::circle(p(8.0, 8.0), 2.1 * s), stroke);
+                frame.stroke(&Path::circle(p(8.0, 8.0), 4.5 * s), stroke);
+                for i in 0..8 {
+                    let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    line(
+                        &mut frame,
+                        8.0 + 4.7 * cos_a,
+                        8.0 + 4.7 * sin_a,
+                        8.0 + 6.4 * cos_a,
+                        8.0 + 6.4 * sin_a,
+                    );
+                }
             }
             Icon::Grip => {
                 let r = 1.05 * s;

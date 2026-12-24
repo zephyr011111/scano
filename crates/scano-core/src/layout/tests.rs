@@ -86,8 +86,48 @@ fn raster_and_select_utf8() {
         let r=h.rect;
         assert_eq!(hit_test(p,r.x+r.w/2.,r.y+r.h/2.),Some(i));
     }
-    let s=TextSelection { para_id:p.id,start_char_idx:5,end_char_idx:3 };
+    let s=TextSelection { start_para_id:p.id,start_char_idx:5,end_para_id:p.id,end_char_idx:3 };
     assert_eq!(slice_selected_text(p,&s),Some("é\nRu"));
+    assert_eq!(slice_selected_paragraphs(&session.paragraphs,&s).as_deref(),Some("é\nRu"));
+}
+
+#[test]
+fn multi_paragraph_forward_and_reverse_selection() {
+    let img = Arc::new(white());
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![line(10., 10., 160., "a"), line(10., 90., 160., "b")],
+        &img,
+    );
+    assert_eq!(ps.len(), 2);
+    ps[0].translated_text = "第一段文字".into();
+    ps[1].translated_text = "第二段内容".into();
+    let session = render_session(img, ps, &mut FontSystem::new(), &mut SwashCache::new());
+    let p0 = &session.paragraphs[0];
+    let p1 = &session.paragraphs[1];
+
+    // Forward across paragraphs: "段文字\n第二段"
+    let fwd = TextSelection {
+        start_para_id: p0.id,
+        start_char_idx: 2,
+        end_para_id: p1.id,
+        end_char_idx: 2,
+    };
+    assert_eq!(
+        slice_selected_paragraphs(&session.paragraphs, &fwd).as_deref(),
+        Some("段文字\n第二段")
+    );
+
+    // Reverse across paragraphs gives the exact same reading-order slice
+    let rev = TextSelection {
+        start_para_id: p1.id,
+        start_char_idx: 2,
+        end_para_id: p0.id,
+        end_char_idx: 2,
+    };
+    assert_eq!(
+        slice_selected_paragraphs(&session.paragraphs, &rev).as_deref(),
+        Some("段文字\n第二段")
+    );
 }
 
 #[test]

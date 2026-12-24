@@ -91,8 +91,9 @@ pub struct CharHitBox {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextSelection {
-    pub para_id: u32,
+    pub start_para_id: u32,
     pub start_char_idx: usize,
+    pub end_para_id: u32,
     pub end_char_idx: usize,
 }
 
