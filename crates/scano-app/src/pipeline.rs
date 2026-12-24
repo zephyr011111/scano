@@ -37,6 +37,16 @@ pub async fn warmup_network() {
     if let Ok(bing) = cached_bing_raw() {
         bing.warmup().await;
     }
+    if let Ok(cfg) = AppConfig::default_path().and_then(AppConfig::load) {
+        let prefer_local = cfg.default_ocr_id == "local-oar"
+            || cfg
+                .ocr_profiles
+                .iter()
+                .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar);
+        if prefer_local {
+            local_ocr_engine().warmup().await;
+        }
+    }
 }
 
 fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {

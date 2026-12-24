@@ -285,7 +285,7 @@ pub struct LocalOarOcrEngine {
 }
 impl LocalOarOcrEngine {
     pub fn new(models_dir: PathBuf) -> Self {
-        Self::with_idle_timeout(models_dir, Duration::from_secs(180))
+        Self::with_idle_timeout(models_dir, Duration::from_secs(600))
     }
     pub fn with_idle_timeout(models_dir: PathBuf, idle_timeout: Duration) -> Self {
         Self {models_dir, idle_timeout, inner: Arc::new(Mutex::new(Inner {engine: None, generation: 0}))}
@@ -298,6 +298,32 @@ impl LocalOarOcrEngine {
             state.engine = None;
             state.generation = state.generation.wrapping_add(1);
         }
+    }
+    /// Pre-loads the local OCR engine and runs a tiny dummy pass so GPU shaders
+    /// and ONNX sessions are already warm before the user's first screenshot.
+    pub async fn warmup(&self) {
+        let dir = self.models_dir.clone();
+        if !inspect_local_ocr(&dir).ready {
+            return;
+        }
+        let inner = self.inner.clone();
+        let timeout = self.idle_timeout;
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(mut state) = inner.lock() else { return };
+            if state.engine.is_none() {
+                match load(&dir) {
+                    Ok(ocr) => {
+                        let dummy = image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]));
+                        let _ = predict_rgb(&ocr, dummy);
+                        state.engine = Some(Arc::new(ocr));
+                        state.generation = state.generation.wrapping_add(1);
+                        schedule_unload(&inner, state.generation, timeout);
+                    }
+                    Err(e) => eprintln!("[scano-ocr] warmup failed: {e}"),
+                }
+            }
+        })
+        .await;
     }
     pub async fn recognize_rgb(&self, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
         let inner = self.inner.clone();

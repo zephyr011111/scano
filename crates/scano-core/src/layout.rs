@@ -88,6 +88,10 @@ fn divider(img: &RgbaImage, a: RectF, b: RectF) -> bool {
     })
 }
 
+static HEADING_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*([A-Z][A-Za-z0-9\s&/+'-]{2,40}[:：]|[\p{Han}A-Za-z0-9&]{2,14}[：:])").unwrap()
+});
+
 fn ends_sentence(text: &str) -> bool {
     let trimmed = text.trim().trim_end_matches(|c: char| {
         matches!(c, '"' | '\'' | '”' | '’' | ')' | '）' | ']' | '】' | '》' | '」')
@@ -173,26 +177,42 @@ fn candidate(group: &[OcrLine], next: &OcrLine, img: &RgbaImage) -> Option<f32> 
     let dr = a.right()-b.right();
     let indent = group.len()==1 && dx > 0.45*h && dx <= 2.8*h;
     let mid_sentence = !ends_sentence(&last.text) || starts_continuation(&next.text);
-    let short_tail_ratio = if mid_sentence { 0.45 } else { 0.68 };
+    // A completed sentence followed by a new "Title: ..." heading always starts a new paragraph.
+    if !mid_sentence && HEADING_PREFIX.is_match(&next.text) {
+        return None;
+    }
+    let short_tail_ratio = if mid_sentence { 0.45 } else { 0.78 };
     if (group.len() >= 2 && a.w < short_tail_ratio * max_w)
         || (group.len() == 1 && !indent && a.w < 0.72 * b.w)
     {
         return None;
     }
     if group.len() >= 2 {
-        let intra_gap = group
-            .windows(2)
-            .map(|w| (w[1].bbox.y - w[0].bbox.bottom()).max(0.0))
-            .fold(0.0_f32, f32::max);
-        let intra_pitch = group
-            .windows(2)
-            .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
-            .fold(0.0_f32, f32::max);
+        let intra_gap = median_value(
+            group
+                .windows(2)
+                .map(|w| (w[1].bbox.y - w[0].bbox.bottom()).max(0.0))
+                .collect(),
+        );
+        let intra_pitch = median_value(
+            group
+                .windows(2)
+                .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
+                .collect(),
+        );
         let pitch = b.center_y() - a.center_y();
-        let gap_limit = intra_gap.max(0.18 * h) * 1.55 + 4.0;
-        let pitch_limit = intra_pitch.max(h) * 1.28 + 2.0;
-        if gap > gap_limit && pitch > pitch_limit {
-            return None;
+        if mid_sentence {
+            let gap_limit = intra_gap.max(2.0) * 1.65 + 4.0;
+            let pitch_limit = intra_pitch.max(h) * 1.32;
+            if gap > gap_limit && pitch > pitch_limit {
+                return None;
+            }
+        } else {
+            let gap_limit = intra_gap.max(2.0) * 1.35 + 2.5;
+            let pitch_limit = intra_pitch.max(h) * 1.18;
+            if gap > gap_limit || pitch > pitch_limit {
+                return None;
+            }
         }
     }
     if has_left_bullet(img, b, h) && !has_left_bullet(img, a, h) {
