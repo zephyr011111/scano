@@ -173,6 +173,8 @@ pub struct DragState {
     anchor: Option<Point>,
     current: Option<Point>,
     last_redraw: Option<Instant>,
+    last_click: Option<(Instant, Point)>,
+    pending_drag: Option<Point>,
 }
 
 pub struct Pane {
@@ -190,6 +192,7 @@ pub struct Pane {
     pub zoom: f32,
     pub scale_factor: f32,
     pub hovered: bool,
+    pub focused: bool,
     pub engine_menu_open: bool,
 }
 impl Pane {
@@ -211,6 +214,7 @@ impl Pane {
             zoom: 1.,
             scale_factor: 1.,
             hovered: false,
+            focused: true,
             engine_menu_open: false,
         }
     }
@@ -236,7 +240,14 @@ impl Pane {
             zoom: 1.,
             scale_factor,
             hovered: false,
+            focused: true,
             engine_menu_open: false,
+        }
+    }
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+        if let Some(sheet) = &mut self.sheet {
+            sheet.doc.session.selection = None;
         }
     }
     pub fn hits_text(&self, p: Point) -> bool {
@@ -297,6 +308,9 @@ impl Pane {
         }
     }
     pub fn canvas(&self) -> widget::Stack<'_, Msg> {
+        self.canvas_with_radius(0.0)
+    }
+    pub fn canvas_with_radius(&self, corner_radius: f32) -> widget::Stack<'_, Msg> {
         let mut layers = stack![];
         if let Some(dimmed) = &self.dimmed {
             layers = layers.push(
@@ -307,7 +321,7 @@ impl Pane {
                     .filter_method(FilterMethod::Nearest),
             );
         }
-        layers.push(Element::new(OverlayCanvas(self)))
+        layers.push(Element::new(OverlayCanvas(self, corner_radius)))
     }
     pub fn view<'a>(
         &'a self,
@@ -483,7 +497,7 @@ impl Pane {
     }
 }
 
-struct OverlayCanvas<'a>(&'a Pane);
+struct OverlayCanvas<'a>(&'a Pane, f32);
 
 impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
     fn tag(&self) -> tree::Tag {
@@ -619,13 +633,11 @@ impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
                 FilterMethod::Linear
             };
             renderer.with_layer(bounds, |renderer| {
-                renderer.draw_image(
-                    core_image::Image::new(handle.clone())
-                        .filter_method(filter)
-                        .snap(true),
-                    dst,
-                    bounds,
-                );
+                let mut img = core_image::Image::new(handle.clone())
+                    .filter_method(filter)
+                    .snap(true);
+                img.border_radius = self.1.into();
+                renderer.draw_image(img, dst, bounds);
             });
         } else if r.width > 0.0
             && r.height > 0.0
@@ -710,19 +722,53 @@ impl canvas::Program<Msg> for Pane {
                 _ => None,
             };
         }
-        let a =
-            match e {
+        if self.screen.is_none() {
+            return match e {
                 ButtonPressed(Left) if c.is_over(b) => {
-                    if self.screen.is_none() && !self.hits_text(p) {
-                        Drag
+                    let now = Instant::now();
+                    if let Some((prev_t, prev_p)) = state.last_click
+                        && now.duration_since(prev_t) <= Duration::from_millis(350)
+                        && (p.x - prev_p.x).hypot(p.y - prev_p.y) <= 6.0
+                    {
+                        state.last_click = None;
+                        state.pending_drag = None;
+                        return Some(canvas::Action::publish(Msg::Do(self.id, Close)));
+                    }
+                    state.last_click = Some((now, p));
+                    if self.hits_text(p) {
+                        state.pending_drag = None;
+                        Some(canvas::Action::publish(Msg::Do(self.id, Down(p))))
                     } else {
-                        Down(p)
+                        state.pending_drag = Some(p);
+                        Some(canvas::Action::publish(Msg::Do(self.id, ClearSelection)))
                     }
                 }
-                CursorMoved { .. } if self.anchor.is_some() => Move(p),
-                ButtonReleased(Left) if self.anchor.is_some() => Up(p),
-                _ => return None,
+                CursorMoved { .. } if state.pending_drag.is_some() => {
+                    let start = state.pending_drag.unwrap();
+                    if (p.x - start.x).hypot(p.y - start.y) >= 3.0 {
+                        state.pending_drag = None;
+                        state.last_click = None;
+                        Some(canvas::Action::publish(Msg::Do(self.id, Drag)))
+                    } else {
+                        None
+                    }
+                }
+                CursorMoved { .. } if self.anchor.is_some() => {
+                    Some(canvas::Action::publish(Msg::Do(self.id, Move(p))))
+                }
+                ButtonReleased(Left) if state.pending_drag.take().is_some() => None,
+                ButtonReleased(Left) if self.anchor.is_some() => {
+                    Some(canvas::Action::publish(Msg::Do(self.id, Up(p))))
+                }
+                _ => None,
             };
+        }
+        let a = match e {
+            ButtonPressed(Left) if c.is_over(b) => Down(p),
+            CursorMoved { .. } if self.anchor.is_some() => Move(p),
+            ButtonReleased(Left) if self.anchor.is_some() => Up(p),
+            _ => return None,
+        };
         Some(canvas::Action::publish(Msg::Do(self.id, a)))
     }
     fn draw(&self, state: &DragState, renderer: &Renderer, _: &Theme, b: Rectangle,
@@ -789,12 +835,7 @@ impl canvas::Program<Msg> for Pane {
                         r.width / s.image_width as f32,
                         r.height / s.image_height as f32,
                     );
-                    let fill = Color::from_rgba(
-                        theme::ACCENT.r,
-                        theme::ACCENT.g,
-                        theme::ACCENT.b,
-                        0.34,
-                    );
+                    let fill = theme::SELECTION_BLUE;
                     for (pi, lo, hi) in ranges {
                         for hit in &s.paragraphs[pi].glyph_hitboxes[lo..=hi] {
                             let t = hit.rect;

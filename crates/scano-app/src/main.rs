@@ -181,6 +181,7 @@ enum Action {
     SelectEngine(usize),
     Pin,
     Drag,
+    ClearSelection,
     Hover(bool),
     Zoom(f32),
     Select([u32; 4]),
@@ -203,6 +204,7 @@ enum Msg {
     SplitCursor(window::Id, f32),
     SplitRelease(window::Id),
     Rescaled(window::Id, f32),
+    WindowFocus(window::Id, bool),
     Closed(window::Id),
     #[cfg(windows)]
     WinOverlayStarted(bool, Result<WinOverlayStartSlot, String>),
@@ -514,8 +516,10 @@ fn events() -> Subscription<Msg> {
             {
                 let a =
                     match event {
+                        Event::Window(window::Event::Focused) =>
+                            return Some(Msg::WindowFocus(id, true)),
                         Event::Window(window::Event::Unfocused) =>
-                            return Some(Msg::Popup(id, popup::Event::Blur)),
+                            return Some(Msg::WindowFocus(id, false)),
                         Event::Window(window::Event::Resized(size)) =>
                             return Some(Msg::Popup(id, popup::Event::Resize(size))),
                         Event::Window(window::Event::Moved(pos)) =>
@@ -709,7 +713,10 @@ impl App {
             None => return iced::widget::text("").into(),
         };
         if p.screen.is_none() {
-            p.pin_view()
+            p.pin_view(
+                &self.cfg.general.pin_shadow_color,
+                self.cfg.general.pin_corner_radius,
+            )
         } else {
             let active_id = p
                 .sheet
@@ -1063,6 +1070,13 @@ impl App {
                     return p.set_scale_factor(factor);
                 }
             }
+            Msg::WindowFocus(id, focused) => match self.windows.get_mut(&id) {
+                Some(WindowKind::Pane(p)) => p.focused = focused,
+                Some(WindowKind::Popup(_)) if !focused => {
+                    return self.update(Msg::Popup(id, popup::Event::Blur));
+                }
+                _ => {}
+            },
             Msg::Closed(id) => {
                 let removed = self.windows.remove(&id);
                 let was_overlay =
@@ -1488,8 +1502,15 @@ impl App {
                     self.windows.get_mut(&id) else { return Task::none() };
                 let pinned = p.screen.is_none();
                 match a {
+                    RightClose if pinned => {
+                        if let Some(sheet) = &mut p.sheet {
+                            sheet.toggle();
+                            sheet.prepare_scaled(p.zoom);
+                        }
+                    }
                     RightClose => return self.close_window(id),
                     Drag if pinned => return window::drag(id),
+                    ClearSelection => p.clear_selection(),
                     Hover(h) if pinned => return p.set_hovered(h),
                     Zoom(d) if pinned => return p.zoom(d),
                     Select(region) if !p.loading && p.sheet.is_none() => {

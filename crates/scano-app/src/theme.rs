@@ -63,6 +63,23 @@ pub const ACCENT: Color = INK;
 pub const ACCENT_HOVER: Color = rgb(0x34, 0x32, 0x2D);
 pub const ACCENT_PRESSED: Color = rgb(0x47, 0x44, 0x3E);
 pub const ACCENT_SOFT: Color = rgb(0xEF, 0xEC, 0xE4);
+pub const SELECTION_BLUE: Color = rgba(0x3B, 0x82, 0xF6, 0.30);
+
+pub fn parse_hex_rgb(spec: &str) -> Option<(u8, u8, u8)> {
+    let hex = spec.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn normalize_hex_rgb(spec: &str) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(spec)?;
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
 
 pub const SUCCESS: Color = REPLY;
 pub const SUCCESS_SOFT: Color = rgb(0xEE, 0xF3, 0xEC);

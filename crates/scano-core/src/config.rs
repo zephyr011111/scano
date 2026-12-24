@@ -36,6 +36,8 @@ pub struct GeneralConfig {
     pub history_limit: usize,
     pub language_direction: String,
     pub font_size: u8,
+    pub pin_shadow_color: String,
+    pub pin_corner_radius: u8,
 }
 
 impl Default for GeneralConfig {
@@ -45,6 +47,8 @@ impl Default for GeneralConfig {
             history_limit: 200,
             language_direction: "auto-zh-en".into(),
             font_size: 18,
+            pin_shadow_color: "#3B82F6".into(),
+            pin_corner_radius: 8,
         }
     }
 }

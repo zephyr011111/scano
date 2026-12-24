@@ -26,28 +26,35 @@ const BAR_H: f32 = 34.;
 const BAR_SLOT: f32 = BAR_GAP + BAR_H;
 const MIN_BAR_W: f32 = 236.;
 
-/// PixPin-style borderless pin frame with clean dark elevation shadow
-/// (slightly deeper on hover, never turning pale/white).
-fn image_frame_style(hovered: bool) -> impl Fn(&iced::Theme) -> container::Style {
+/// PixPin-style borderless pin frame:
+/// - Focused: configurable glow shadow (default blue `#3B82F6`) evenly framing the pin.
+/// - Unfocused: neutral gray elevation shadow.
+/// - Optional rounded corners applied to both the frame shadow and the clipped image.
+fn image_frame_style(
+    focused: bool,
+    shadow_rgb: (u8, u8, u8),
+    corner_radius: f32,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    let (r, g, b) = shadow_rgb;
     move |_| container::Style {
         text_color: None,
-        background: Some(Background::Color(theme::SURFACE)),
+        background: Some(Background::Color(Color::TRANSPARENT)),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 0.0.into(),
+            radius: corner_radius.into(),
         },
-        shadow: if hovered {
+        shadow: if focused {
             Shadow {
-                color: theme::rgba(0, 0, 0, 0.44),
-                offset: Vector::new(0.0, 3.0),
-                blur_radius: 14.0,
+                color: theme::rgba(r, g, b, 0.56),
+                offset: Vector::new(0.0, 0.0),
+                blur_radius: 12.0,
             }
         } else {
             Shadow {
-                color: theme::rgba(0, 0, 0, 0.34),
+                color: theme::rgba(72, 76, 84, 0.36),
                 offset: Vector::new(0.0, 2.0),
-                blur_radius: 12.0,
+                blur_radius: 10.0,
             }
         },
         snap: true,
@@ -237,15 +244,21 @@ impl Pane {
     ///   translated text selects it.
     /// - When hovered, a compact dark vector-icon capsule appears *below* the image
     ///   so it never covers a single translated word.
-    pub fn pin_view(&self) -> Element<'_, Msg> {
+    pub fn pin_view(&self, shadow_color: &str, corner_radius: u8) -> Element<'_, Msg> {
         let sf = self.scale_factor.max(0.5);
         let size = self.scaled();
         let (_, _, left_px, top_px) = self.window_metrics_phys();
-        let framed = container(self.canvas().width(size.width).height(size.height))
+        let shadow_rgb = theme::parse_hex_rgb(shadow_color).unwrap_or((0x3B, 0x82, 0xF6));
+        let radius = corner_radius.min(24) as f32;
+        let framed = container(
+            self.canvas_with_radius(radius)
+                .width(size.width)
+                .height(size.height),
+        )
             .width(size.width + BORDER_W)
             .height(size.height + BORDER_W)
             .padding(0)
-            .style(image_frame_style(self.hovered));
+            .style(image_frame_style(self.focused, shadow_rgb, radius));
         let framed_row = container(framed).width(Fill).padding(Padding {
             top: top_px / sf,
             right: 0.0,
@@ -272,7 +285,7 @@ impl Pane {
                 pin_icon_btn(
                     self.id,
                     Icon::Eye,
-                    "对比原文 (Space)",
+                    "切换原文/译文 (Space / 右键)",
                     Compare,
                     is_original,
                 ),
@@ -292,7 +305,7 @@ impl Pane {
             items = items.push(capsule_sep()).push(pin_icon_btn(
                 self.id,
                 Icon::Close,
-                "关闭 (Esc / 右键)",
+                "关闭 (Esc / 双击)",
                 Close,
                 false,
             ));
@@ -460,8 +473,25 @@ mod tests {
         pane.pointer(Up(Point::new(13., 3.)));
         let sheet = pane.sheet.as_mut().unwrap();
         assert_eq!(sheet.copy(CopySelection).as_deref(), Some("乙丙"));
+        pane.clear_selection();
+        assert!(pane.sheet.as_ref().unwrap().copy(CopySelection).is_none());
+        let sheet = pane.sheet.as_mut().unwrap();
         sheet.toggle();
         assert!(sheet.original());
         assert_eq!(sheet.copy(CopySource).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn pin_shadow_color_and_focus_state() {
+        assert_eq!(theme::parse_hex_rgb("#3B82F6"), Some((0x3B, 0x82, 0xF6)));
+        assert_eq!(theme::parse_hex_rgb("22c55e"), Some((0x22, 0xC5, 0x5E)));
+        assert_eq!(theme::parse_hex_rgb("bad"), None);
+        assert_eq!(theme::normalize_hex_rgb("3b82f6").as_deref(), Some("#3B82F6"));
+
+        let t = theme::pin_theme();
+        let focused_style = image_frame_style(true, (0x3B, 0x82, 0xF6), 8.0)(&t);
+        let unfocused_style = image_frame_style(false, (0x3B, 0x82, 0xF6), 8.0)(&t);
+        assert!(focused_style.shadow.color.b > focused_style.shadow.color.r);
+        assert!((unfocused_style.shadow.color.r - unfocused_style.shadow.color.b).abs() < 0.08);
     }
 }

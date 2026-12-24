@@ -70,6 +70,10 @@ pub enum Event {
     Limit(String),
     SaveLimit,
     FontSize(u8),
+    PinShadowPreset(&'static str),
+    PinShadowInput(String),
+    SavePinShadow,
+    PinCornerRadius(u8),
     DragWindow,
     MinimizeWindow,
     MaximizeWindow,
@@ -125,6 +129,7 @@ struct Form {
 pub struct SettingsState {
     page: usize,
     limit: String,
+    pin_shadow_input: String,
     auto: bool,
     form: Form,
     status: String,
@@ -438,6 +443,7 @@ impl SettingsState {
         Self {
             page: 0,
             limit: cfg.general.history_limit.to_string(),
+            pin_shadow_input: cfg.general.pin_shadow_color.clone(),
             auto: cfg.general.autostart,
             form: Form::default(),
             status: String::new(),
@@ -527,6 +533,30 @@ impl SettingsState {
                 save = true;
                 self.status = format!("字号已设为 {}px", c.general.font_size);
             }
+            PinShadowPreset(hex) => {
+                c.general.pin_shadow_color = hex.into();
+                self.pin_shadow_input = hex.into();
+                save = true;
+                self.status = format!("贴图焦点阴影已设为 {hex}");
+            }
+            PinShadowInput(s) => self.pin_shadow_input = s,
+            SavePinShadow => {
+                let normalized = theme::normalize_hex_rgb(&self.pin_shadow_input)
+                    .ok_or("请输入 6 位十六进制颜色，例如 #3B82F6")?;
+                c.general.pin_shadow_color = normalized.clone();
+                self.pin_shadow_input = normalized.clone();
+                save = true;
+                self.status = format!("贴图焦点阴影已设为 {normalized}");
+            }
+            PinCornerRadius(r) => {
+                c.general.pin_corner_radius = r.min(24);
+                save = true;
+                self.status = if c.general.pin_corner_radius == 0 {
+                    "贴图圆角已关闭".into()
+                } else {
+                    format!("贴图圆角已设为 {}px", c.general.pin_corner_radius)
+                };
+            }
             DragWindow | MinimizeWindow | MaximizeWindow | ShowWindowMenu | CloseWindow => {}
             Open(p) => {
                 fs::create_dir_all(&p)?;
@@ -556,6 +586,7 @@ impl SettingsState {
                                 false).map_err(|_|
                                 "导入失败，请检查 TOML 格式和系统密钥环")?;
                 self.limit = c.general.history_limit.to_string();
+                self.pin_shadow_input = c.general.pin_shadow_color.clone();
                 self.recording_hotkey = None;
                 self.hotkeys_changed = true;
                 save = true
@@ -1067,6 +1098,108 @@ impl SettingsState {
                     .into(),
                 );
 
+                let pin_presets: [(&str, &str); 6] = [
+                    ("蓝", "#3B82F6"),
+                    ("青", "#06B6D4"),
+                    ("紫", "#8B5CF6"),
+                    ("橙", "#F97316"),
+                    ("绿", "#22C55E"),
+                    ("灰", "#1F1E1B"),
+                ];
+                let active_hex = theme::normalize_hex_rgb(&c.general.pin_shadow_color)
+                    .unwrap_or_else(|| "#3B82F6".into());
+                let swatches = pin_presets.into_iter().fold(row![].spacing(8).align_y(Center), |r, (_name, hex)| {
+                    let (cr, cg, cb) = theme::parse_hex_rgb(hex).unwrap_or((0x3B, 0x82, 0xF6));
+                    let selected = active_hex.eq_ignore_ascii_case(hex);
+                    r.push(
+                        button(Space::new().width(18).height(18))
+                            .padding(0)
+                            .style(move |_, status| {
+                                let hovered = matches!(status, button::Status::Hovered);
+                                button::Style {
+                                    background: Some(iced::Background::Color(theme::rgba(cr, cg, cb, 1.0))),
+                                    border: iced::Border {
+                                        color: if selected {
+                                            theme::INK
+                                        } else if hovered {
+                                            theme::SECONDARY
+                                        } else {
+                                            theme::rgba(0, 0, 0, 0.14)
+                                        },
+                                        width: if selected { 2.2 } else { 1.0 },
+                                        radius: 9.0.into(),
+                                    },
+                                    ..Default::default()
+                                }
+                            })
+                            .on_press(PinShadowPreset(hex)),
+                    )
+                });
+
+                let pin_card = card_wrap(
+                    column![
+                        text("贴图外观").size(15).color(theme::TEXT_PRIMARY),
+                        row![
+                            column![
+                                text("焦点阴影颜色").size(14).color(theme::TEXT_PRIMARY),
+                                text("贴图获得焦点时的阴影颜色，非焦点时自动显示灰色")
+                                    .size(12)
+                                    .color(theme::TEXT_MUTED),
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            swatches,
+                            text_input("#3B82F6", &self.pin_shadow_input)
+                                .style(theme::input)
+                                .padding(Padding::from([5, 8]))
+                                .on_input(PinShadowInput)
+                                .width(92),
+                            button(text("应用").size(12.5))
+                                .padding(Padding::from([6, 12]))
+                                .style(theme::btn_secondary)
+                                .on_press(SavePinShadow),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                        h_divider(),
+                        row![
+                            column![
+                                text("贴图圆角").size(14).color(theme::TEXT_PRIMARY),
+                                text("调整贴图窗口与阴影的圆角弧度")
+                                    .size(12)
+                                    .color(theme::TEXT_MUTED),
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            [
+                                ("无", 0u8),
+                                ("小", 4u8),
+                                ("中", 8u8),
+                                ("大", 12u8),
+                                ("超大", 16u8),
+                            ]
+                            .into_iter()
+                            .fold(row![].spacing(6), |r, (lbl, radius)| {
+                                let active = c.general.pin_corner_radius == radius;
+                                r.push(
+                                    button(text(lbl).size(12.5))
+                                        .padding(Padding::from([6, 12]))
+                                        .style(if active {
+                                            theme::btn_primary
+                                        } else {
+                                            theme::btn_secondary
+                                        })
+                                        .on_press(PinCornerRadius(radius)),
+                                )
+                            }),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                    ]
+                    .spacing(12)
+                    .into(),
+                );
+
                 let config_dir: PathBuf = path.parent().unwrap_or(&path).into();
                 let backup_card = card_wrap(
                     column![
@@ -1120,7 +1253,7 @@ impl SettingsState {
                     .into(),
                 );
 
-                body = body.push(behavior_card).push(backup_card);
+                body = body.push(behavior_card).push(pin_card).push(backup_card);
             }
             1 => {
                 let mut rows = column![
