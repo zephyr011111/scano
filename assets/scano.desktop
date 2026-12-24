@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Scano
+GenericName=Screenshot Translator
+Comment=Cross-platform in-place screenshot translation, text translation, OCR, and screen pinning
+Comment[zh_CN]=跨平台原位截图翻译、文本翻译、OCR 取字与贴图工具
+Exec=/usr/bin/scano
+Icon=scano
+Terminal=false
+Categories=Utility;Office;Translation;
+StartupWMClass=scano
+Keywords=translate;ocr;screenshot;pin;翻译;截图;贴图;

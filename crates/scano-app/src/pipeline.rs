@@ -33,6 +33,12 @@ impl Document {
 #[derive(Clone,Debug)]
 pub enum Output { Text(String), Image(Box<Document>), }
 
+#[derive(Clone, Debug)]
+pub enum StreamEvent {
+    Partial(Box<Document>),
+    Done(Result<Output, String>),
+}
+
 /// Fires background pre-warming of the local OCR engine when the user starts
 /// dragging a screenshot selection rectangle, hiding cold-start latency (~500ms)
 /// behind selection time without waking the discrete GPU during idle UI usage.
@@ -174,6 +180,259 @@ fn rescale_ocr_output(out: &mut scano_ocr::OcrOutput, sx: f32, sy: f32) {
     }
 }
 
+fn build_document_from_ocr(
+    out: scano_ocr::OcrOutput,
+    original: Arc<RgbaImage>,
+    w: u32,
+    h: u32,
+    ocr_offline: bool,
+) -> Document {
+    let has_region_lines = out
+        .regions
+        .iter()
+        .any(|r| r.lines.iter().any(|l| !l.text.trim().is_empty()));
+    let (paragraphs, integrated) = if has_region_lines {
+        let mut paragraphs = Vec::new();
+        let mut integrated = Vec::new();
+        for region in &out.regions {
+            let region_tr = region
+                .translated_text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let trusted_local = out.provider_id == "local-oar" && is_trusted_doclayout_region(region);
+            if region_tr.is_some() || trusted_local {
+                if let Some(mut p) = scano_core::layout::paragraph_from_region_with_line_height(
+                    region.lines.clone(),
+                    region.line_height,
+                    &original,
+                ) {
+                    // Conservative whole-paragraph heading bold: only when DocLayout is
+                    // highly confident (>= 0.80), strictly a single short line (<= 60 chars),
+                    // and does not end with sentence punctuation. Never bold body paragraphs.
+                    let is_confident_title = matches!(
+                        region.layout_kind.as_deref(),
+                        Some("doc_title" | "paragraph_title")
+                    ) && region.layout_score.unwrap_or(0.0) >= 0.80;
+                    let trimmed_src = p.source_text.trim();
+                    let ends_punct = trimmed_src
+                        .chars()
+                        .last()
+                        .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
+                    if is_confident_title
+                        && p.source_lines.len() == 1
+                        && trimmed_src.chars().count() <= 60
+                        && !ends_punct
+                    {
+                        p.style.is_heading = true;
+                    }
+                    p.id = paragraphs.len() as u32;
+                    paragraphs.push(p);
+                    integrated.push(region_tr);
+                }
+                continue;
+            }
+            let mut sub = cluster_lines_to_paragraphs(region.lines.clone(), &original);
+            for mut p in sub.drain(..) {
+                p.id = paragraphs.len() as u32;
+                paragraphs.push(p);
+                integrated.push(None);
+            }
+        }
+        (paragraphs, integrated)
+    } else {
+        let paragraphs = cluster_lines_to_paragraphs(out.lines, &original);
+        let integrated = paragraphs
+            .iter()
+            .map(|p| region_translation(&p.source_lines, &out.regions))
+            .collect();
+        (paragraphs, integrated)
+    };
+    let mut paragraphs = paragraphs;
+    let base = Arc::new(analyze_and_inpaint(&original, &mut paragraphs));
+    let mut doc = Document::new(
+        TranslationOverlaySession {
+            image_width: w,
+            image_height: h,
+            dpi_scale: 1.,
+            original_image: original,
+            inpainted_image: base.clone(),
+            rendered_image: base,
+            view_mode: OverlayViewMode::Translated,
+            paragraphs,
+            hovered_para_id: None,
+            selection: None,
+        },
+        integrated,
+    );
+    doc.ocr_offline = ocr_offline;
+    doc
+}
+
+/// Streaming screenshot pipeline: for long multi-paragraph local-OCR screenshots,
+/// emits a `Partial` document with the top 1–2 paragraphs translated and rendered
+/// as soon as priority recognition finishes, then emits `Done` with the full
+/// document (reusing cached translations for the already-translated paragraphs).
+pub fn process_stream(
+    screen: Arc<RgbaImage>,
+    region: [u32; 4],
+    ocr_only: bool,
+    cfg: Arc<AppConfig>,
+    index: usize,
+    allow_race: bool,
+) -> tokio::sync::mpsc::UnboundedReceiver<StreamEvent> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let prefer_local = !ocr_only
+            && (cfg.default_ocr_id == "local-oar"
+                || cfg
+                    .ocr_profiles
+                    .iter()
+                    .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar));
+        if !prefer_local {
+            let res = process_with_race(screen, region, ocr_only, cfg, index, allow_race)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(StreamEvent::Done(res));
+            return;
+        }
+        let [x, y, w, h] = region;
+        let t0 = Instant::now();
+        let original = match tokio::task::spawn_blocking(move || {
+            Arc::new(imageops::crop_imm(&*screen, x, y, w, h).to_image())
+        })
+        .await
+        {
+            Ok(img) => img,
+            Err(e) => {
+                let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
+                return;
+            }
+        };
+
+        let ocr_start = Instant::now();
+        let src_for_rgb = original.clone();
+        let rgb = match tokio::task::spawn_blocking(move || rgba_to_rgb(&src_for_rgb)).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
+                return;
+            }
+        };
+
+        let final_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<scano_ocr::OcrOutput>();
+        let partial_task = {
+            let tx = tx.clone();
+            let original = original.clone();
+            let cfg = cfg.clone();
+            let final_sent = final_sent.clone();
+            tokio::spawn(async move {
+                if let Some(mut partial_out) = prx.recv().await {
+                    partial_out.lines.retain(|l| !l.text.trim().is_empty());
+                    if partial_out.lines.is_empty()
+                        || final_sent.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    let doc = match tokio::task::spawn_blocking(move || {
+                        build_document_from_ocr(partial_out, original, w, h, true)
+                    })
+                    .await
+                    {
+                        Ok(d) if !d.session.paragraphs.is_empty() => d,
+                        _ => return,
+                    };
+                    if let Ok((Output::Image(rendered), _, _, _)) =
+                        translate_timed(doc, cfg, index, allow_race).await
+                    {
+                        if !final_sent.load(std::sync::atomic::Ordering::Acquire) {
+                            eprintln!(
+                                "[scano] stream first-batch ready in {}ms ({} paragraphs)",
+                                t0.elapsed().as_millis(),
+                                rendered.session.paragraphs.len()
+                            );
+                            let _ = tx.send(StreamEvent::Partial(rendered));
+                        }
+                    }
+                }
+            })
+        };
+
+        let local_res = recognize_local_rgb_streaming(rgb, move |partial| {
+            let _ = ptx.send(partial);
+        })
+        .await;
+
+        let mut out = match local_res {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("OCR local-oar: {e}");
+                final_sent.store(true, std::sync::atomic::Ordering::Release);
+                partial_task.abort();
+                // Fall back to standard pipeline (cloud OCR fallback).
+                let res = process_with_race(
+                    original,
+                    [0, 0, w, h],
+                    ocr_only,
+                    cfg,
+                    index,
+                    allow_race,
+                )
+                .await
+                .map_err(|e| e.to_string());
+                let _ = tx.send(StreamEvent::Done(res));
+                return;
+            }
+        };
+        let ocr_ms = ocr_start.elapsed().as_millis();
+        out.lines.retain(|l| !l.text.trim().is_empty());
+        if out.lines.is_empty() {
+            final_sent.store(true, std::sync::atomic::Ordering::Release);
+            let _ = tx.send(StreamEvent::Done(Err("未识别到文字".into())));
+            return;
+        }
+        // Let the first-batch translation finish populating the cache if it's almost done
+        // (up to 40ms wait is negligible, otherwise proceed immediately).
+        let inpaint_start = Instant::now();
+        let doc = match tokio::task::spawn_blocking(move || {
+            build_document_from_ocr(out, original, w, h, true)
+        })
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                final_sent.store(true, std::sync::atomic::Ordering::Release);
+                let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
+                return;
+            }
+        };
+        let inpaint_ms = inpaint_start.elapsed().as_millis();
+        if doc.session.paragraphs.is_empty() {
+            final_sent.store(true, std::sync::atomic::Ordering::Release);
+            let _ = tx.send(StreamEvent::Done(Err("未找到有效文字区域".into())));
+            return;
+        }
+        let res = translate_timed(doc, cfg, index, allow_race).await;
+        final_sent.store(true, std::sync::atomic::Ordering::Release);
+        match res {
+            Ok((output, tr_id, translate_ms, raster_ms)) => {
+                let render_ms = inpaint_ms + raster_ms;
+                eprintln!(
+                    "[scano] ocr(local-oar)={ocr_ms}ms translate({tr_id})={translate_ms}ms render={render_ms}ms total={}ms",
+                    t0.elapsed().as_millis()
+                );
+                let _ = tx.send(StreamEvent::Done(Ok(output)));
+            }
+            Err(e) => {
+                let _ = tx.send(StreamEvent::Done(Err(e.to_string())));
+            }
+        }
+    });
+    rx
+}
+
+#[allow(dead_code)]
 pub async fn process(screen: Arc<RgbaImage>, region: [u32; 4],
     ocr_only: bool, cfg: Arc<AppConfig>, index: usize)
     -> Result<Output, Error> {
@@ -271,82 +530,7 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     }
     let inpaint_start = Instant::now();
     let doc = tokio::task::spawn_blocking(move || {
-        let has_region_lines = out
-            .regions
-            .iter()
-            .any(|r| r.lines.iter().any(|l| !l.text.trim().is_empty()));
-        let (mut paragraphs, integrated) = if has_region_lines {
-            let mut paragraphs = Vec::new();
-            let mut integrated = Vec::new();
-            for region in &out.regions {
-                let region_tr = region
-                    .translated_text
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned);
-                let trusted_local = out.provider_id == "local-oar" && is_trusted_doclayout_region(region);
-                if region_tr.is_some() || trusted_local {
-                    if let Some(mut p) = scano_core::layout::paragraph_from_region_with_line_height(
-                        region.lines.clone(),
-                        region.line_height,
-                        &original,
-                    ) {
-                        // Conservative whole-paragraph heading bold: only when DocLayout is
-                        // highly confident (>= 0.80), strictly a single short line (<= 60 chars),
-                        // and does not end with sentence punctuation. Never bold body paragraphs.
-                        let is_confident_title = matches!(
-                            region.layout_kind.as_deref(),
-                            Some("doc_title" | "paragraph_title")
-                        ) && region.layout_score.unwrap_or(0.0) >= 0.80;
-                        let trimmed_src = p.source_text.trim();
-                        let ends_punct = trimmed_src
-                            .chars()
-                            .last()
-                            .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
-                        if is_confident_title
-                            && p.source_lines.len() == 1
-                            && trimmed_src.chars().count() <= 60
-                            && !ends_punct
-                        {
-                            p.style.is_heading = true;
-                        }
-                        p.id = paragraphs.len() as u32;
-                        paragraphs.push(p);
-                        integrated.push(region_tr);
-                    }
-                    continue;
-                }
-                let mut sub = cluster_lines_to_paragraphs(region.lines.clone(), &original);
-                for mut p in sub.drain(..) {
-                    p.id = paragraphs.len() as u32;
-                    paragraphs.push(p);
-                    integrated.push(None);
-                }
-            }
-            (paragraphs, integrated)
-        } else {
-            let paragraphs = cluster_lines_to_paragraphs(out.lines, &original);
-            let integrated = paragraphs
-                .iter()
-                .map(|p| region_translation(&p.source_lines, &out.regions))
-                .collect();
-            (paragraphs, integrated)
-        };
-        let base = Arc::new(analyze_and_inpaint(&original, &mut paragraphs));
-        let mut doc = Document::new(TranslationOverlaySession {
-            image_width: w,
-            image_height: h,
-            dpi_scale: 1.,
-            original_image: original,
-            inpainted_image: base.clone(),
-            rendered_image: base,
-            view_mode: OverlayViewMode::Translated,
-            paragraphs,
-            hovered_para_id: None,
-            selection: None,
-        }, integrated);
-        doc.ocr_offline = ocr_offline;
-        doc
+        build_document_from_ocr(out, original, w, h, ocr_offline)
     }).await?;
     let inpaint_ms = inpaint_start.elapsed().as_millis();
     if doc.session.paragraphs.is_empty() {
@@ -392,6 +576,23 @@ async fn recognize_local_rgb(rgb: RgbImage) -> Result<scano_ocr::OcrOutput, scan
     #[cfg(not(target_os = "linux"))]
     {
         local_ocr_engine().recognize_rgb(rgb).await
+    }
+}
+
+async fn recognize_local_rgb_streaming<F>(
+    rgb: RgbImage,
+    on_partial: F,
+) -> Result<scano_ocr::OcrOutput, scano_ocr::OcrError>
+where
+    F: FnMut(scano_ocr::OcrOutput) + Send + 'static,
+{
+    #[cfg(target_os = "linux")]
+    {
+        local_ocr_worker().recognize_rgb_streaming(rgb, on_partial).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        local_ocr_engine().recognize_rgb_streaming(rgb, on_partial).await
     }
 }
 

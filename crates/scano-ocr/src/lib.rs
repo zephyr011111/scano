@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod onnx_opt;
 pub mod local;
 pub use local::*;
 pub mod worker;

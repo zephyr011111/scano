@@ -19,6 +19,7 @@ scano-cloud-auth = { path = "../scano-translate/auth" }
 time = "0.3"
 oar-ocr = { version = "0.12.0", default-features = false, features = ["simd"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std", "ndarray", "half", "api-22"] }
+rayon = "1"
 flate2 = "1"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }

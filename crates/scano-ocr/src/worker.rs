@@ -9,9 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+const STREAM_FLAG: u32 = 1 << 31;
+
 #[derive(Serialize, Deserialize)]
 struct WorkerReply {
     ok: bool,
+    #[serde(default)]
+    is_partial: bool,
     lines: Vec<OcrLine>,
     #[serde(default)]
     regions: Vec<OcrRegionResult>,
@@ -72,6 +76,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
                     Err(e) => {
                         let reply = WorkerReply {
                             ok: false,
+                            is_partial: false,
                             lines: Vec::new(),
                             regions: Vec::new(),
                             error: Some(e.to_string()),
@@ -87,6 +92,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
             let ep = engine.as_ref().map_or_else(|| "none".into(), |(_, e)| e.clone());
             let reply = WorkerReply {
                 ok: true,
+                is_partial: false,
                 lines: Vec::new(),
                 regions: Vec::new(),
                 error: None,
@@ -97,6 +103,8 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
             write_frame(&mut w, &bytes)?;
             continue;
         }
+        let streaming = (width & STREAM_FLAG) != 0;
+        let width = width & !STREAM_FLAG;
         if width == 0 || height == 0 {
             break;
         }
@@ -107,6 +115,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
         if len != expected {
             let reply = WorkerReply {
                 ok: false,
+                is_partial: false,
                 lines: Vec::new(),
                 regions: Vec::new(),
                 error: Some("invalid RGB frame size".into()),
@@ -127,6 +136,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
                 Err(e) => {
                     let reply = WorkerReply {
                         ok: false,
+                        is_partial: false,
                         lines: Vec::new(),
                         regions: Vec::new(),
                         error: Some(e.to_string()),
@@ -141,26 +151,50 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
         }
         let (ocr, ep) = engine.as_ref().unwrap();
         let reply = match RgbImage::from_raw(width, height, buf) {
-            Some(rgb) => match local::predict_rgb_inner(ocr, rgb) {
-                Ok(out) => WorkerReply {
-                    ok: true,
-                    lines: out.lines,
-                    regions: out.regions,
-                    error: None,
-                    ep: ep.clone(),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                },
-                Err(e) => WorkerReply {
-                    ok: false,
-                    lines: Vec::new(),
-                    regions: Vec::new(),
-                    error: Some(e.to_string()),
-                    ep: ep.clone(),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                },
-            },
+            Some(rgb) => {
+                let res = if streaming {
+                    let ep_partial = ep.clone();
+                    let mut emit = |partial: OcrOutput| {
+                        let p_reply = WorkerReply {
+                            ok: true,
+                            is_partial: true,
+                            lines: partial.lines,
+                            regions: partial.regions,
+                            error: None,
+                            ep: ep_partial.clone(),
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                        };
+                        let bytes = serde_json::to_vec(&p_reply).unwrap_or_default();
+                        let _ = write_frame(&mut w, &bytes);
+                    };
+                    local::predict_rgb_streaming_inner(ocr, rgb, Some(&mut emit))
+                } else {
+                    local::predict_rgb_inner(ocr, rgb)
+                };
+                match res {
+                    Ok(out) => WorkerReply {
+                        ok: true,
+                        is_partial: false,
+                        lines: out.lines,
+                        regions: out.regions,
+                        error: None,
+                        ep: ep.clone(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    },
+                    Err(e) => WorkerReply {
+                        ok: false,
+                        is_partial: false,
+                        lines: Vec::new(),
+                        regions: Vec::new(),
+                        error: Some(e.to_string()),
+                        ep: ep.clone(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    },
+                }
+            }
             None => WorkerReply {
                 ok: false,
+                is_partial: false,
                 lines: Vec::new(),
                 regions: Vec::new(),
                 error: Some("RGB buffer mismatch".into()),
@@ -314,8 +348,12 @@ impl WorkerOcrClient {
         })
     }
 
-    fn call_once(proc: &mut ChildProcess, rgb: &RgbImage) -> Result<WorkerReply, OcrError> {
-        let w = rgb.width();
+    fn call_once(
+        proc: &mut ChildProcess,
+        rgb: &RgbImage,
+        mut on_partial: Option<&mut dyn FnMut(OcrOutput)>,
+    ) -> Result<WorkerReply, OcrError> {
+        let w = rgb.width() | if on_partial.is_some() { STREAM_FLAG } else { 0 };
         let h = rgb.height();
         let raw = rgb.as_raw();
         let len = u32::try_from(raw.len())
@@ -329,14 +367,47 @@ impl WorkerOcrClient {
             .and_then(|()| proc.stdin.write_all(raw))
             .and_then(|()| proc.stdin.flush())
             .map_err(|e| OcrError::Provider(e.to_string()))?;
-        let frame = read_frame(&mut proc.stdout)
-            .map_err(|e| OcrError::Provider(e.to_string()))?
-            .ok_or_else(|| OcrError::Provider("OCR worker exited unexpectedly".into()))?;
-        serde_json::from_slice::<WorkerReply>(&frame)
-            .map_err(|e| OcrError::Provider(e.to_string()))
+        loop {
+            let frame = read_frame(&mut proc.stdout)
+                .map_err(|e| OcrError::Provider(e.to_string()))?
+                .ok_or_else(|| OcrError::Provider("OCR worker exited unexpectedly".into()))?;
+            let reply = serde_json::from_slice::<WorkerReply>(&frame)
+                .map_err(|e| OcrError::Provider(e.to_string()))?;
+            if reply.ok && reply.is_partial {
+                if let Some(cb) = on_partial.as_mut() {
+                    cb(OcrOutput {
+                        lines: reply.lines,
+                        regions: reply.regions,
+                        provider_id: "local-oar".into(),
+                        ..Default::default()
+                    });
+                }
+                continue;
+            }
+            return Ok(reply);
+        }
     }
 
     pub async fn recognize_rgb(&self, rgb: RgbImage) -> Result<OcrOutput, OcrError> {
+        self.recognize_rgb_inner(rgb, None).await
+    }
+
+    pub async fn recognize_rgb_streaming<F>(
+        &self,
+        rgb: RgbImage,
+        on_partial: F,
+    ) -> Result<OcrOutput, OcrError>
+    where
+        F: FnMut(OcrOutput) + Send + 'static,
+    {
+        self.recognize_rgb_inner(rgb, Some(Box::new(on_partial))).await
+    }
+
+    async fn recognize_rgb_inner(
+        &self,
+        rgb: RgbImage,
+        mut on_partial: Option<Box<dyn FnMut(OcrOutput) + Send + 'static>>,
+    ) -> Result<OcrOutput, OcrError> {
         let state = self.state.clone();
         let dir = self.models_dir.clone();
         let timeout = self.idle_timeout;
@@ -347,7 +418,10 @@ impl WorkerOcrClient {
             }
             let first_try = {
                 let p = guard.proc.as_mut().unwrap();
-                Self::call_once(p, &rgb)
+                let cb = on_partial
+                    .as_mut()
+                    .map(|b| b.as_mut() as &mut dyn FnMut(OcrOutput));
+                Self::call_once(p, &rgb, cb)
             };
             let reply = match first_try {
                 Ok(r) if r.ok => r,
@@ -359,7 +433,10 @@ impl WorkerOcrClient {
                     if was_gpu {
                         eprintln!("[scano-ocr] GPU worker failed, retrying once on CPU worker");
                         let mut cpu_proc = Self::spawn(&dir, true)?;
-                        let retry = Self::call_once(&mut cpu_proc, &rgb)?;
+                        let cb = on_partial
+                            .as_mut()
+                            .map(|b| b.as_mut() as &mut dyn FnMut(OcrOutput));
+                        let retry = Self::call_once(&mut cpu_proc, &rgb, cb)?;
                         guard.proc = Some(cpu_proc);
                         retry
                     } else {

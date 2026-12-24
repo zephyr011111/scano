@@ -1,11 +1,22 @@
-use super::{OcrEngine, OcrError, OcrLine, OcrOutput, OcrRegionResult, RectF};
+use super::{OcrEngine, OcrError, OcrLine, OcrOutput, OcrRegionResult, RectF, onnx_opt};
 use async_trait::async_trait;
 use oar_ocr::{
-    oarocr::{OAROCR, OAROCRBuilder},
-    predictors::LayoutDetectionPredictor,
-    processors::BoundingBox,
+    predictors::{LayoutDetectionPredictor, TextDetectionPredictor},
+    processors::{BoundingBox, CTCLabelDecode},
+    utils::BBoxCrop,
 };
-use std::{fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
+use ort::{
+    session::{Session, builder::GraphOptimizationLevel},
+    value::Tensor,
+};
+use rayon::prelude::*;
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 const LIB: &str = if cfg!(windows) {"onnxruntime.dll"} else {"libonnxruntime.so"};
 const WEBGPU_LIB: &str = "libonnxruntime_providers_webgpu.so";
@@ -90,6 +101,19 @@ fn provider(e: impl std::fmt::Display) -> OcrError {
     OcrError::Provider(e.to_string())
 }
 
+/// Detection long-side cap: keeps 1080p/2K screenshots lossless while cutting
+/// 4K full-screen DBNet compute by ~60%+. Recognition crops always come from the
+/// original full-resolution RGB buffer so small-text accuracy is unaffected.
+const DET_MAX_SIDE_LEN: u32 = 1920;
+
+/// Fixed recognition width ladder (multiples of 64/128) so WebGPU / DirectML
+/// buffer pools and compiled shaders stay warm across screenshots with varying
+/// line lengths, while preventing a single very long line from inflating padding
+/// for short lines.
+const REC_HEIGHT: usize = 48;
+const REC_MAX_WIDTH: usize = 3200;
+const REC_WIDTH_BUCKETS: [usize; 8] = [320, 480, 640, 896, 1280, 1600, 2048, REC_MAX_WIDTH];
+
 fn ppocrv6_det_config() -> oar_ocr::predictors::TextDetectionConfig {
     oar_ocr::predictors::TextDetectionConfig {
         score_threshold: 0.3,
@@ -98,21 +122,340 @@ fn ppocrv6_det_config() -> oar_ocr::predictors::TextDetectionConfig {
         max_candidates: 3000,
         limit_side_len: Some(64),
         limit_type: Some(oar_ocr::processors::LimitType::Min),
-        max_side_len: Some(4000),
+        max_side_len: Some(DET_MAX_SIDE_LEN),
     }
 }
 
-fn build_with_ort_cfg(
+fn bucket_width_for(resized_w: usize) -> usize {
+    for &b in &REC_WIDTH_BUCKETS {
+        if resized_w <= b {
+            return b;
+        }
+    }
+    REC_MAX_WIDTH
+}
+
+fn resized_rec_width(w: u32, h: u32) -> usize {
+    let ratio = w as f32 / h.max(1) as f32;
+    ((REC_HEIGHT as f32 * ratio).ceil() as usize).clamp(1, REC_MAX_WIDTH)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecEp {
+    Cpu,
+    #[cfg(target_os = "linux")]
+    Cuda,
+    #[cfg(target_os = "linux")]
+    WebGpu,
+    #[cfg(windows)]
+    DirectMl,
+}
+
+struct FastRecognizer {
+    session: Mutex<Session>,
+    input_name: String,
+    chars: Vec<char>,
+    blank_index: usize,
+    gpu_argmax: bool,
+    max_batch: usize,
+}
+
+impl FastRecognizer {
+    fn build_session(
+        env: &ort::environment::Environment,
+        model_path: &Path,
+        ep: RecEp,
+        threads: usize,
+    ) -> Result<Session, OcrError> {
+        let mut builder = Session::builder(env)
+            .map_err(provider)?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(provider)?
+            .with_intra_threads(threads)
+            .map_err(provider)?
+            .with_inter_threads(1)
+            .map_err(provider)?;
+
+        match ep {
+            RecEp::Cpu => {
+                builder = builder
+                    .with_parallel_execution(false)
+                    .map_err(provider)?
+                    .with_memory_pattern(true)
+                    .map_err(provider)?;
+            }
+            #[cfg(target_os = "linux")]
+            RecEp::Cuda => {
+                builder = builder
+                    .with_execution_providers([
+                        ort::ep::CUDA::default().with_device_id(0).build(),
+                        ort::ep::CPU::default().build(),
+                    ])
+                    .map_err(provider)?;
+            }
+            #[cfg(target_os = "linux")]
+            RecEp::WebGpu => {
+                builder = builder
+                    .with_execution_providers([
+                        ort::ep::WebGPU::default()
+                            .with_storage_buffer_cache_mode(ort::ep::webgpu::BufferCacheMode::Bucket)
+                            .with_uniform_buffer_cache_mode(ort::ep::webgpu::BufferCacheMode::Bucket)
+                            .with_validation_mode(ort::ep::webgpu::ValidationMode::Disabled)
+                            .build(),
+                        ort::ep::CPU::default().build(),
+                    ])
+                    .map_err(provider)?;
+            }
+            #[cfg(windows)]
+            RecEp::DirectMl => {
+                builder = builder
+                    .with_execution_providers([
+                        ort::ep::DirectML::default().build(),
+                        ort::ep::CPU::default().build(),
+                    ])
+                    .map_err(provider)?;
+            }
+        }
+        builder.commit_from_file(model_path).map_err(provider)
+    }
+
+    fn load(
+        env: &ort::environment::Environment,
+        dir: &Path,
+        ep: RecEp,
+        threads: usize,
+        max_batch: usize,
+    ) -> Result<Self, OcrError> {
+        let dict_raw = fs::read_to_string(dir.join(FILES[2])).map_err(provider)?;
+        let dict_lines: Vec<String> = dict_raw.lines().map(str::to_owned).collect();
+        let decoder = CTCLabelDecode::from_string_list(Some(&dict_lines), true, false);
+        let chars = decoder.get_character_list().to_vec();
+        let blank_index = decoder.get_blank_index();
+
+        let try_argmax = ep != RecEp::Cpu
+            && !std::env::var("SCANO_OCR_NO_ARGMAX").is_ok_and(|v| v == "1");
+        let (session, gpu_argmax) = if try_argmax
+            && let Some(argmax_path) = onnx_opt::ensure_rec_argmax_model(dir)
+        {
+            match Self::build_session(env, &argmax_path, ep, threads) {
+                Ok(s) if s.outputs().len() == 2 => (s, true),
+                Ok(_) => (
+                    Self::build_session(env, &dir.join(FILES[1]), ep, threads)?,
+                    false,
+                ),
+                Err(e) => {
+                    eprintln!("[scano-ocr] GPU-ArgMax rec session failed ({e}), falling back to raw rec.onnx");
+                    (
+                        Self::build_session(env, &dir.join(FILES[1]), ep, threads)?,
+                        false,
+                    )
+                }
+            }
+        } else {
+            (
+                Self::build_session(env, &dir.join(FILES[1]), ep, threads)?,
+                false,
+            )
+        };
+
+        let input_name = session
+            .inputs()
+            .first()
+            .map(|i| i.name().to_owned())
+            .unwrap_or_else(|| "x".into());
+
+        Ok(Self {
+            session: Mutex::new(session),
+            input_name,
+            chars,
+            blank_index,
+            gpu_argmax,
+            max_batch: max_batch.max(1),
+        })
+    }
+
+    fn decode_row(&self, indices: &[usize], probs: &[f32]) -> (String, f32) {
+        let mut text = String::new();
+        let mut score_sum = 0.0f32;
+        let mut count = 0usize;
+        let mut prev = usize::MAX;
+        for (t, (&idx, &prob)) in indices.iter().zip(probs.iter()).enumerate() {
+            if idx != self.blank_index && (t == 0 || idx != prev) {
+                if let Some(&ch) = self.chars.get(idx) {
+                    text.push(ch);
+                    score_sum += prob;
+                    count += 1;
+                }
+            }
+            prev = idx;
+        }
+        let score = if count > 0 {
+            score_sum / count as f32
+        } else {
+            0.0
+        };
+        (text, score)
+    }
+
+    fn run_bucket(&self, crops: &[&image::RgbImage], bucket_w: usize) -> Result<Vec<(String, f32)>, OcrError> {
+        let batch = crops.len();
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        let plane = REC_HEIGHT * bucket_w;
+        let image_len = 3 * plane;
+        let mut data = vec![0.0f32; batch * image_len];
+
+        data.par_chunks_mut(image_len)
+            .zip(crops.par_iter())
+            .for_each(|(dst, img)| {
+                let rw = resized_rec_width(img.width(), img.height()).min(bucket_w);
+                let resized = image::imageops::resize(
+                    *img,
+                    rw as u32,
+                    REC_HEIGHT as u32,
+                    image::imageops::FilterType::Triangle,
+                );
+                let raw = resized.as_raw();
+                let (c0, rest) = dst.split_at_mut(plane);
+                let (c1, c2) = rest.split_at_mut(plane);
+                const SCALE: f32 = 2.0 / 255.0;
+                for y in 0..REC_HEIGHT {
+                    let src_row = &raw[y * rw * 3..(y + 1) * rw * 3];
+                    let dst_off = y * bucket_w;
+                    let r0 = &mut c0[dst_off..dst_off + rw];
+                    let r1 = &mut c1[dst_off..dst_off + rw];
+                    let r2 = &mut c2[dst_off..dst_off + rw];
+                    for x in 0..rw {
+                        let px = &src_row[x * 3..x * 3 + 3];
+                        // PaddleOCR PP-OCRv6 expects BGR normalized to [-1, 1].
+                        r0[x] = f32::from(px[2]) * SCALE - 1.0;
+                        r1[x] = f32::from(px[1]) * SCALE - 1.0;
+                        r2[x] = f32::from(px[0]) * SCALE - 1.0;
+                    }
+                }
+            });
+
+        let input = Tensor::from_array(([batch, 3, REC_HEIGHT, bucket_w], data)).map_err(provider)?;
+        let mut session = self.session.lock().map_err(provider)?;
+        let outputs = session
+            .run(ort::inputs![self.input_name.as_str() => input])
+            .map_err(provider)?;
+
+        if self.gpu_argmax {
+            let (idx_shape, idx_data) = outputs[onnx_opt::CTC_INDICES_OUTPUT]
+                .try_extract_tensor::<i64>()
+                .map_err(provider)?;
+            let (_, max_data) = outputs[onnx_opt::CTC_MAXIMA_OUTPUT]
+                .try_extract_tensor::<f32>()
+                .map_err(provider)?;
+            let b_out = idx_shape.first().copied().unwrap_or(0) as usize;
+            let seq_len = idx_shape.get(1).copied().unwrap_or(0) as usize;
+            let expected = b_out.saturating_mul(seq_len);
+            if idx_data.len() < expected || max_data.len() < expected {
+                return Err(provider(format!(
+                    "GPU-ArgMax output length mismatch: idx={} max={} expected={expected}",
+                    idx_data.len(),
+                    max_data.len()
+                )));
+            }
+            let mut results = Vec::with_capacity(b_out);
+            let mut row_idx = vec![0usize; seq_len];
+            for b in 0..b_out {
+                let off = b * seq_len;
+                for t in 0..seq_len {
+                    row_idx[t] = idx_data[off + t].max(0) as usize;
+                }
+                results.push(self.decode_row(&row_idx, &max_data[off..off + seq_len]));
+            }
+            Ok(results)
+        } else {
+            let (shape, logits) = outputs[0].try_extract_tensor::<f32>().map_err(provider)?;
+            if shape.len() != 3 {
+                return Err(provider(format!("unexpected rec output shape {shape:?}")));
+            }
+            let (b_out, seq_len, vocab) = (shape[0] as usize, shape[1] as usize, shape[2] as usize);
+            let results: Vec<(String, f32)> = (0..b_out)
+                .into_par_iter()
+                .map(|b| {
+                    let mut row_idx = Vec::with_capacity(seq_len);
+                    let mut row_prob = Vec::with_capacity(seq_len);
+                    let base = b * seq_len * vocab;
+                    for t in 0..seq_len {
+                        let slice = &logits[base + t * vocab..base + (t + 1) * vocab];
+                        let mut best_i = 0usize;
+                        let mut best_v = f32::NEG_INFINITY;
+                        for (i, &v) in slice.iter().enumerate() {
+                            if v > best_v {
+                                best_v = v;
+                                best_i = i;
+                            }
+                        }
+                        row_idx.push(best_i);
+                        row_prob.push(best_v);
+                    }
+                    self.decode_row(&row_idx, &row_prob)
+                })
+                .collect();
+            Ok(results)
+        }
+    }
+
+    fn recognize_crops(&self, crops: &[image::RgbImage]) -> Result<Vec<(String, f32)>, OcrError> {
+        if crops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, crop) in crops.iter().enumerate() {
+            let rw = resized_rec_width(crop.width(), crop.height());
+            buckets.entry(bucket_width_for(rw)).or_default().push(i);
+        }
+        // Coalesce tiny adjacent buckets (e.g., 1-2 lines at 480px next to 640px)
+        // to minimize WebGPU/DirectML per-dispatch latency while bounding padding
+        // overhead to <= 1.5x width.
+        let mut merged: Vec<(usize, Vec<usize>)> = Vec::with_capacity(buckets.len());
+        for (bw, idxs) in buckets {
+            if let Some((prev_w, prev_idxs)) = merged.last_mut() {
+                if bw * 2 <= *prev_w * 3
+                    && prev_idxs.len() + idxs.len() <= self.max_batch
+                    && (prev_idxs.len() <= 3 || idxs.len() <= 3)
+                {
+                    *prev_w = bw;
+                    prev_idxs.extend(idxs);
+                    continue;
+                }
+            }
+            merged.push((bw, idxs));
+        }
+        let mut out = vec![(String::new(), 0.0f32); crops.len()];
+        for (bucket_w, indices) in merged {
+            for chunk in indices.chunks(self.max_batch) {
+                let refs: Vec<&image::RgbImage> = chunk.iter().map(|&i| &crops[i]).collect();
+                let res = self.run_bucket(&refs, bucket_w)?;
+                for (&orig_idx, item) in chunk.iter().zip(res) {
+                    out[orig_idx] = item;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn warmup_buckets(&self) {
+        // Pre-compile GPU shaders for the two most frequent width buckets (320 & 640).
+        let dummy = image::RgbImage::from_pixel(160, 48, image::Rgb([240, 240, 240]));
+        let _ = self.run_bucket(&[&dummy], 320);
+        let _ = self.run_bucket(&[&dummy], 640);
+    }
+}
+
+fn build_det_predictor(
     dir: &Path,
     ort_cfg: oar_ocr::core::config::OrtSessionConfig,
-    batch_size: usize,
-) -> Result<OAROCR, OcrError> {
-    OAROCRBuilder::new(dir.join(FILES[0]), dir.join(FILES[1]), dir.join(FILES[2]))
-        .ort_session(ort_cfg)
-        .text_detection_config(ppocrv6_det_config())
-        .region_batch_size(batch_size)
-        .with_recognition_width_bucketing(true)
-        .build()
+) -> Result<TextDetectionPredictor, OcrError> {
+    TextDetectionPredictor::builder()
+        .with_config(ppocrv6_det_config())
+        .with_ort_config(ort_cfg)
+        .build(dir.join(FILES[0]))
         .map_err(provider)
 }
 
@@ -151,7 +494,8 @@ pub fn preferred_discrete_vulkan_icd() -> Option<&'static str> {
 }
 
 pub(crate) struct LoadedLocalOcr {
-    ocr: OAROCR,
+    det: TextDetectionPredictor,
+    rec: FastRecognizer,
     layout: Option<LayoutDetectionPredictor>,
 }
 
@@ -191,10 +535,12 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("cpu"));
     // Serialize first initialization, allowing a retry after a failed library load.
-    static INIT: Mutex<OnceLock<()>>=Mutex::new(OnceLock::new());
-    {
-        let initialized = INIT.lock().map_err(provider)?;
-        if initialized.get().is_none() {
+    static ORT_ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+    let env = {
+        let mut guard = ORT_ENV.lock().map_err(provider)?;
+        if let Some(existing) = guard.as_ref() {
+            existing.clone()
+        } else {
             let env = ort::init_from(&dylib).map_err(provider)?.build().map_err(provider)?;
             #[cfg(target_os = "linux")]
             if !force_cpu && has_webgpu_provider(dir) {
@@ -203,10 +549,11 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
                     eprintln!("[scano-ocr] WebGPU EP plugin registration failed: {e}");
                 }
             }
-            oar_ocr::core::inference::set_ort_environment(env).map_err(provider)?;
-            initialized.get_or_init(||());
+            oar_ocr::core::inference::set_ort_environment(env.clone()).map_err(provider)?;
+            *guard = Some(env.clone());
+            env
         }
-    }
+    };
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let physical = (logical / 2).clamp(2, 6);
 
@@ -220,17 +567,21 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
     };
 
     if force_cpu {
-        let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
+        let det = build_det_predictor(dir, cpu_cfg())?;
+        let rec = FastRecognizer::load(&env, dir, RecEp::Cpu, physical, 8)?;
         let layout = load_layout_predictor(dir, physical);
-        eprintln!("[scano-ocr] loaded {} (ep=CPU, threads={physical}, batch=8)", status.model_tag);
-        return Ok((LoadedLocalOcr { ocr, layout }, "CPU".into()));
+        eprintln!(
+            "[scano-ocr] loaded {} (ep=CPU, threads={physical}, batch=8, gpu_argmax={})",
+            status.model_tag, rec.gpu_argmax
+        );
+        return Ok((LoadedLocalOcr { det, rec, layout }, "CPU".into()));
     }
 
     // Try GPU acceleration automatically:
     // - Windows: DirectML (resolved via probe)
     // - Linux: CUDA (if cuDNN + provider present), else WebGPU/Vulkan on discrete GPU
     // Cleanly fall back to tuned CPU execution if the GPU EP fails to initialize.
-    let (gpu_cfg, ep_label) = {
+    let (gpu_cfg, rec_ep, ep_label) = {
         #[cfg(target_os = "linux")]
         {
             if has_cuda_provider(dir) {
@@ -248,7 +599,7 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
                     .with_intra_threads(physical)
                     .with_inter_threads(1);
                 cfg.arena_shrinkage = Some(true);
-                (cfg, "CUDA")
+                (cfg, RecEp::Cuda, "CUDA")
             } else if has_webgpu_provider(dir) && preferred_discrete_vulkan_icd().is_some() {
                 let cfg = oar_ocr::core::config::OrtSessionConfig::new()
                     .with_execution_providers(vec![
@@ -257,9 +608,9 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
                     ])
                     .with_intra_threads(physical)
                     .with_inter_threads(1);
-                (cfg, "WebGPU")
+                (cfg, RecEp::WebGpu, "WebGPU")
             } else {
-                (cpu_cfg(), "CPU")
+                (cpu_cfg(), RecEp::Cpu, "CPU")
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -268,40 +619,53 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
                 .with_intra_threads(physical)
                 .with_inter_threads(1)
                 .resolve_auto();
-            let label = if cfg
+            let is_dml = cfg
                 .get_execution_providers()
                 .iter()
-                .any(|p| matches!(p, oar_ocr::core::config::OrtExecutionProvider::DirectML { .. }))
-            {
-                "DirectML"
+                .any(|p| matches!(p, oar_ocr::core::config::OrtExecutionProvider::DirectML { .. }));
+            #[cfg(windows)]
+            let (ep, label) = if is_dml {
+                (RecEp::DirectMl, "DirectML")
             } else {
-                "CPU"
+                (RecEp::Cpu, "CPU")
             };
-            (cfg, label)
+            #[cfg(not(windows))]
+            let (ep, label) = {
+                let _ = is_dml;
+                (RecEp::Cpu, "CPU")
+            };
+            (cfg, ep, label)
         }
     };
     let uses_gpu = ep_label != "CPU";
     if uses_gpu && let Err(probe_err) = gpu_cfg.verify_execution_providers() {
         eprintln!("[scano-ocr] {ep_label} probe failed ({probe_err}), falling back to CPU");
-        let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
+        let det = build_det_predictor(dir, cpu_cfg())?;
+        let rec = FastRecognizer::load(&env, dir, RecEp::Cpu, physical, 8)?;
         let layout = load_layout_predictor(dir, physical);
-        return Ok((LoadedLocalOcr { ocr, layout }, "CPU".into()));
+        return Ok((LoadedLocalOcr { det, rec, layout }, "CPU".into()));
     }
     let batch = if uses_gpu { 24 } else { 8 };
-    match build_with_ort_cfg(dir, gpu_cfg, batch) {
-        Ok(ocr) => {
+    let build_gpu = || -> Result<(TextDetectionPredictor, FastRecognizer), OcrError> {
+        let det = build_det_predictor(dir, gpu_cfg.clone())?;
+        let rec = FastRecognizer::load(&env, dir, rec_ep, physical, batch)?;
+        Ok((det, rec))
+    };
+    match build_gpu() {
+        Ok((det, rec)) => {
             let layout = load_layout_predictor(dir, physical);
             eprintln!(
-                "[scano-ocr] loaded {} (ep={ep_label}, threads={physical}, batch={batch})",
-                status.model_tag
+                "[scano-ocr] loaded {} (ep={ep_label}, threads={physical}, batch={batch}, gpu_argmax={}, det_cap={DET_MAX_SIDE_LEN})",
+                status.model_tag, rec.gpu_argmax
             );
-            Ok((LoadedLocalOcr { ocr, layout }, ep_label.into()))
+            Ok((LoadedLocalOcr { det, rec, layout }, ep_label.into()))
         }
         Err(gpu_err) if uses_gpu => {
             eprintln!("[scano-ocr] {ep_label} init failed ({gpu_err}), falling back to CPU");
-            let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
+            let det = build_det_predictor(dir, cpu_cfg())?;
+            let rec = FastRecognizer::load(&env, dir, RecEp::Cpu, physical, 8)?;
             let layout = load_layout_predictor(dir, physical);
-            Ok((LoadedLocalOcr { ocr, layout }, "CPU".into()))
+            Ok((LoadedLocalOcr { det, rec, layout }, "CPU".into()))
         }
         Err(e) => Err(e),
     }
@@ -424,10 +788,46 @@ impl LocalOarOcrEngine {
         .await
         .map_err(provider)?
     }
+    pub async fn recognize_rgb_streaming<F>(
+        &self,
+        rgb: image::RgbImage,
+        mut on_partial: F,
+    ) -> Result<OcrOutput, OcrError>
+    where
+        F: FnMut(OcrOutput) + Send + 'static,
+    {
+        let inner = self.inner.clone();
+        let dir = self.models_dir.clone();
+        let timeout = self.idle_timeout;
+        tokio::task::spawn_blocking(move || {
+            let mut state = inner.lock().map_err(provider)?;
+            if state.engine.is_none() {
+                state.engine = Some(Arc::new(load(&dir)?));
+            }
+            let result = predict_rgb_streaming_inner(
+                state.engine.as_ref().unwrap(),
+                rgb,
+                Some(&mut on_partial),
+            );
+            state.generation = state.generation.wrapping_add(1);
+            schedule_unload(&inner, state.generation, timeout);
+            result
+        })
+        .await
+        .map_err(provider)?
+    }
 }
 
 pub(crate) fn predict_rgb_inner(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
-    predict_rgb(loaded, rgb)
+    predict_rgb_streaming_inner(loaded, rgb, None)
+}
+
+pub(crate) fn predict_rgb_streaming_inner(
+    loaded: &LoadedLocalOcr,
+    rgb: image::RgbImage,
+    on_partial: Option<&mut dyn FnMut(OcrOutput)>,
+) -> Result<OcrOutput, OcrError> {
+    predict_rgb_with_stream(loaded, rgb, on_partial)
 }
 
 fn overlap_ratio(line: RectF, region: RectF) -> f32 {
@@ -441,7 +841,8 @@ fn overlap_ratio(line: RectF, region: RectF) -> f32 {
 }
 
 pub(crate) fn warmup_loaded(loaded: &LoadedLocalOcr) {
-    // Draw dark text-like strokes on white so BOTH det and rec GPU shaders compile.
+    // Draw dark text-like strokes on white so DET, common REC buckets (320 & 640),
+    // and layout sessions compile shaders during drag-selection.
     let mut img = image::RgbImage::from_pixel(160, 48, image::Rgb([255, 255, 255]));
     for y in 14..32 {
         for x in (16..140).step_by(6) {
@@ -450,7 +851,8 @@ pub(crate) fn warmup_loaded(loaded: &LoadedLocalOcr) {
             }
         }
     }
-    let _ = predict_rgb(loaded, img);
+    let _ = predict_rgb_with_stream(loaded, img, None);
+    loaded.rec.warmup_buckets();
 }
 
 #[derive(Clone, Debug)]
@@ -626,13 +1028,63 @@ fn build_layout_regions(
     regions
 }
 
+/// Selects the top-most 4–6 lines by vertical reading order for priority
+/// first-batch recognition when a long screenshot has >= 10 lines.
+/// Running without waiting for CPU layout lets GPU DET -> REC start immediately.
+fn select_priority_indices(boxes: &[RectF]) -> Option<Vec<usize>> {
+    if boxes.len() < 10 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| {
+        boxes[a]
+            .y
+            .total_cmp(&boxes[b].y)
+            .then(boxes[a].x.total_cmp(&boxes[b].x))
+    });
+    // Include up to 5 top lines, stopping early if there is a clear paragraph gap
+    // after at least 3 lines so we don't split a paragraph mid-sentence.
+    let mut chosen = Vec::with_capacity(6);
+    for (pos, &idx) in order.iter().enumerate() {
+        if pos >= 3 {
+            let prev = boxes[order[pos - 1]];
+            let cur = boxes[idx];
+            let gap = cur.y - prev.bottom();
+            let line_h = prev.h.max(cur.h).max(1.0);
+            if gap > line_h * 0.65 || chosen.len() >= 6 {
+                break;
+            }
+        }
+        chosen.push(idx);
+    }
+    if chosen.len() < 2 || boxes.len().saturating_sub(chosen.len()) < 4 {
+        return None;
+    }
+    chosen.sort_unstable();
+    Some(chosen)
+}
+
 fn predict_rgb(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
-    let mut out = OcrOutput {provider_id: "local-oar".into(), ..Default::default()};
+    predict_rgb_with_stream(loaded, rgb, None)
+}
+
+fn predict_rgb_with_stream(
+    loaded: &LoadedLocalOcr,
+    rgb: image::RgbImage,
+    mut on_partial: Option<&mut dyn FnMut(OcrOutput)>,
+) -> Result<OcrOutput, OcrError> {
+    let mut out = OcrOutput {
+        provider_id: "local-oar".into(),
+        ..Default::default()
+    };
     let t0 = std::time::Instant::now();
-    let (ocr_res, ocr_ms, layout_candidates, layout_ms) = if let Some(layout_pred) = &loaded.layout {
-        let rgb_for_layout = rgb.clone();
-        std::thread::scope(|s| {
-            let layout_handle = s.spawn(move || {
+
+    // Run PP-DocLayout-M (CPU) concurrently across BOTH DET and REC (GPU) so
+    // GPU recognition starts immediately after DET without stalling for CPU layout.
+    let (det_ms, rec_ms, layout_ms, lines, layout_candidates) = std::thread::scope(|s| -> Result<_, OcrError> {
+        let layout_handle = loaded.layout.as_ref().map(|layout_pred| {
+            let rgb_for_layout = rgb.clone();
+            s.spawn(move || {
                 let tl = std::time::Instant::now();
                 let cands = layout_pred.predict(&[rgb_for_layout]).ok().map(|res| {
                     res.elements
@@ -654,36 +1106,123 @@ fn predict_rgb(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutpu
                         .collect::<Vec<_>>()
                 });
                 (cands.unwrap_or_default(), tl.elapsed().as_millis())
-            });
-            let to = std::time::Instant::now();
-            let ocr_res = loaded.ocr.predict(&[rgb]);
-            let ocr_ms = to.elapsed().as_millis();
-            let (cands, layout_ms) = layout_handle.join().unwrap_or_default();
-            (ocr_res, ocr_ms, cands, layout_ms)
-        })
-    } else {
-        let to = std::time::Instant::now();
-        let ocr_res = loaded.ocr.predict(&[rgb]);
-        (ocr_res, to.elapsed().as_millis(), Vec::new(), 0)
-    };
-    for page in ocr_res.map_err(provider)? {
-        for region in page.text_regions {
-            let Some(text) = region.text.filter(|s|!s.trim().is_empty()) else {
-                continue
-            };
-            let bbox = rect(&region.bounding_box);
-            let line = OcrLine {bbox, text: text.to_string(), confidence: region.confidence.unwrap_or_default()};
-            out.lines.push(line);
+            })
+        });
+
+        let td = std::time::Instant::now();
+        let det_res = loaded.det.predict_refs(&[&rgb]);
+        let det_ms = td.elapsed().as_millis();
+
+        let detections = det_res
+            .map_err(provider)?
+            .detections
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+
+        if detections.is_empty() {
+            let (cands, layout_ms) = layout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Ok((det_ms, 0u128, layout_ms, Vec::new(), cands));
         }
-    }
+
+        // Perspective-corrected crops from the lossless RGB source image.
+        let bboxes: Vec<BoundingBox> = detections.into_iter().map(|d| d.bbox).collect();
+        let cropped = BBoxCrop::batch_crop_rotated_bounding_boxes(&rgb, &bboxes);
+        let mut valid_rects = Vec::with_capacity(bboxes.len());
+        let mut valid_crops = Vec::with_capacity(bboxes.len());
+        for (bbox, crop_res) in bboxes.iter().zip(cropped) {
+            if let Ok(crop) = crop_res {
+                valid_rects.push(rect(bbox));
+                valid_crops.push(crop);
+            }
+        }
+
+        if valid_crops.is_empty() {
+            let (cands, layout_ms) = layout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Ok((det_ms, 0u128, layout_ms, Vec::new(), cands));
+        }
+
+        // Ladder-bucketed GPU-ArgMax recognition (with optional priority first batch).
+        let tr = std::time::Instant::now();
+        let mut recognized: Vec<(String, f32)> = vec![(String::new(), 0.0); valid_crops.len()];
+        if let (Some(cb), Some(priority)) = (
+            on_partial.as_mut(),
+            select_priority_indices(&valid_rects),
+        ) {
+            let mut is_priority = vec![false; valid_crops.len()];
+            let first_crops: Vec<image::RgbImage> = priority
+                .iter()
+                .map(|&i| {
+                    is_priority[i] = true;
+                    valid_crops[i].clone()
+                })
+                .collect();
+            let first_res = loaded.rec.recognize_crops(&first_crops)?;
+            let mut partial_lines = Vec::with_capacity(priority.len());
+            for (&idx, (text, score)) in priority.iter().zip(first_res) {
+                if !text.trim().is_empty() {
+                    partial_lines.push(OcrLine {
+                        bbox: valid_rects[idx],
+                        text: text.clone(),
+                        confidence: score,
+                    });
+                }
+                recognized[idx] = (text, score);
+            }
+            if !partial_lines.is_empty() {
+                cb(OcrOutput {
+                    provider_id: "local-oar".into(),
+                    lines: partial_lines,
+                    ..Default::default()
+                });
+            }
+
+            let rest_indices: Vec<usize> = (0..valid_crops.len())
+                .filter(|&i| !is_priority[i])
+                .collect();
+            let rest_crops: Vec<image::RgbImage> = rest_indices
+                .iter()
+                .map(|&i| valid_crops[i].clone())
+                .collect();
+            let rest_res = loaded.rec.recognize_crops(&rest_crops)?;
+            for (idx, item) in rest_indices.into_iter().zip(rest_res) {
+                recognized[idx] = item;
+            }
+        } else {
+            recognized = loaded.rec.recognize_crops(&valid_crops)?;
+        }
+        let rec_ms = tr.elapsed().as_millis();
+
+        let mut lines = Vec::with_capacity(valid_rects.len());
+        for (bbox, (text, confidence)) in valid_rects.into_iter().zip(recognized) {
+            if !text.trim().is_empty() {
+                lines.push(OcrLine {
+                    bbox,
+                    text,
+                    confidence,
+                });
+            }
+        }
+        let (cands, layout_ms) = layout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok((det_ms, rec_ms, layout_ms, lines, cands))
+    })?;
+
+    out.lines = lines;
     if !layout_candidates.is_empty() {
         out.regions = build_layout_regions(&out.lines, &layout_candidates);
     }
     eprintln!(
-        "[scano-ocr] stages: ocr={ocr_ms}ms layout={layout_ms}ms total={}ms lines={} regions={}",
+        "[scano-ocr] stages: det={det_ms}ms rec={rec_ms}ms layout={layout_ms}ms total={}ms lines={} regions={} gpu_argmax={}",
         t0.elapsed().as_millis(),
         out.lines.len(),
-        out.regions.len()
+        out.regions.len(),
+        loaded.rec.gpu_argmax
     );
     Ok(out)
 }
@@ -709,16 +1248,23 @@ impl OcrEngine for LocalOarOcrEngine {
 
 const MODELS_V6: &str = "https://www.modelscope.cn/api/v1/models/greatv/oar-ocr/repo?Revision=master&FilePath=";
 const DOWNLOAD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MIRROR_UA: &str = "pip/24.0";
 const ORT_VERSION: &str = "1.24.4";
 #[cfg(windows)]
 const ORT_DIRECTML_VERSION: &str = "1.22.1";
+
 #[cfg(target_os = "linux")]
-fn webgpu_wheel_url() -> Option<&'static str> {
-    match std::env::consts::ARCH {
-        "x86_64" => Some("https://files.pythonhosted.org/packages/98/57/656e7b4071d754674fc9f749bcd9dc0229efc685b084ca71932a34d7cad4/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_x86_64.whl"),
-        "aarch64" => Some("https://files.pythonhosted.org/packages/0b/03/9386f307447c5805774f8a870bd1eb0e853db0848a3213d419e17f6f113c/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_aarch64.whl"),
-        _ => None,
-    }
+fn webgpu_wheel_urls() -> Vec<String> {
+    let rel = match std::env::consts::ARCH {
+        "x86_64" => "packages/98/57/656e7b4071d754674fc9f749bcd9dc0229efc685b084ca71932a34d7cad4/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_x86_64.whl",
+        "aarch64" => "packages/0b/03/9386f307447c5805774f8a870bd1eb0e853db0848a3213d419e17f6f113c/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_aarch64.whl",
+        _ => return Vec::new(),
+    };
+    vec![
+        format!("https://mirrors.aliyun.com/pypi/{rel}"),
+        format!("https://pypi.tuna.tsinghua.edu.cn/{rel}"),
+        format!("https://files.pythonhosted.org/{rel}"),
+    ]
 }
 
 #[cfg(not(windows))]
@@ -729,6 +1275,25 @@ fn runtime_package() -> Result<String, OcrError> {
         _ => return Err(provider("当前平台不支持自动下载 ONNX Runtime")),
     };
     Ok(format!("onnxruntime-{platform}-{ORT_VERSION}"))
+}
+
+#[cfg(not(windows))]
+fn runtime_download_sources(package: &str) -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    let wheel_rel = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("packages/6d/ab/5b68110e0460d73fad814d5bd11c7b1ddcce5c37b10177eb264d6a36e331/onnxruntime-1.24.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"),
+        ("linux", "aarch64") => Some("packages/aa/60/c4d1c8043eb42f8a9aa9e931c8c293d289c48ff463267130eca97d13357f/onnxruntime-1.24.4-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"),
+        _ => None,
+    };
+    if let Some(rel) = wheel_rel {
+        sources.push((format!("https://mirrors.aliyun.com/pypi/{rel}"), "runtime.whl".into()));
+        sources.push((format!("https://pypi.tuna.tsinghua.edu.cn/{rel}"), "runtime.whl".into()));
+    }
+    sources.push((
+        format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{package}.tgz"),
+        package.to_owned(),
+    ));
+    sources
 }
 
 #[cfg(windows)]
@@ -742,22 +1307,53 @@ fn runtime_package() -> Result<String, OcrError> {
     Ok(format!("runtimes/{rid}/native/{LIB}"))
 }
 
+#[cfg(windows)]
+fn runtime_download_sources(package: &str) -> Vec<(String, String)> {
+    let rel = format!(
+        "microsoft.ml.onnxruntime.directml/{ORT_DIRECTML_VERSION}/microsoft.ml.onnxruntime.directml.{ORT_DIRECTML_VERSION}.nupkg"
+    );
+    vec![
+        (
+            format!("https://mirrors.huaweicloud.com/repository/nuget/v3/{rel}"),
+            package.to_owned(),
+        ),
+        (
+            format!("https://api.nuget.org/v3-flatcontainer/{rel}"),
+            package.to_owned(),
+        ),
+    ]
+}
+
 #[cfg(not(windows))]
 fn extract_runtime(data: &[u8], package: &str, out: &mut fs::File) -> io::Result<()> {
     if package.ends_with(".whl") {
         let mut archive = zip::ZipArchive::new(io::Cursor::new(data))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let is_webgpu = package == "webgpu.whl";
         for i in 0..archive.len() {
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             let name = entry.name().replace('\\', "/");
-            if name.ends_with(&format!("/{WEBGPU_LIB}")) || name == WEBGPU_LIB {
+            let base = name.rsplit('/').next().unwrap_or("");
+            let matched = if is_webgpu {
+                base == WEBGPU_LIB
+            } else {
+                base == LIB || base.starts_with("libonnxruntime.so.")
+            };
+            if matched {
                 io::copy(&mut entry, out)?;
                 return Ok(());
             }
         }
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing libonnxruntime_providers_webgpu.so in wheel"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            if is_webgpu {
+                "missing libonnxruntime_providers_webgpu.so in wheel"
+            } else {
+                "missing libonnxruntime.so in wheel"
+            },
+        ));
     }
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
     for entry in archive.entries()?{
@@ -816,16 +1412,36 @@ fn install(dir: &Path, name: &str, data: &[u8], package: Option<&str>) -> io::Re
     result
 }
 
+async fn fetch_first_ok(
+    client: &reqwest::Client,
+    sources: &[(String, String)],
+    ua: &str,
+) -> Result<(Vec<u8>, String), OcrError> {
+    let mut last_err = None;
+    for (url, tag) in sources {
+        match client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, ua)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(resp) => match resp.bytes().await {
+                Ok(data) if !data.is_empty() => return Ok((data.to_vec(), tag.clone())),
+                Ok(_) => last_err = Some(provider(format!("empty response from {url}"))),
+                Err(e) => last_err = Some(e.into()),
+            },
+            Err(e) => {
+                eprintln!("[scano-ocr] mirror {url} failed ({e}), trying next...");
+                last_err = Some(e.into());
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| provider("no download mirror available")))
+}
+
 pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, OcrError> {
     let package = runtime_package()?;
-    #[cfg(windows)]
-    let runtime = format!(
-        "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/{ORT_DIRECTML_VERSION}/microsoft.ml.onnxruntime.directml.{ORT_DIRECTML_VERSION}.nupkg"
-    );
-    #[cfg(not(windows))]
-    let runtime = format!(
-        "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{package}.tgz"
-    );
     tokio::fs::create_dir_all(dir).await.map_err(provider)?;
     let client = crate::apply_proxy(
         reqwest::Client::builder()
@@ -833,28 +1449,40 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
             .timeout(Duration::from_secs(300)),
     )
     .build()?;
-    for (name, url) in FILES.into_iter().zip([
-        format!("{MODELS_V6}pp-ocrv6_small_det.onnx"),
-        format!("{MODELS_V6}pp-ocrv6_small_rec.onnx"),
-        format!("{MODELS_V6}ppocrv6_dict.txt"),
-        runtime,
-    ]) {
+    for (name, file_path) in [
+        (FILES[0], "pp-ocrv6_small_det.onnx"),
+        (FILES[1], "pp-ocrv6_small_rec.onnx"),
+        (FILES[2], "ppocrv6_dict.txt"),
+    ] {
+        let url = format!("{MODELS_V6}{file_path}");
         let data = client.get(url).send().await?.error_for_status()?.bytes().await?;
         let dest = dir.to_owned();
-        let archive = (name == LIB).then(|| package.clone());
-        tokio::task::spawn_blocking(move || install(&dest, name, &data, archive.as_deref()))
+        tokio::task::spawn_blocking(move || install(&dest, name, &data, None))
             .await
             .map_err(provider)?
             .map_err(provider)?;
     }
+    // Download ONNX Runtime library from CN mirrors first, falling back to upstream.
+    let rt_sources = runtime_download_sources(&package);
+    let (rt_data, rt_pkg) = fetch_first_ok(&client, &rt_sources, MIRROR_UA).await?;
+    let dest = dir.to_owned();
+    tokio::task::spawn_blocking(move || install(&dest, LIB, &rt_data, Some(&rt_pkg)))
+        .await
+        .map_err(provider)?
+        .map_err(provider)?;
+
     #[cfg(target_os = "linux")]
-    if let Some(wheel_url) = webgpu_wheel_url() {
-        match client.get(wheel_url).send().await.and_then(|r| r.error_for_status()) {
-            Ok(resp) => match resp.bytes().await {
-                Ok(data) => {
+    {
+        let webgpu_sources: Vec<(String, String)> = webgpu_wheel_urls()
+            .into_iter()
+            .map(|u| (u, "webgpu.whl".into()))
+            .collect();
+        if !webgpu_sources.is_empty() {
+            match fetch_first_ok(&client, &webgpu_sources, MIRROR_UA).await {
+                Ok((data, pkg)) => {
                     let dest = dir.to_owned();
                     let res = tokio::task::spawn_blocking(move || {
-                        install(&dest, WEBGPU_LIB, &data, Some("webgpu.whl"))
+                        install(&dest, WEBGPU_LIB, &data, Some(&pkg))
                     })
                     .await;
                     if let Err(e) = res.map_err(provider).and_then(|r| r.map_err(provider)) {
@@ -862,8 +1490,7 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
                     }
                 }
                 Err(e) => eprintln!("[scano-ocr] optional WebGPU EP download failed: {e}"),
-            },
-            Err(e) => eprintln!("[scano-ocr] optional WebGPU EP fetch failed: {e}"),
+            }
         }
     }
     // Download optional PP-DocLayout-M model (~22 MB) for AI visual paragraph segmentation.
@@ -893,7 +1520,15 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
 }
 
 pub fn clear_local_ocr_assets(dir: &Path) -> io::Result<()> {
-    for name in FILES.into_iter().chain([VERSION_FILE, WEBGPU_LIB, LAYOUT_MODEL]) {
+    for name in FILES.into_iter().chain([
+        VERSION_FILE,
+        WEBGPU_LIB,
+        LAYOUT_MODEL,
+        "rec.argmax.v1.onnx",
+        "rec.argmax.v1.meta",
+        "rec.argmax.v2.onnx",
+        "rec.argmax.v2.meta",
+    ]) {
         for path in [dir.join(name), dir.join(format!("{name}.part"))]{
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),

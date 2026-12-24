@@ -201,6 +201,7 @@ enum Msg {
     Settings(window::Id, settings::Event),
     Command(IpcCommand),
     Captured(bool, Result<Option<(Arc<RgbaImage>, f32, Option<[u32; 4]>)>, String>),
+    Partial(window::Id, Box<pipeline::Document>),
     Done(window::Id, Result<Output, String>),
     Do(window::Id, Action),
     Popup(window::Id, popup::Event),
@@ -218,6 +219,8 @@ enum Msg {
     WinOverlayStarted(bool, Result<WinOverlayStartSlot, String>),
     #[cfg(windows)]
     WinOverlayEvent(scano_win::overlay_host::OverlayEvent),
+    #[cfg(windows)]
+    WinOverlayPartial(Box<pipeline::Document>),
     #[cfg(windows)]
     WinOverlayDone(Result<Output, String>),
     #[cfg(windows)]
@@ -1155,10 +1158,22 @@ impl App {
                         let task = if let Some(region) = region {
                             pane.region = Some(region);
                             pane.loading = true;
-                            Task::perform(
-                                pipeline::process(img, region, ocr, self.cfg.clone(), index),
-                                move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
-                            )
+                            let rx = pipeline::process_stream(
+                                img,
+                                region,
+                                ocr,
+                                self.cfg.clone(),
+                                index,
+                                true,
+                            );
+                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
+                                let ev = rx.recv().await?;
+                                Some((ev, rx))
+                            });
+                            Task::run(stream, move |ev| match ev {
+                                pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
+                                pipeline::StreamEvent::Done(r) => Msg::Done(id, r),
+                            })
                         } else {
                             Task::none()
                         };
@@ -1287,10 +1302,22 @@ impl App {
                             let img = sess.image.clone();
                             let ocr = sess.ocr;
                             let idx = sess.index;
-                            return Task::perform(
-                                pipeline::process(img, region, ocr, self.cfg.clone(), idx),
-                                |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
+                            let rx = pipeline::process_stream(
+                                img,
+                                region,
+                                ocr,
+                                self.cfg.clone(),
+                                idx,
+                                true,
                             );
+                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
+                                let ev = rx.recv().await?;
+                                Some((ev, rx))
+                            });
+                            return Task::run(stream, |ev| match ev {
+                                pipeline::StreamEvent::Partial(doc) => Msg::WinOverlayPartial(doc),
+                                pipeline::StreamEvent::Done(r) => Msg::WinOverlayDone(r),
+                            });
                         }
                     }
                     OverlayEvent::Action(action) => match action {
@@ -1529,6 +1556,36 @@ impl App {
                 }
             }
             #[cfg(windows)]
+            Msg::WinOverlayPartial(doc) => {
+                use scano_win::overlay_host::OverlayCommand;
+                if let Some(sess) = &mut self.win_overlay {
+                    let rendered = doc.session.rendered_image.clone();
+                    let bgra = scano_win::color::rgba_to_bgra(rendered.as_raw());
+                    let engine_label =
+                        crate::popup::source_short_label(&doc.actual_source).to_string();
+                    let engines = self
+                        .cfg
+                        .translate_profiles
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            (
+                                crate::popup::source_short_label(&p.id).to_string(),
+                                i == sess.index,
+                            )
+                        })
+                        .collect();
+                    sess.sheet = Some(Sheet::new(doc));
+                    sess.host.send(OverlayCommand::SetRendered {
+                        bgra,
+                        width: rendered.width(),
+                        height: rendered.height(),
+                        engine_label,
+                        engines,
+                    });
+                }
+            }
+            #[cfg(windows)]
             Msg::WinOverlaySaved(res) => {
                 if let Some(sess) = &self.win_overlay {
                     let msg = match res {
@@ -1583,6 +1640,22 @@ impl App {
                     ocr_popup::Event::Close => {
                         self.windows.remove(&id);
                         return window::close(id);
+                    }
+                }
+            }
+            Msg::Partial(id, doc) => {
+                if let Some(WindowKind::Pane(p)) = self.windows.get_mut(&id) {
+                    if let Some(actual_idx) = self
+                        .cfg
+                        .translate_profiles
+                        .iter()
+                        .position(|prof| prof.id == doc.actual_source)
+                    {
+                        p.index = actual_idx;
+                    }
+                    p.sheet = Some(Sheet::new(doc));
+                    if p.screen.is_none() {
+                        p.refresh_scaled();
                     }
                 }
             }
@@ -1669,18 +1742,44 @@ impl App {
                             p.region = Some(region);
                             p.error = None;
                             p.loading = true;
-                            return Task::perform(pipeline::process(screen.clone(),
-                                        region, p.ocr, self.cfg.clone(), p.index),
-                                    move |r| Msg::Done(id, r.map_err(|e| e.to_string())))
+                            let rx = pipeline::process_stream(
+                                screen.clone(),
+                                region,
+                                p.ocr,
+                                self.cfg.clone(),
+                                p.index,
+                                true,
+                            );
+                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
+                                let ev = rx.recv().await?;
+                                Some((ev, rx))
+                            });
+                            return Task::run(stream, move |ev| match ev {
+                                pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
+                                pipeline::StreamEvent::Done(r) => Msg::Done(id, r),
+                            });
                         }
                     }
                     Down(_) | Move(_) | Up(_) => {
                         if p.pointer(a) && let Some((screen, _)) = &p.screen &&
                                 let Some(region) = p.region {
                             p.loading = true;
-                            return Task::perform(pipeline::process(screen.clone(),
-                                        region, p.ocr, self.cfg.clone(), p.index),
-                                    move |r| Msg::Done(id, r.map_err(|e| e.to_string())))
+                            let rx = pipeline::process_stream(
+                                screen.clone(),
+                                region,
+                                p.ocr,
+                                self.cfg.clone(),
+                                p.index,
+                                true,
+                            );
+                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
+                                let ev = rx.recv().await?;
+                                Some((ev, rx))
+                            });
+                            return Task::run(stream, move |ev| match ev {
+                                pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
+                                pipeline::StreamEvent::Done(r) => Msg::Done(id, r),
+                            });
                         }
                     }
                     _ if p.loading => (),
