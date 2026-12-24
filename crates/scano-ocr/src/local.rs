@@ -270,7 +270,8 @@ impl OcrEngine for LocalOarOcrEngine {
     }
 }
 
-const MODELS_V6: &str = "https://www.modelscope.cn/models/greatv/oar-ocr/resolve/master";
+const MODELS_V6: &str = "https://www.modelscope.cn/api/v1/models/greatv/oar-ocr/repo?Revision=master&FilePath=";
+const DOWNLOAD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const ORT_VERSION: &str = "1.22.0";
 #[cfg(windows)]
 const ORT_DIRECTML_VERSION: &str = "1.22.1";
@@ -366,11 +367,16 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
         "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{package}.tgz"
     );
     tokio::fs::create_dir_all(dir).await.map_err(provider)?;
-    let client = crate::apply_proxy(reqwest::Client::builder().timeout(Duration::from_secs(300))).build()?;
+    let client = crate::apply_proxy(
+        reqwest::Client::builder()
+            .user_agent(DOWNLOAD_UA)
+            .timeout(Duration::from_secs(300)),
+    )
+    .build()?;
     for (name, url) in FILES.into_iter().zip([
-        format!("{MODELS_V6}/pp-ocrv6_small_det.onnx"),
-        format!("{MODELS_V6}/pp-ocrv6_small_rec.onnx"),
-        format!("{MODELS_V6}/ppocrv6_dict.txt"),
+        format!("{MODELS_V6}pp-ocrv6_small_det.onnx"),
+        format!("{MODELS_V6}pp-ocrv6_small_rec.onnx"),
+        format!("{MODELS_V6}ppocrv6_dict.txt"),
         runtime,
     ]) {
         let data = client.get(url).send().await?.error_for_status()?.bytes().await?;
