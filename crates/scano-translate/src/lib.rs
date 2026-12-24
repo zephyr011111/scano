@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 mod cloud;
 pub use cloud::*;
-pub mod local;
-pub use local::*;
 use async_trait::async_trait;
 use reqwest::Client;
 use scano_core::config::TranslateProfile;

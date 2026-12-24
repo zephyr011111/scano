@@ -239,11 +239,7 @@ pub fn build_translator(profile: &TranslateProfile, secret: Option<&str>)
             Kind::YoudaoWebFree => Arc::new(YoudaoWebFreeTranslator::new().ok()?),
             Kind::IcibaFree => Arc::new(IcibaFreeTranslator::new().ok()?),
             Kind::YandexFree => Arc::new(YandexFreeTranslator::new().ok()?),
-            Kind::LocalLlama => Arc::new(LocalLlamaTranslator::new(
-                profile.endpoint.as_deref().unwrap_or_default(),
-                profile.model.as_deref().unwrap_or_default()).ok()?),
-            Kind::LocalNmt => Arc::new(LocalNmtTranslator::new(
-                profile.endpoint.as_deref().unwrap_or_default()).ok()?),
+            Kind::LocalLlama | Kind::LocalNmt => return None,
             Kind::OpenAiCompat =>
                 Arc::new(OpenAiCompatTranslator::new(profile.endpoint.as_deref()?,
                                 key.into(), profile.model.clone()?, String::new()).ok()?),

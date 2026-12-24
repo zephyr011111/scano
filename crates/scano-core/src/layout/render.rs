@@ -8,13 +8,16 @@ static MASK_ALPHA: LazyLock<[u8; 256]> = LazyLock::new(|| {
 });
 
 /// Finds the byte end of a translated inline heading prefix (e.g. `"即时止痒："` or `"双倍价值包（2x20g）："`)
-/// so only the prefix is rendered in bold while the body stays normal weight.
+/// conservatively: only returns `Some` when the prefix is short (2..=16 chars) and followed by
+/// substantial body text (>= 8 chars and at least as long as the prefix).
 fn translated_bold_prefix_end(text: &str) -> Option<usize> {
     let (idx, ch) = text.char_indices().find(|&(_, c)| c == '：' || c == ':')?;
     let prefix = text[..idx].trim();
     let end = idx + ch.len_utf8();
     let body = text[end..].trim();
-    if prefix.is_empty() || body.is_empty() || prefix.chars().count() > 24 {
+    let p_len = prefix.chars().count();
+    let b_len = body.chars().count();
+    if !(2..=16).contains(&p_len) || b_len < 8 || b_len < p_len {
         return None;
     }
     if prefix.chars().any(|c| matches!(c, '。' | '！' | '？' | '.' | '!' | '?' | '\n')) {

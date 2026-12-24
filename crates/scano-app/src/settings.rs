@@ -24,7 +24,7 @@ const PAGES: [&str; 7] = [
     "翻译历史",
     "关于",
 ];
-const TRANS: [T; 16] = [
+const TRANS: [T; 14] = [
     T::VolcengineFree,
     T::BingFree,
     T::GoogleFree,
@@ -39,8 +39,6 @@ const TRANS: [T; 16] = [
     T::Baidu,
     T::Tencent,
     T::Aliyun,
-    T::LocalLlama,
-    T::LocalNmt,
 ];
 const BUILTIN_FREE_TRANSLATORS: [(&str, T); 8] = [
     ("youdao", T::YoudaoFree),
@@ -53,7 +51,7 @@ const BUILTIN_FREE_TRANSLATORS: [(&str, T); 8] = [
     ("yandex", T::YandexFree),
 ];
 const TRADITIONAL: [T; 5] = [T::DeepL, T::YoudaoCloud, T::Baidu, T::Tencent, T::Aliyun];
-const LLM: [T; 2] = [T::OpenAiCompat, T::LocalLlama];
+const LLM: [T; 1] = [T::OpenAiCompat];
 const OCR: [O; 5] =
     [O::YoudaoFree, O::YoudaoCloud, O::Baidu, O::Tencent, O::LocalOar];
 
@@ -108,8 +106,6 @@ pub enum Event {
     OcrDownloaded(std::result::Result<scano_ocr::LocalOcrStatus, String>),
     ClearOcr,
     AddLocalOcr,
-    AddLocalOllama,
-    AddManagedLlama,
     AddQuickFree(&'static str, T),
 }
 #[derive(Clone,Copy,Debug)]
@@ -145,7 +141,6 @@ pub struct SettingsState {
     pub hotkeys_changed: bool,
     recording_hotkey: Option<usize>,
     local_ocr: scano_ocr::LocalOcrStatus,
-    local_llm: scano_translate::LocalLlmEnv,
     downloading_ocr: bool,
 }
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -246,7 +241,7 @@ fn section_title<'a>(label: &'a str) -> iced::widget::Text<'a> {
 }
 
 fn is_llm(kind: &str) -> bool {
-    matches!(kind, "OpenAiCompat" | "LocalLlama")
+    kind == "OpenAiCompat"
 }
 
 impl Form {
@@ -264,10 +259,6 @@ impl Form {
                 self.prompt.clear();
             } else if self.prompt.is_empty() {
                 self.prompt = scano_translate::DEFAULT_LLM_PROMPT.into();
-            }
-            if kind == "LocalLlama" {
-                self.url = "http://127.0.0.1:11434".into();
-                self.model = "qwen2.5:3b".into();
             }
             self.kind = kind;
         }
@@ -491,13 +482,11 @@ impl SettingsState {
             hotkeys_changed: false,
             recording_hotkey: None,
             local_ocr: scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()),
-            local_llm: scano_translate::inspect_local_llm(&scano_translate::default_llm_models_dir()),
             downloading_ocr: false,
         }
     }
     fn refresh_offline(&mut self) {
         self.local_ocr = scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir());
-        self.local_llm = scano_translate::inspect_local_llm(&scano_translate::default_llm_models_dir());
     }
     fn reset(&mut self) {
         self.form = Form::default();
@@ -770,9 +759,6 @@ impl SettingsState {
                     Ok(status) => {
                         crate::pipeline::unload_local_ocr();
                         self.local_ocr = status;
-                        self.local_llm = scano_translate::inspect_local_llm(
-                            &scano_translate::default_llm_models_dir(),
-                        );
                         self.status = "PP-OCRv6 模型已就绪".into();
                     }
                     Err(e) => {
@@ -794,33 +780,6 @@ impl SettingsState {
                     self.status = "本地 OCR 源已存在".into();
                 } else {
                     c.ocr_profiles.push(Profile::new("local-oar", O::LocalOar));
-                    save = true;
-                }
-            }
-            AddLocalOllama => {
-                if c.translate_profiles.iter().any(|p| p.id == "ollama") {
-                    self.status = "本地 Ollama 源已存在".into();
-                } else {
-                    let mut p = Profile::new("ollama", T::LocalLlama);
-                    p.endpoint = Some("http://127.0.0.1:11434".into());
-                    p.model = Some("qwen2.5:3b".into());
-                    c.translate_profiles.push(p);
-                    save = true;
-                }
-            }
-            AddManagedLlama => {
-                if c.translate_profiles.iter().any(|p| p.id == "llama-managed") {
-                    self.status = "托管 llama-server 源已存在".into();
-                } else {
-                    let mut p = Profile::new("llama-managed", T::LocalLlama);
-                    p.endpoint = Some("managed".into());
-                    p.model = self
-                        .local_llm
-                        .gguf_models
-                        .first()
-                        .and_then(|path| path.file_name())
-                        .map(|name| name.to_string_lossy().into_owned());
-                    c.translate_profiles.push(p);
                     save = true;
                 }
             }
@@ -1846,7 +1805,6 @@ impl SettingsState {
                 body = body.push(h_divider()).push(card_wrap(form_col.into()));
             }
             4 => {
-                let dir = data().join("models");
                 let ocr_badge = if self.local_ocr.ready {
                     badge(
                         format!(
@@ -1934,104 +1892,6 @@ impl SettingsState {
                     .into(),
                 );
 
-                let llm_ready =
-                    self.local_llm.ollama.is_some() || self.local_llm.llama_server.is_some();
-                let llm_badge = if llm_ready {
-                    badge("引擎可用".into(), theme::badge_success)
-                } else {
-                    badge("未检测到引擎".into(), theme::badge_warn)
-                };
-
-                let llama_bin = self
-                    .local_llm
-                    .llama_server
-                    .as_ref()
-                    .map_or_else(|| "未检测到".into(), |p| p.display().to_string());
-                let ollama_bin = self
-                    .local_llm
-                    .ollama
-                    .as_ref()
-                    .map_or_else(|| "未检测到".into(), |p| p.display().to_string());
-                let vulkan_icd = self
-                    .local_llm
-                    .vulkan_icd
-                    .as_ref()
-                    .map_or_else(|| "未检测到".into(), |p| p.display().to_string());
-
-                let gguf_line = if self.local_llm.gguf_models.is_empty() {
-                    "已扫描 GGUF：无（可将 .gguf 放入 LLM 目录）".to_string()
-                } else {
-                    let names: Vec<String> = self
-                        .local_llm
-                        .gguf_models
-                        .iter()
-                        .map(|p| {
-                            p.file_name().map_or_else(
-                                || p.display().to_string(),
-                                |n| n.to_string_lossy().into_owned(),
-                            )
-                        })
-                        .collect();
-                    format!("已扫描 GGUF（{} 个）：{}", names.len(), names.join("、"))
-                };
-
-                let llm_meta = column![
-                    text(format!("llama-server：{llama_bin}"))
-                        .size(13)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_SECONDARY),
-                    text(format!("ollama：{ollama_bin}"))
-                        .size(13)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_SECONDARY),
-                    text(format!("独显 Vulkan ICD：{vulkan_icd}"))
-                        .size(13)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_SECONDARY),
-                    text(format!("LLM 目录：{}", self.local_llm.models_dir.display()))
-                        .size(13)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_SECONDARY),
-                    text(gguf_line).size(13).color(theme::TEXT_SECONDARY),
-                ]
-                .spacing(6);
-
-                let llm_card = card_wrap(
-                    column![
-                        row![
-                            section_title("本地大模型 (Ollama / llama.cpp)").width(Fill),
-                            llm_badge,
-                        ]
-                        .align_y(Center),
-                        container(llm_meta)
-                            .width(Fill)
-                            .padding(12)
-                            .style(theme::card_muted),
-                        row![
-                            button(text("添加本地 Ollama 源").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_primary)
-                                .on_press(AddLocalOllama),
-                            button(text("添加托管 llama-server 源").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(AddManagedLlama),
-                            button(text("刷新状态").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(RefreshOffline),
-                            button(text("打开模型目录").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_ghost)
-                                .on_press(Open(dir)),
-                        ]
-                        .spacing(8)
-                        .wrap(),
-                    ]
-                    .spacing(12)
-                    .into(),
-                );
-
                 let ecdict_path = scano_translate::default_ecdict_path();
                 let ecdict_ready = ecdict_path.as_ref().is_some_and(|p| p.is_file());
                 let ecdict_badge = if ecdict_ready {
@@ -2088,8 +1948,6 @@ impl SettingsState {
 
                 body = body
                     .push(ocr_card)
-                    .push(h_divider())
-                    .push(llm_card)
                     .push(h_divider())
                     .push(ecdict_card);
             }
@@ -2345,10 +2203,9 @@ mod tests {
         let _ = s.apply(TranslateCategory(true), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         assert_eq!(s.form.kind, "OpenAiCompat");
         assert_eq!(s.form.prompt, scano_translate::DEFAULT_LLM_PROMPT);
-        s.form.key = "unused".into();
-        let _ = s.apply(Provider("LocalLlama".into()), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
-        assert!(s.form.key.is_empty());
-        assert!(!s.form.name.is_empty());
+        s.form.url = "https://api.example.com/v1".into();
+        s.form.model = "gpt-4o-mini".into();
+        s.form.key = "sk-test".into();
         s.form.prompt = "custom".into();
         let _ = s.apply(Save, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         let i = cfg.translate_profiles.len() - 1;
@@ -2357,7 +2214,6 @@ mod tests {
         assert_eq!(s.form.prompt, "custom");
         let _ = s.apply(TranslateCategory(false), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         assert!(s.form.url.is_empty() && s.form.model.is_empty() && s.form.prompt.is_empty());
-        assert!(keys.0.is_empty());
         fs::remove_file(path).unwrap();
     }
 
@@ -2489,25 +2345,12 @@ mod tests {
         let mut s = SettingsState::new(&cfg);
         let mut keys = Keys::default();
         let path = std::env::temp_dir().join(format!("scano-offline-{}.toml", std::process::id()));
-        s.local_llm.gguf_models = vec![PathBuf::from("/tmp/qwen2.5-3b-q4.gguf")];
 
         let _ = s.apply(AddLocalOcr, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         assert!(cfg.ocr_profiles.iter().any(|p| p.id == "local-oar" && p.provider == O::LocalOar));
         let count_ocr = cfg.ocr_profiles.len();
         let _ = s.apply(AddLocalOcr, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         assert_eq!(cfg.ocr_profiles.len(), count_ocr);
-
-        let _ = s.apply(AddLocalOllama, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
-        let ollama = cfg.translate_profiles.iter().find(|p| p.id == "ollama").unwrap();
-        assert_eq!(ollama.provider, T::LocalLlama);
-        assert_eq!(ollama.endpoint.as_deref(), Some("http://127.0.0.1:11434"));
-        assert_eq!(ollama.model.as_deref(), Some("qwen2.5:3b"));
-
-        let _ = s.apply(AddManagedLlama, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
-        let managed = cfg.translate_profiles.iter().find(|p| p.id == "llama-managed").unwrap();
-        assert_eq!(managed.provider, T::LocalLlama);
-        assert_eq!(managed.endpoint.as_deref(), Some("managed"));
-        assert_eq!(managed.model.as_deref(), Some("qwen2.5-3b-q4.gguf"));
 
         let _ = fs::remove_file(path);
     }

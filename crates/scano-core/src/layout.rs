@@ -615,6 +615,29 @@ fn make_paragraph(id: u32, lines: Vec<OcrLine>, img: &RgbaImage) -> ParagraphBlo
     make_paragraph_with_hint(id, lines, None, img)
 }
 
+/// Conservative check for inline bold heading prefix (e.g. "Instant Itch Relief: Stop...").
+/// Prefers false negatives over false positives so irregular screenshots never get spurious bold.
+fn has_strong_bold_prefix(text: &str) -> bool {
+    if !has_heading_prefix(text) {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    let Some((colon_idx, colon_ch)) = trimmed.char_indices().find(|&(_, c)| c == ':' || c == '：') else {
+        return false;
+    };
+    let prefix = trimmed[..colon_idx].trim();
+    let body = trimmed[colon_idx + colon_ch.len_utf8()..].trim();
+    let p_chars = prefix.chars().count();
+    let b_chars = body.chars().count();
+    let has_cjk = prefix.chars().any(is_cjk_char);
+    if has_cjk {
+        p_chars <= 12 && b_chars >= 12 && b_chars >= p_chars
+    } else {
+        let words = prefix.split_whitespace().count();
+        words <= 5 && p_chars <= 36 && b_chars >= 18 && b_chars * 2 >= p_chars * 3
+    }
+}
+
 fn make_paragraph_with_hint(
     id: u32,
     lines: Vec<OcrLine>,
@@ -664,12 +687,16 @@ fn make_paragraph_with_hint(
     };
     let orig_font_size = effective_h * 0.68;
     let align = detect_alignment(&lines, median_h);
-    let source_first_clean = first
-        .text
+    let full_src_clean = lines
+        .iter()
+        .map(|l| l.text.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source_clean = full_src_clean
         .trim_start()
         .trim_start_matches(|c: char| matches!(c, '•' | '·' | '●' | '○' | '▪' | '▸' | '◆' | '■' | '□' | '-' | '*'))
         .trim_start();
-    let bold_prefix = has_heading_prefix(source_first_clean);
+    let bold_prefix = lines.len() >= 2 && has_strong_bold_prefix(source_clean);
     let mut block = ParagraphBlock {
         id,
         source_bbox: bbox,

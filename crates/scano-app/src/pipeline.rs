@@ -291,10 +291,23 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                         region.line_height,
                         &original,
                     ) {
-                        if matches!(
+                        // Conservative whole-paragraph heading bold: only when DocLayout is
+                        // highly confident (>= 0.80), strictly a single short line (<= 60 chars),
+                        // and does not end with sentence punctuation. Never bold body paragraphs.
+                        let is_confident_title = matches!(
                             region.layout_kind.as_deref(),
                             Some("doc_title" | "paragraph_title")
-                        ) {
+                        ) && region.layout_score.unwrap_or(0.0) >= 0.80;
+                        let trimmed_src = p.source_text.trim();
+                        let ends_punct = trimmed_src
+                            .chars()
+                            .last()
+                            .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
+                        if is_confident_title
+                            && p.source_lines.len() == 1
+                            && trimmed_src.chars().count() <= 60
+                            && !ends_punct
+                        {
                             p.style.is_heading = true;
                         }
                         p.id = paragraphs.len() as u32;
