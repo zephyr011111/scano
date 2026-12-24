@@ -11,6 +11,20 @@ opt-level = "s"
 lto = "thin"
 strip = true
 
+# Full SIMD/auto-vectorization for OCR CTC argmax (18,710 classes), image resizing, and inpainting.
+[profile.release.package.oar-ocr]
+opt-level = 3
+[profile.release.package.oar-ocr-core]
+opt-level = 3
+[profile.release.package.ndarray]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.scano-ocr]
+opt-level = 3
+[profile.release.package.scano-core]
+opt-level = 3
+
 [patch.crates-io]
 # Handle synchronous `Some(new_size)` from winit's Wayland `request_inner_size`
 # and cloak Windows windows until the first DWM-flushed frame is presented.

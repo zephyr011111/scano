@@ -653,6 +653,13 @@ fn preserved_gutter(p: &ParagraphBlock) -> Option<f32> {
     hanging_indent(p)
 }
 
+/// True when `analyze_and_inpaint` (which runs before translation) preserved a
+/// hanging left bullet gutter on line 1, so any duplicate bullet prefix emitted
+/// by OCR/translation should be stripped before rasterizing.
+pub fn has_preserved_hanging_bullet(p: &ParagraphBlock) -> bool {
+    p.style.keep_top && hanging_indent(p).is_some()
+}
+
 pub fn paragraphs_from_regions(
     regions: &[(RectF, Vec<OcrLine>)],
     img: &RgbaImage,

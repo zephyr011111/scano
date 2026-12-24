@@ -678,6 +678,16 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
     }
     for p in &mut s.paragraphs {
         p.translated_text = normalize_cjk_punctuation(&p.translated_text);
+        if has_preserved_hanging_bullet(p) {
+            let stripped = p
+                .translated_text
+                .trim_start()
+                .trim_start_matches(|c: char| matches!(c, '•' | '·' | '●' | '○' | '▪' | '▸' | '◆' | '■' | '□' | '-' | '*'))
+                .trim_start();
+            if !stripped.is_empty() && stripped.len() != p.translated_text.len() {
+                p.translated_text = stripped.to_string();
+            }
+        }
     }
     let translate_ms = tr_start.elapsed().as_millis();
     let tr_id = doc.actual_source.clone();
