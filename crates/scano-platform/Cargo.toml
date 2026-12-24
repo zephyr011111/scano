@@ -7,7 +7,7 @@ version.workspace = true
 scano-core = { path = "../scano-core" }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 arboard = "3.5"
 keyring = "3.6"
 serde_json = "1"

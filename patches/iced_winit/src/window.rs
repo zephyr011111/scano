@@ -83,6 +83,8 @@ where
                 #[cfg(windows)]
                 cloak_frames: 0,
                 #[cfg(windows)]
+                cloak_deadline: None,
+                #[cfg(windows)]
                 pending_on_open: None,
                 preedit: None,
                 ime_state: None,
@@ -178,6 +180,9 @@ where
     /// Remaining DWM-cloaked frames before revealing the Win32 window.
     #[cfg(windows)]
     pub cloak_frames: u8,
+    /// Failsafe deadline after which a cloaked Win32 window must be forcefully uncloaked.
+    #[cfg(windows)]
+    pub cloak_deadline: Option<Instant>,
     /// Deferred `window::open` completion sender resolved after first present on Windows.
     #[cfg(windows)]
     pub pending_on_open: Option<crate::futures::futures::channel::oneshot::Sender<Id>>,

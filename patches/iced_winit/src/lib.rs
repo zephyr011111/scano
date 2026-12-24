@@ -792,6 +792,11 @@ async fn run_instance<P>(
                         // Present two frames while cloaked: frame 2's swapchain acquire
                         // waits for frame 1's DX12 texture upload & rasterization to finish.
                         window.cloak_frames = 2;
+                        let deadline = Instant::now() + std::time::Duration::from_millis(350);
+                        window.cloak_deadline = Some(deadline);
+                        window.redraw_at = Some(
+                            window.redraw_at.map_or(deadline, |t| t.min(deadline)),
+                        );
                         window.raw.set_visible(true);
                         window.raw.request_redraw();
                     }
@@ -835,7 +840,18 @@ async fn run_instance<P>(
                     ) => {
                         let now = Instant::now();
 
-                        for (_id, window) in window_manager.iter_mut() {
+                        for (id, window) in window_manager.iter_mut() {
+                            #[cfg(windows)]
+                            if let Some(deadline) = window.cloak_deadline
+                                && deadline <= now
+                            {
+                                window.cloak_frames = 0;
+                                window.cloak_deadline = None;
+                                win32_flush_and_uncloak(&window.raw);
+                                if let Some(on_open) = window.pending_on_open.take() {
+                                    let _ = on_open.send(id);
+                                }
+                            }
                             if let Some(redraw_at) = window.redraw_at
                                 && redraw_at <= now
                             {
@@ -1104,6 +1120,7 @@ async fn run_instance<P>(
                                     if window.cloak_frames > 0 {
                                         window.raw.request_redraw();
                                     } else {
+                                        window.cloak_deadline = None;
                                         win32_flush_and_uncloak(&window.raw);
                                         if let Some(on_open) =
                                             window.pending_on_open.take()
@@ -1667,20 +1684,34 @@ fn run_action<'a, P, C>(
             window::Action::Minimize(id, minimized) => {
                 if let Some(window) = window_manager.get_mut(id) {
                     window.raw.set_minimized(minimized);
+                    #[cfg(windows)]
+                    if !minimized {
+                        window.cloak_frames = 0;
+                        window.cloak_deadline = None;
+                        win32_set_cloaked(&window.raw, false);
+                        if let Some(on_open) = window.pending_on_open.take() {
+                            let _ = on_open.send(id);
+                        }
+                        window.raw.request_redraw();
+                    }
                 }
             }
             window::Action::GetPosition(id, channel) => {
                 if let Some(window) = window_manager.get(id) {
-                    let position = window
-                        .raw
-                        .outer_position()
-                        .map(|position| {
-                            let position = position
-                                .to_logical::<f32>(window.raw.scale_factor());
+                    let position = if window.raw.is_minimized() == Some(true) {
+                        None
+                    } else {
+                        window
+                            .raw
+                            .outer_position()
+                            .map(|position| {
+                                let position = position
+                                    .to_logical::<f32>(window.raw.scale_factor());
 
-                            Point::new(position.x, position.y)
-                        })
-                        .ok();
+                                Point::new(position.x, position.y)
+                            })
+                            .ok()
+                    };
 
                     let _ = channel.send(position);
                 }
@@ -1746,6 +1777,20 @@ fn run_action<'a, P, C>(
             }
             window::Action::GainFocus(id) => {
                 if let Some(window) = window_manager.get_mut(id) {
+                    #[cfg(windows)]
+                    {
+                        if window.raw.is_minimized() == Some(true) {
+                            window.raw.set_minimized(false);
+                        }
+                        if window.cloak_frames > 0 || window.cloak_deadline.is_some() {
+                            window.cloak_frames = 0;
+                            window.cloak_deadline = None;
+                            win32_set_cloaked(&window.raw, false);
+                            if let Some(on_open) = window.pending_on_open.take() {
+                                let _ = on_open.send(id);
+                            }
+                        }
+                    }
                     window.raw.focus_window();
                 }
             }

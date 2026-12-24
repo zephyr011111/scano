@@ -555,9 +555,19 @@ fn split_drag_events() -> Subscription<Msg> {
     })
 }
 
+pub(crate) fn app_window_icon() -> Option<window::Icon> {
+    let (rgba, w, h) = scano_platform::tray::app_icon_rgba(64)?;
+    window::icon::from_rgba(rgba, w, h).ok()
+}
+
+fn restore_window(id: window::Id) -> Task<Msg> {
+    window::minimize(id, false).chain(window::gain_focus(id))
+}
+
 struct App {
     windows: HashMap<window::Id, WindowKind>,
     geometry: popup::Geometry,
+    popup_focused: bool,
     settings_size: Option<iced::Size>,
     ocr_size: Option<iced::Size>,
     clipboard: Option<SystemClipboard>,
@@ -644,6 +654,7 @@ fn boot(
     (App {
             windows: HashMap::new(),
             geometry,
+            popup_focused: false,
             settings_size,
             ocr_size,
             clipboard: SystemClipboard::new().inspect_err(|e|
@@ -775,23 +786,34 @@ impl App {
         let existing = self.windows.iter().find_map(|(&id,w)|
             matches!(w, WindowKind::Popup(_)).then_some(id));
         let (id, open) = match existing {
-            Some(id) if !pin_on_open => {
+            Some(id) if !pin_on_open && self.popup_focused => {
                 self.windows.remove(&id);
+                self.popup_focused = false;
                 self.persist_window_sizes();
-                return window::close(id)
+                return window::close(id);
             }
             Some(id) => {
-                if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id) {
+                let mut level_task = Task::none();
+                if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id)
+                    && pin_on_open
+                {
                     state.pinned = true;
+                    level_task = window::set_level(id, window::Level::AlwaysOnTop);
                 }
-                (id, window::gain_focus(id))
+                (id, restore_window(id).chain(level_task))
             }
             None => {
                 let (id, task) = window::open(self.geometry.settings());
                 let mut state = PopupState::new();
                 state.pinned = pin_on_open;
                 self.windows.insert(id, WindowKind::Popup(state));
-                (id, task.discard())
+                self.popup_focused = true;
+                let level_task = if pin_on_open {
+                    window::set_level(id, window::Level::AlwaysOnTop)
+                } else {
+                    Task::none()
+                };
+                (id, task.discard().chain(level_task))
             }
         };
         let query = source.map_or_else(Task::none, |s|
@@ -865,7 +887,15 @@ impl App {
             Msg::Popup(id, event) => {
                 if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id) {
                     match event {
-                        popup::Event::Move(pos) => self.geometry.position = Some(pos),
+                        popup::Event::Move(pos) => {
+                            if pos.x.is_finite()
+                                && pos.y.is_finite()
+                                && (-10000.0..=10000.0).contains(&pos.x)
+                                && (-10000.0..=10000.0).contains(&pos.y)
+                            {
+                                self.geometry.position = Some(pos);
+                            }
+                        }
                         popup::Event::Blur => (),
                         popup::Event::Close =>
                             return self.update(Msg::Do(id, Close)),
@@ -945,6 +975,7 @@ impl App {
                     position: window::Position::Centered,
                     decorations: false,
                     transparent: theme::uses_custom_window_chrome(),
+                    icon: app_window_icon(),
                     ..Default::default()
                 });
                 self.windows.insert(id,WindowKind::Settings(settings::SettingsState::new(&self.cfg)));
@@ -1151,13 +1182,16 @@ impl App {
             }
             Msg::WindowFocus(id, focused) => match self.windows.get_mut(&id) {
                 Some(WindowKind::Pane(p)) => p.focused = focused,
-                Some(WindowKind::Popup(_)) if !focused => {
-                    let save_pos = window::position(id)
-                        .and_then(move |pos| Task::done(Msg::Popup(id, popup::Event::Move(pos))));
-                    return Task::batch([
-                        save_pos,
-                        self.update(Msg::Popup(id, popup::Event::Blur)),
-                    ]);
+                Some(WindowKind::Popup(_)) => {
+                    self.popup_focused = focused;
+                    if !focused {
+                        let save_pos = window::position(id)
+                            .and_then(move |pos| Task::done(Msg::Popup(id, popup::Event::Move(pos))));
+                        return Task::batch([
+                            save_pos,
+                            self.update(Msg::Popup(id, popup::Event::Blur)),
+                        ]);
+                    }
                 }
                 _ => {}
             },
@@ -1423,6 +1457,7 @@ impl App {
                             decorations: false,
                             transparent: false,
                             level: window::Level::AlwaysOnTop,
+                            icon: app_window_icon(),
                             ..Default::default()
                         });
                         self.windows.insert(
@@ -1560,6 +1595,7 @@ impl App {
                             decorations: false,
                             transparent: theme::uses_custom_window_chrome(),
                             level: window::Level::AlwaysOnTop,
+                            icon: app_window_icon(),
                             ..Default::default()
                         });
                         self.windows.insert(

@@ -275,6 +275,7 @@ impl Geometry {
             decorations: false,
             transparent: theme::uses_custom_window_chrome(),
             level: window::Level::Normal,
+            icon: crate::app_window_icon(),
             ..Default::default()
         }
     }
@@ -1931,7 +1932,7 @@ mod tests {
         pane.sheet = Some(Sheet::new(Box::new(Document::new(session,vec![None,None]))));
         let mut app = App {
             windows: [(id, WindowKind::Pane(pane))].into(),
-            geometry: Geometry::default(), settings_size: None, ocr_size: None, clipboard: None, capturing: false,
+            geometry: Geometry::default(), popup_focused: false, settings_size: None, ocr_size: None, clipboard: None, capturing: false,
             cfg: Arc::new(AppConfig { popup_enabled_ids: vec![], ..Default::default() }),
             #[cfg(windows)]
             _tray: None,

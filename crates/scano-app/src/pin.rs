@@ -200,6 +200,7 @@ impl Pane {
             transparent: true,
             resizable: true,
             level: window::Level::AlwaysOnTop,
+            icon: crate::app_window_icon(),
             size: win,
             min_size: Some(win),
             max_size: Some(win),

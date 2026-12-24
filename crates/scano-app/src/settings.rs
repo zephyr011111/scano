@@ -15,20 +15,26 @@ use std::{fs, io, path::PathBuf, sync::Arc};
 use TranslateProviderKind as T;
 use OcrProviderKind as O;
 
-const PAGES: [&str; 7] =
-    ["常规", "快捷键", "翻译源", "OCR", "离线模型", "历史",
-            "关于"];
+const PAGES: [&str; 7] = [
+    "常规",
+    "快捷键",
+    "翻译源",
+    "文字识别",
+    "离线能力",
+    "翻译历史",
+    "关于",
+];
 const PAGE_SUBTITLES: [&str; 7] = [
-    "管理启动行为、历史记录上限与配置导入导出",
+    "基础行为、贴图外观、网络代理与配置备份",
     #[cfg(windows)]
-    "点击快捷键框并直接按下组合键即可录制，松手即生效",
+    "点击按键框录制快捷键，按 Esc 取消，按 Backspace 清除",
     #[cfg(not(windows))]
-    "配置桌面快捷键与 Wayland 截屏及 Portal 权限",
-    "管理截图翻译与主窗口默认翻译源，以及失败回落顺序",
-    "管理文字识别引擎默认源与失败回落顺序",
-    "查看并管理本地 PP-OCR 与 Ollama / llama.cpp 离线能力",
-    "检索与清理浮窗翻译历史记录",
-    "版本信息、技术栈与本地运行目录",
+    "配置贴图快捷键与桌面系统全局快捷键命令",
+    "管理已启用的翻译服务、默认源与失败回落顺序",
+    "管理截图文字识别 (OCR) 引擎与失败回落顺序",
+    "管理本地文字识别、本地大模型与离线词典",
+    "搜索与清理主窗口翻译记录",
+    "应用版本与本地运行目录",
 ];
 const TRANS: [T; 17] = [
     T::VolcengineFree,
@@ -219,6 +225,35 @@ impl std::fmt::Display for ProviderOption {
             translate_provider_label(&self.0)
         })
     }
+}
+
+fn profile_display_title(id: &str, kind: &str, ocr: bool) -> (String, Option<String>) {
+    let label = if ocr {
+        ocr_provider_label(kind)
+    } else {
+        translate_provider_label(kind)
+    };
+    let clean_label = label.trim_end_matches(" (免 Key)");
+    let is_builtin_id = matches!(
+        id,
+        "youdao" | "volcengine" | "bing" | "google" | "youdao_web"
+            | "bilibili" | "microsoft" | "iciba" | "yandex" | "local-ocr"
+    );
+    if is_builtin_id || id == label || id == clean_label {
+        let sub = label
+            .contains("免 Key")
+            .then(|| "免 Key 内置".to_string());
+        (clean_label.to_string(), sub)
+    } else {
+        (id.to_string(), Some(clean_label.to_string()))
+    }
+}
+
+fn section_title<'a>(label: &'a str) -> iced::widget::Text<'a> {
+    text(label)
+        .size(15.5)
+        .font(theme::ui_semibold())
+        .color(theme::INK)
 }
 
 fn is_llm(kind: &str) -> bool {
@@ -1089,16 +1124,16 @@ impl SettingsState {
             0 => {
                 let behavior_card = card_wrap(
                     column![
-                        text("应用行为").size(15).color(theme::TEXT_PRIMARY),
+                        section_title("基础与阅读"),
                         checkbox(self.auto)
-                            .label("开机自启")
+                            .label("开机自动启动")
                             .style(theme::checkbox)
                             .on_toggle(Auto),
                         h_divider(),
                         row![
                             column![
                                 text("正文字号").size(14).color(theme::TEXT_PRIMARY),
-                                text("调整主翻译窗与截图识字的阅读字号")
+                                text("主翻译窗口与截图识字的阅读字号")
                                     .size(12)
                                     .color(theme::TEXT_MUTED),
                             ]
@@ -1131,20 +1166,20 @@ impl SettingsState {
                         row![
                             column![
                                 text("历史记录上限").size(14).color(theme::TEXT_PRIMARY),
-                                text("控制浮窗翻译保留的最大历史条数")
+                                text("主翻译窗口保留的最大历史条数")
                                     .size(12)
                                     .color(theme::TEXT_MUTED),
                             ]
                             .spacing(2)
                             .width(Fill),
-                            text_input("条数", &self.limit)
+                            text_input("200", &self.limit)
                                 .style(theme::input)
                                 .padding(Padding::from([6, 10]))
                                 .on_input(Limit)
-                                .width(104),
-                            button(text("保存").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_primary)
+                                .width(92),
+                            button(text("保存").size(12.5))
+                                .padding(Padding::from([6, 14]))
+                                .style(theme::btn_secondary)
                                 .on_press(SaveLimit),
                         ]
                         .spacing(8)
@@ -1194,11 +1229,11 @@ impl SettingsState {
 
                 let pin_card = card_wrap(
                     column![
-                        text("贴图外观").size(15).color(theme::TEXT_PRIMARY),
+                        section_title("贴图外观"),
                         row![
                             column![
                                 text("焦点阴影颜色").size(14).color(theme::TEXT_PRIMARY),
-                                text("贴图获得焦点时的阴影颜色，非焦点时自动显示灰色")
+                                text("获得焦点时的阴影色，失去焦点自动显示灰色")
                                     .size(12)
                                     .color(theme::TEXT_MUTED),
                             ]
@@ -1221,7 +1256,7 @@ impl SettingsState {
                         row![
                             column![
                                 text("贴图圆角").size(14).color(theme::TEXT_PRIMARY),
-                                text("范围 0–24 px，同时应用于贴图画面与外框阴影")
+                                text("范围 0–24 px，同步作用于贴图画面与阴影")
                                     .size(12)
                                     .color(theme::TEXT_MUTED),
                             ]
@@ -1255,16 +1290,16 @@ impl SettingsState {
 
                 let network_card = card_wrap(
                     column![
-                        text("网络代理").size(15).color(theme::TEXT_PRIMARY),
+                        section_title("网络代理"),
                         checkbox(c.general.use_system_proxy)
-                            .label("跟随系统代理（Google 等海外源需要代理时请保持开启）")
+                            .label("跟随系统代理（访问 Google 等海外源时建议开启）")
                             .style(theme::checkbox)
                             .on_toggle(ToggleSystemProxy),
                         h_divider(),
                         row![
                             column![
-                                text("自定义代理（可选）").size(14).color(theme::TEXT_PRIMARY),
-                                text("留空则按上方系统代理开关；填写后优先走指定地址（支持 http / socks5）")
+                                text("自定义代理").size(14).color(theme::TEXT_PRIMARY),
+                                text("留空则按系统代理开关；支持 http:// 与 socks5://")
                                     .size(12)
                                     .color(theme::TEXT_MUTED),
                             ]
@@ -1275,7 +1310,7 @@ impl SettingsState {
                                 .padding(Padding::from([6, 10]))
                                 .on_input(CustomProxyInput)
                                 .width(200),
-                            button(text("应用").size(13))
+                            button(text("应用").size(12.5))
                                 .padding(Padding::from([6, 12]))
                                 .style(theme::btn_secondary)
                                 .on_press(SaveCustomProxy),
@@ -1290,7 +1325,7 @@ impl SettingsState {
                 let config_dir: PathBuf = path.parent().unwrap_or(&path).into();
                 let backup_card = card_wrap(
                     column![
-                        text("配置路径与备份").size(15).color(theme::TEXT_PRIMARY),
+                        section_title("配置与备份"),
                         container(
                             row![
                                 column![
@@ -1302,7 +1337,7 @@ impl SettingsState {
                                 ]
                                 .spacing(2)
                                 .width(Fill),
-                                button(text("打开目录").size(13))
+                                button(text("打开目录").size(12.5))
                                     .padding(Padding::from([6, 12]))
                                     .style(theme::btn_secondary)
                                     .on_press(Open(config_dir)),
@@ -1313,41 +1348,50 @@ impl SettingsState {
                         .width(Fill)
                         .padding(12)
                         .style(theme::card_muted),
-                        text(format!("导入 / 导出路径：{}", backup().display()))
-                            .size(13)
-                            .color(theme::TEXT_SECONDARY),
+                        text(format!("备份路径：{}", backup().display()))
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
                         row![
-                            button(text("导出配置（脱敏）").size(13))
+                            button(text("导出配置（脱敏）").size(12.5))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_primary)
                                 .on_press(Export(true)),
-                            button(text("导出（含明文 Key）").size(13))
+                            button(text("导出（含明文 Key）").size(12.5))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_secondary)
                                 .on_press(Export(false)),
-                            button(text("导入配置").size(13))
+                            button(text("导入配置").size(12.5))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_secondary)
                                 .on_press(Import),
                         ]
                         .spacing(8)
                         .wrap(),
-                        text("导出会覆盖备份，导入会替换当前配置。请仅导入可信文件。")
-                            .size(12)
-                            .color(theme::TEXT_MUTED),
                     ]
                     .spacing(12)
                     .into(),
                 );
 
-                body = body.push(behavior_card).push(network_card).push(pin_card).push(backup_card);
+                body = body
+                    .push(behavior_card)
+                    .push(h_divider())
+                    .push(pin_card)
+                    .push(h_divider())
+                    .push(network_card)
+                    .push(h_divider())
+                    .push(backup_card);
             }
             1 => {
                 let mut rows = column![
-                    text("快捷键录制")
-                        .size(15)
-                        .color(theme::TEXT_PRIMARY),
-                    text("翻译完贴图支持单键或组合键。按 Esc 取消，按 Backspace 清除")
+                    row![
+                        section_title("快捷键设置").width(Fill),
+                        button(text("恢复默认").size(12.5))
+                            .padding(Padding::from([5, 12]))
+                            .style(theme::btn_secondary)
+                            .on_press(ResetHotkeys),
+                    ]
+                    .align_y(Center),
+                    text("翻译后贴图支持单键或组合键；全局快捷键需搭配 Ctrl / Alt / Shift / Win 或 F1–F12")
                         .size(12)
                         .color(theme::TEXT_MUTED),
                 ]
@@ -1355,9 +1399,9 @@ impl SettingsState {
 
                 for (idx, (label, value)) in [
                     ("截图翻译", c.hotkeys.capture_translate.as_str()),
-                    ("截图 OCR", c.hotkeys.capture_ocr.as_str()),
-                    ("文本浮窗", c.hotkeys.text_popup.as_str()),
-                    ("翻译完贴图", c.hotkeys.pin_overlay.as_str()),
+                    ("截图识字", c.hotkeys.capture_ocr.as_str()),
+                    ("文本翻译窗口", c.hotkeys.text_popup.as_str()),
+                    ("翻译后贴图", c.hotkeys.pin_overlay.as_str()),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1365,7 +1409,7 @@ impl SettingsState {
                 {
                     let recording = self.recording_hotkey == Some(idx);
                     let display = if recording {
-                        "请按快捷键…（Esc 取消）"
+                        "请按下快捷键…（Esc 取消）"
                     } else if value.is_empty() {
                         "未设置（点击录制）"
                     } else {
@@ -1382,8 +1426,8 @@ impl SettingsState {
                                 theme::TEXT_PRIMARY
                             }),
                     )
-                    .width(240)
-                    .padding(Padding::from([8, 12]))
+                    .width(220)
+                    .padding(Padding::from([7, 12]))
                     .style(if recording {
                         theme::btn_primary
                     } else {
@@ -1392,7 +1436,7 @@ impl SettingsState {
                     .on_press(StartRecordHotkey(idx));
 
                     let mut line = row![
-                        text(label).size(14).width(96).color(theme::TEXT_PRIMARY),
+                        text(label).size(14).width(108).color(theme::TEXT_PRIMARY),
                         rec_btn,
                     ]
                     .spacing(10)
@@ -1401,27 +1445,12 @@ impl SettingsState {
                     if !value.is_empty() {
                         line = line.push(
                             button(text("清除").size(12))
-                                .padding(Padding::from([6, 10]))
+                                .padding(Padding::from([5, 10]))
                                 .style(theme::btn_ghost)
                                 .on_press(ClearHotkey(idx)),
                         );
                     }
                     rows = rows.push(line);
-                }
-
-                rows = rows.push(
-                    button(text("恢复默认").size(13))
-                        .padding(Padding::from([8, 14]))
-                        .style(theme::btn_secondary)
-                        .on_press(ResetHotkeys),
-                );
-
-                if cfg!(windows) {
-                    rows = rows.push(
-                        text("提示：支持 Ctrl、Alt、Shift、Win 组合键及 F1–F12；录制期间会临时暂停现有快捷键，避免误触发。")
-                            .size(12)
-                            .color(theme::TEXT_SECONDARY),
-                    );
                 }
 
                 body = body.push(card_wrap(rows.into()));
@@ -1528,17 +1557,15 @@ impl SettingsState {
 
                 let mut list_col = column![
                     row![
-                        text(if ocr { "已配置 OCR 源" } else { "已配置翻译源" })
-                            .size(15)
-                            .color(theme::TEXT_PRIMARY)
+                        section_title(if ocr { "已启用识别引擎" } else { "已启用翻译源" })
                             .width(Fill),
                         badge(format!("{} 项", items.len()), theme::badge_neutral),
                     ]
                     .align_y(Center),
                     text(if ocr {
-                        "默认源优先，失败后按列表顺序回落"
+                        "优先使用默认引擎，失败后按列表顺序自动回落"
                     } else {
-                        "截图默认源与主窗口默认源可独立指定，失败后按列表顺序回落；主窗口内可随时切换翻译源。"
+                        "截图翻译与主窗口默认源可分别指定，失败后按列表顺序自动回落"
                     })
                     .size(12)
                     .color(theme::TEXT_MUTED),
@@ -1552,15 +1579,16 @@ impl SettingsState {
                     let popup_allowed = !ocr && kind != "YoudaoFree";
                     let is_popup_default = popup_allowed
                         && c.popup_enabled_ids.first().map(String::as_str) == Some(name.as_str());
+                    let (title, subtitle) = profile_display_title(name, &kind, ocr);
                     let mut row1 = row![
-                        text(name.as_str()).size(14).color(theme::TEXT_PRIMARY),
-                        text(ProviderOption(kind.clone(), ocr).to_string())
-                            .size(12)
-                            .color(theme::TEXT_MUTED),
+                        text(title).size(14).color(theme::TEXT_PRIMARY),
                     ]
                     .spacing(8)
                     .align_y(Center)
                     .width(Fill);
+                    if let Some(sub) = subtitle {
+                        row1 = row1.push(text(sub).size(12).color(theme::TEXT_MUTED));
+                    }
                     if default {
                         row1 = row1.push(badge(
                             if ocr { "默认".into() } else { "截图默认".into() },
@@ -1573,14 +1601,37 @@ impl SettingsState {
                     row1 = row1.push(Space::new().width(Fill));
                     if !ocr {
                         row1 = row1.push(
-                            button(text("连通测试").size(12))
+                            button(text("测试连通").size(12))
                                 .padding(Padding::from([4, 10]))
                                 .style(theme::btn_secondary)
                                 .on_press(Action(i, Op::Probe)),
                         );
                     }
 
-                    let default_btn_label = if default { "已默认" } else { "设默认" };
+                    let default_btn_label = if ocr {
+                        if default { "当前默认" } else { "设为默认" }
+                    } else if default {
+                        "当前截图默认"
+                    } else {
+                        "设截图默认"
+                    };
+                    let mut left_ops = row![
+                        button(text(default_btn_label).size(12))
+                            .padding(Padding::from([4, 8]))
+                            .style(theme::btn_secondary)
+                            .on_press_maybe((!default).then_some(Action(i, Op::Default))),
+                    ]
+                    .spacing(6)
+                    .align_y(Center);
+                    if popup_allowed {
+                        left_ops = left_ops.push(
+                            button(text(if is_popup_default { "当前主窗默认" } else { "设主窗默认" }).size(12))
+                                .padding(Padding::from([4, 8]))
+                                .style(theme::btn_secondary)
+                                .on_press_maybe((!is_popup_default).then_some(Action(i, Op::Popup))),
+                        );
+                    }
+
                     let actions = row![
                         button(text("上移").size(12))
                             .padding(Padding::from([4, 8]))
@@ -1590,10 +1641,6 @@ impl SettingsState {
                             .padding(Padding::from([4, 8]))
                             .style(theme::btn_ghost)
                             .on_press(Action(i, Op::Down)),
-                        button(text(default_btn_label).size(12))
-                            .padding(Padding::from([4, 8]))
-                            .style(theme::btn_secondary)
-                            .on_press_maybe((!default).then_some(Action(i, Op::Default))),
                         button(text("编辑").size(12))
                             .padding(Padding::from([4, 8]))
                             .style(theme::btn_secondary)
@@ -1606,16 +1653,10 @@ impl SettingsState {
                     .spacing(4)
                     .align_y(Center);
 
-                    let mut row2 = row![].spacing(8).align_y(Center).width(Fill);
-                    if popup_allowed {
-                        row2 = row2.push(
-                            button(text(if is_popup_default { "已设为主窗默认" } else { "设为主窗默认" }).size(12))
-                                .padding(Padding::from([4, 8]))
-                                .style(theme::btn_secondary)
-                                .on_press_maybe((!is_popup_default).then_some(Action(i, Op::Popup))),
-                        );
-                    }
-                    row2 = row2.push(Space::new().width(Fill)).push(actions);
+                    let row2 = row![left_ops, Space::new().width(Fill), actions]
+                        .spacing(8)
+                        .align_y(Center)
+                        .width(Fill);
 
                     let item_col = column![row1, row2].spacing(8).width(Fill);
 
@@ -1629,25 +1670,35 @@ impl SettingsState {
 
                 body = body.push(card_wrap(list_col.into()));
                 if !ocr {
-                    let mut disabled = column![text("未启用的内置源").size(15).color(theme::TEXT_PRIMARY)]
-                        .spacing(10);
+                    let mut disabled = column![
+                        section_title("未启用的内置源"),
+                        text("以下内置服务无需配置 API Key，可随时一键启用")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(8);
                     let mut any_disabled = false;
                     for (id, kind) in BUILTIN_FREE_TRANSLATORS {
                         if c.translate_profiles.iter().any(|p| p.provider == kind) {
                             continue;
                         }
+                        if any_disabled {
+                            disabled = disabled.push(h_divider());
+                        }
                         any_disabled = true;
+                        let clean = translate_provider_label(&format!("{kind:?}"))
+                            .trim_end_matches(" (免 Key)")
+                            .to_owned();
                         disabled = disabled.push(row![
-                            text(translate_provider_label(&format!("{kind:?}")).to_owned())
-                                .size(14).width(Fill),
+                            text(clean).size(13.5).color(theme::TEXT_PRIMARY).width(Fill),
                             button(text("启用").size(12))
-                                .padding(Padding::from([4, 10]))
+                                .padding(Padding::from([4, 12]))
                                 .style(theme::btn_secondary)
                                 .on_press(AddQuickFree(id, kind)),
                         ].align_y(Center));
                     }
                     if any_disabled {
-                        body = body.push(card_wrap(disabled.into()));
+                        body = body.push(h_divider()).push(card_wrap(disabled.into()));
                     }
                 }
 
@@ -1661,20 +1712,16 @@ impl SettingsState {
                 let selected_kind = Some(ProviderOption(f.kind.clone(), ocr));
 
                 let mut form_col = column![
-                    h_divider(),
                     row![
-                        text(if f.editing.is_some() {
-                            if ocr { "编辑 OCR 配置" } else { "编辑翻译配置" }
+                        section_title(if f.editing.is_some() {
+                            if ocr { "编辑识别引擎" } else { "编辑翻译服务" }
                         } else if ocr {
-                            "新增 OCR 配置"
+                            "添加识别引擎"
                         } else {
-                            "新增翻译配置"
+                            "添加自定义翻译服务"
                         })
-                        .size(15.5)
-                        .font(theme::ui_semibold())
-                        .color(theme::INK)
                         .width(Fill),
-                        button(text("新建配置").size(12))
+                        button(text("重置表单").size(12))
                             .padding(Padding::from([5, 10]))
                             .style(theme::btn_ghost)
                             .on_press(New),
@@ -1686,27 +1733,37 @@ impl SettingsState {
 
                 if !ocr {
                     let category = |label: &'static str, llm| {
-                        button(text(label).size(13))
+                        button(text(label).size(12.5))
+                            .padding(Padding::from([6, 12]))
                             .style(if f.is_llm == llm { theme::btn_primary } else { theme::btn_secondary })
                             .on_press(TranslateCategory(llm))
                     };
                     form_col = form_col.push(row![
-                        category("传统翻译", false),
-                        category("大模型翻译", true),
+                        category("传统翻译 API", false),
+                        category("大模型 (LLM)", true),
                     ].spacing(8));
                 }
                 form_col = form_col.push(
                     row![
-                        text_input("名称（唯一标识）", &f.name)
-                            .style(theme::input)
-                            .padding(Padding::from([8, 12]))
-                            .on_input(|s| Input(Field::Name, s))
-                            .width(Fill),
-                        pick_list(kinds, selected_kind, |opt| Provider(opt.0))
-                            .style(theme::pick_list)
-                            .menu_style(theme::menu)
-                            .padding(Padding::from([8, 12]))
-                            .width(240),
+                        column![
+                            text("显示名称").size(12).color(theme::TEXT_MUTED),
+                            text_input("例如：DeepL / OpenAI", &f.name)
+                                .style(theme::input)
+                                .padding(Padding::from([7, 10]))
+                                .on_input(|s| Input(Field::Name, s))
+                                .width(Fill),
+                        ]
+                        .spacing(4)
+                        .width(Fill),
+                        column![
+                            text("服务类型").size(12).color(theme::TEXT_MUTED),
+                            pick_list(kinds, selected_kind, |opt| Provider(opt.0))
+                                .style(theme::pick_list)
+                                .menu_style(theme::menu)
+                                .padding(Padding::from([7, 10]))
+                                .width(240),
+                        ]
+                        .spacing(4),
                     ]
                     .spacing(10)
                     .align_y(Center),
@@ -1716,38 +1773,57 @@ impl SettingsState {
                     form_col = form_col
                         .push(
                             row![
-                                text_input("Base URL（可选 / OpenAI 必填）", &f.url)
-                                    .style(theme::input)
-                                    .padding(Padding::from([7, 10]))
-                                    .on_input(|s| Input(Field::Url, s))
-                                    .width(Fill),
-                                text_input("Model（OpenAI 必填）", &f.model)
-                                    .style(theme::input)
-                                    .padding(Padding::from([7, 10]))
-                                    .on_input(|s| Input(Field::Model, s))
-                                    .width(Fill),
+                                column![
+                                    text("接口地址 (Base URL)").size(12).color(theme::TEXT_MUTED),
+                                    text_input("https://api.openai.com/v1", &f.url)
+                                        .style(theme::input)
+                                        .padding(Padding::from([7, 10]))
+                                        .on_input(|s| Input(Field::Url, s))
+                                        .width(Fill),
+                                ]
+                                .spacing(4)
+                                .width(Fill),
+                                column![
+                                    text("模型名称 (Model)").size(12).color(theme::TEXT_MUTED),
+                                    text_input("例如：gpt-4o-mini / qwen2.5:3b", &f.model)
+                                        .style(theme::input)
+                                        .padding(Padding::from([7, 10]))
+                                        .on_input(|s| Input(Field::Model, s))
+                                        .width(Fill),
+                                ]
+                                .spacing(4)
+                                .width(Fill),
                             ]
-                            .spacing(8),
+                            .spacing(10),
                         )
                         .push(
-                            column![text("系统提示词").size(13), text_input("系统提示词", &f.prompt)
-                                .style(theme::input)
-                                .padding(Padding::from([7, 10]))
-                                .on_input(|s| Input(Field::Prompt, s))].spacing(6),
+                            column![
+                                text("系统提示词（支持 {from} / {to} 占位符）")
+                                    .size(12)
+                                    .color(theme::TEXT_MUTED),
+                                text_input("留空使用默认提示词", &f.prompt)
+                                    .style(theme::input)
+                                    .padding(Padding::from([7, 10]))
+                                    .on_input(|s| Input(Field::Prompt, s)),
+                            ]
+                            .spacing(4),
                         );
                 }
 
                 let needs_key = !f.kind.ends_with("Free") && !f.kind.starts_with("Local");
                 if needs_key {
                     form_col = form_col.push(
-                        text_input(
-                            "API Key · 双凭据用 ID:Secret · 留空保留原密钥",
-                            &f.key,
-                        )
-                        .style(theme::input)
-                        .padding(Padding::from([8, 12]))
-                        .secure(true)
-                        .on_input(|s| Input(Field::Key, s)),
+                        column![
+                            text("API 密钥（双凭据填 ID:Secret，编辑时留空保留原密钥）")
+                                .size(12)
+                                .color(theme::TEXT_MUTED),
+                            text_input("请输入密钥", &f.key)
+                                .style(theme::input)
+                                .padding(Padding::from([7, 10]))
+                                .secure(true)
+                                .on_input(|s| Input(Field::Key, s)),
+                        ]
+                        .spacing(4),
                     );
                 }
                 form_col = form_col.push(row![
@@ -1757,7 +1833,7 @@ impl SettingsState {
                         .on_press(Save),
                 ]);
 
-                body = body.push(card_wrap(form_col.into()));
+                body = body.push(h_divider()).push(card_wrap(form_col.into()));
             }
             4 => {
                 let dir = data().join("models");
@@ -1820,10 +1896,7 @@ impl SettingsState {
                 let ocr_card = card_wrap(
                     column![
                         row![
-                            text("本地离线 OCR (PP-OCR)")
-                                .size(15)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
+                            section_title("本地文字识别 (PP-OCR)").width(Fill),
                             ocr_badge,
                         ]
                         .align_y(Center),
@@ -1924,10 +1997,7 @@ impl SettingsState {
                 let llm_card = card_wrap(
                     column![
                         row![
-                            text("本地大模型翻译 (Ollama / llama.cpp)")
-                                .size(15)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
+                            section_title("本地大模型 (Ollama / llama.cpp)").width(Fill),
                             llm_badge,
                         ]
                         .align_y(Center),
@@ -1979,10 +2049,7 @@ impl SettingsState {
                 let ecdict_card = card_wrap(
                     column![
                         row![
-                            text("离线英汉词典 (ECDICT stardict.db)")
-                                .size(15)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
+                            section_title("离线英汉词典 (ECDICT)").width(Fill),
                             ecdict_badge,
                         ]
                         .align_y(Center),
@@ -2017,7 +2084,12 @@ impl SettingsState {
                     .into(),
                 );
 
-                body = body.push(ocr_card).push(llm_card).push(ecdict_card);
+                body = body
+                    .push(ocr_card)
+                    .push(h_divider())
+                    .push(llm_card)
+                    .push(h_divider())
+                    .push(ecdict_card);
             }
             5 => {
                 let results = self.history.search(&self.query);
@@ -2315,6 +2387,7 @@ mod tests {
             App {
                 windows: HashMap::new(),
                 geometry: Default::default(),
+                popup_focused: false,
                 settings_size: None,
                 ocr_size: None,
                 clipboard: None,

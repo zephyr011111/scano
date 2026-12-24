@@ -10,50 +10,19 @@ pub enum TrayAction {
     Quit,
 }
 
-#[cfg(any(target_os = "linux", windows))]
-fn render_tray_rgba(size: usize) -> Vec<u8> {
-    let mut rgba = vec![0u8; size * size * 4];
-    if size == 0 {
-        return rgba;
-    }
-    let scale = 24.0 / size as f32;
-    let half = 11.5_f32;
-    let radius = 5.0_f32;
-    for y in 0..size {
-        let py = (y as f32 + 0.5) * scale;
-        let dy = (py - 12.0).abs() - (half - radius);
-        for x in 0..size {
-            let px = (x as f32 + 0.5) * scale;
-            let dx = (px - 12.0).abs() - (half - radius);
-            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-            let inside = dx.max(dy).min(0.0);
-            let dist = outside + inside - radius;
-            let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u8;
-            if alpha == 0 {
-                continue;
-            }
-            let in_corner_h = ((4.0..=6.0).contains(&py) || (18.0..=20.0).contains(&py))
-                && ((4.0..=9.0).contains(&px) || (15.0..=20.0).contains(&px));
-            let in_corner_v = ((4.0..=6.0).contains(&px) || (18.0..=20.0).contains(&px))
-                && ((4.0..=9.0).contains(&py) || (15.0..=20.0).contains(&py));
-            let in_top_bar = (8.0..=16.0).contains(&px) && (8.0..=10.0).contains(&py);
-            let in_mid_bar = (7.0..=17.0).contains(&px) && (11.0..=13.0).contains(&py);
-            let in_bot_bar = (9.0..=15.0).contains(&px) && (14.0..=16.0).contains(&py);
+const APP_ICON_ICO: &[u8] = include_bytes!("../../../assets/scano.ico");
 
-            let [r, g, b] = if in_top_bar || in_mid_bar || in_bot_bar {
-                [255, 255, 255]
-            } else if in_corner_h || in_corner_v {
-                [56, 189, 248]
-            } else if dist > -1.0 {
-                [51, 65, 85]
-            } else {
-                [30, 41, 59]
-            };
-            let idx = (y * size + x) * 4;
-            rgba[idx..idx + 4].copy_from_slice(&[r, g, b, alpha]);
-        }
-    }
-    rgba
+/// Decodes the canonical application icon (`assets/scano.ico`) into RGBA pixels
+/// at the requested square size so exe, taskbar preview, and tray icons stay identical.
+pub fn app_icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory_with_format(APP_ICON_ICO, image::ImageFormat::Ico).ok()?;
+    let resized = if img.width() == size && img.height() == size {
+        img.to_rgba8()
+    } else {
+        image::imageops::resize(&img.to_rgba8(), size, size, image::imageops::FilterType::Lanczos3)
+    };
+    let (w, h) = (resized.width(), resized.height());
+    Some((resized.into_raw(), w, h))
 }
 
 #[cfg(target_os = "linux")]
@@ -68,15 +37,16 @@ impl ksni::Tray for ScanoTray {
     fn title(&self) -> String { "Scano".into() }
     fn icon_name(&self) -> String { "scano".into() }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        const SIZE: usize = 24;
-        let rgba = render_tray_rgba(SIZE);
+        let Some((rgba, w, h)) = app_icon_rgba(32) else {
+            return Vec::new();
+        };
         let mut data = Vec::with_capacity(rgba.len());
         for px in rgba.chunks_exact(4) {
             data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
         }
         vec![ksni::Icon {
-            width: SIZE as i32,
-            height: SIZE as i32,
+            width: w as i32,
+            height: h as i32,
             data,
         }]
     }
@@ -125,7 +95,9 @@ pub fn init_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, P
         menu::{Menu, MenuEvent, MenuItem},
     };
 
-    let icon = Icon::from_rgba(render_tray_rgba(24), 24, 24)
+    let (rgba, w, h) = app_icon_rgba(32)
+        .ok_or_else(|| PlatformError::Tray("无法解码应用图标".into()))?;
+    let icon = Icon::from_rgba(rgba, w, h)
         .map_err(|e| PlatformError::Tray(e.to_string()))?;
     let menu = Menu::new();
     for (id, label) in [
@@ -153,19 +125,15 @@ pub fn init_tray(tx: UnboundedSender<TrayAction>) -> Result<WindowsTrayHandle, P
         let _ = menu_tx.send(action);
     }));
 
-    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
-        TrayIconEvent::Click {
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
             ..
-        }
-        | TrayIconEvent::DoubleClick {
-            button: MouseButton::Left,
-            ..
-        } => {
+        } = event
+        {
             let _ = tx.send(TrayAction::ToggleTextPopup);
         }
-        _ => {}
     }));
 
     let tray_icon = TrayIconBuilder::new()
