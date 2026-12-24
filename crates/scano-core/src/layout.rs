@@ -88,17 +88,54 @@ fn divider(img: &RgbaImage, a: RectF, b: RectF) -> bool {
     })
 }
 
-static HEADING_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*([A-Z][A-Za-z0-9\s&/+'-]{2,40}[:：]|[\p{Han}A-Za-z0-9&]{2,14}[：:])").unwrap()
-});
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextEnd {
+    StrongTerminal,
+    Open,
+    Unknown,
+}
 
-fn ends_sentence(text: &str) -> bool {
-    let trimmed = text.trim().trim_end_matches(|c: char| {
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+}
+
+fn classify_text_end(text: &str) -> TextEnd {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return TextEnd::Unknown;
+    }
+    let stripped = trimmed.trim_end_matches(|c: char| {
         matches!(c, '"' | '\'' | '”' | '’' | ')' | '）' | ']' | '】' | '》' | '」')
     });
-    trimmed.chars().last().is_some_and(|c| {
-        matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '…' | ':' | '：' | ';' | '；')
-    })
+    let Some(last) = stripped.chars().last() else {
+        return TextEnd::Unknown;
+    };
+    if matches!(last, '!' | '?' | '。' | '！' | '？' | '…') {
+        return TextEnd::StrongTerminal;
+    }
+    if last == '.' {
+        let lower = stripped.to_ascii_lowercase();
+        let is_abbrev = ["dr.", "mr.", "mrs.", "ms.", "vs.", "etc.", "e.g.", "i.e.", "no."]
+            .iter()
+            .any(|ab| lower.ends_with(ab));
+        return if is_abbrev { TextEnd::Unknown } else { TextEnd::StrongTerminal };
+    }
+    if matches!(last, ',' | ';' | ':' | '-' | '—' | '–' | '(' | '（' | '/' | '、' | '，' | '；' | '：') {
+        return TextEnd::Open;
+    }
+    if let Some(word) = stripped.split_whitespace().last() {
+        let lower = word.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "of" | "to" | "in" | "on" | "for" | "with" | "and" | "or" | "by" | "at"
+                | "from" | "the" | "a" | "an" | "upon" | "into" | "onto" | "without"
+                | "through" | "that" | "which" | "as" | "is" | "are" | "was" | "were"
+                | "be" | "been" | "being" | "your" | "our" | "their" | "its" | "his" | "her"
+        ) {
+            return TextEnd::Open;
+        }
+    }
+    TextEnd::Unknown
 }
 
 fn starts_continuation(text: &str) -> bool {
@@ -107,127 +144,313 @@ fn starts_continuation(text: &str) -> bool {
     })
 }
 
-fn is_cjk_char(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+/// Structurally parses a leading "Title: body" / "标题：正文" heading prefix without
+/// relying on a brittle monolithic regex. Handles parentheses, hyphens, `&`, and digits
+/// such as "Double Value Pack (2x20g):" or "Non-Greasy & Fast-Absorbing:".
+fn has_heading_prefix(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let Some((colon_idx, colon_ch)) = trimmed.char_indices().find(|&(_, c)| c == ':' || c == '：') else {
+        return false;
+    };
+    let prefix = trimmed[..colon_idx].trim();
+    let body = trimmed[colon_idx + colon_ch.len_utf8()..].trim();
+    if prefix.is_empty() || body.is_empty() {
+        return false;
+    }
+    // Exclude URL schemes ("http://", "https://") and timestamps ("12:30").
+    if body.starts_with("//") || (prefix.chars().all(|c| c.is_ascii_digit()) && body.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    if prefix.chars().any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ',' | '，' | ';' | '；')) {
+        return false;
+    }
+    let first = prefix.chars().next().unwrap();
+    if first.is_ascii_lowercase() {
+        return false;
+    }
+    let char_count = prefix.chars().count();
+    let has_cjk = prefix.chars().any(is_cjk_char);
+    if has_cjk {
+        return (2..=18).contains(&char_count);
+    }
+    if !(2..=48).contains(&char_count) {
+        return false;
+    }
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    if words.is_empty() || words.len() > 7 {
+        return false;
+    }
+    let title_words = words
+        .iter()
+        .filter(|w| {
+            let lead = w.trim_start_matches(|c: char| matches!(c, '(' | '[' | '"' | '\''));
+            lead.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '&')
+        })
+        .count();
+    title_words * 2 >= words.len()
 }
 
-fn merge_same_row_fragments(mut lines: Vec<OcrLine>) -> Vec<OcrLine> {
-    if lines.len() <= 1 {
-        return lines;
+#[derive(Clone, Debug)]
+struct LogicalLine {
+    line: OcrLine,
+    fragment_count: usize,
+    first_fragment_has_colon: bool,
+}
+
+fn find_column_gutters(bands: &[Vec<OcrLine>], median_h: f32) -> Vec<(f32, f32)> {
+    if bands.len() < 2 {
+        return Vec::new();
     }
+    let mut candidate_gaps: Vec<(f32, f32)> = Vec::new();
+    for band in bands {
+        if band.len() < 2 {
+            continue;
+        }
+        let mut sorted = band.clone();
+        sorted.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+        for pair in sorted.windows(2) {
+            let gx0 = pair[0].bbox.right();
+            let gx1 = pair[1].bbox.x;
+            if gx1 - gx0 >= 0.85 * median_h {
+                candidate_gaps.push((gx0, gx1));
+            }
+        }
+    }
+    let mut gutters = Vec::new();
+    for &(gx0, gx1) in &candidate_gaps {
+        let mid = (gx0 + gx1) * 0.5;
+        let mut support = 0usize;
+        let mut crossed = false;
+        for band in bands {
+            let crosses = band.iter().any(|l| l.bbox.x < mid && l.bbox.right() > mid);
+            if crosses {
+                crossed = true;
+                break;
+            }
+            let has_left = band.iter().any(|l| l.bbox.right() <= mid);
+            let has_right = band.iter().any(|l| l.bbox.x >= mid);
+            if has_left && has_right {
+                support += 1;
+            }
+        }
+        if !crossed && support >= 2 && !gutters.iter().any(|&(a, b)| mid >= a && mid <= b) {
+            gutters.push((gx0, gx1));
+        }
+    }
+    gutters
+}
+
+fn build_logical_lines(mut lines: Vec<OcrLine>) -> Vec<LogicalLine> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let median_h = median_value(lines.iter().map(|l| l.bbox.h).collect()).max(4.0);
     lines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
-    let mut rows: Vec<Vec<OcrLine>> = Vec::new();
+    let mut bands: Vec<Vec<OcrLine>> = Vec::new();
     for line in lines {
         let mut placed = false;
-        for row in &mut rows {
-            let ref_box = row[0].bbox;
-            let ov_y = (ref_box.bottom().min(line.bbox.bottom()) - ref_box.y.max(line.bbox.y)).max(0.0);
-            let min_h = ref_box.h.min(line.bbox.h).max(1.0);
-            if ov_y >= 0.55 * min_h && (ref_box.h - line.bbox.h).abs() <= 0.35 * min_h {
-                row.push(line.clone());
+        for band in &mut bands {
+            let ref_cy = median_value(band.iter().map(|l| l.bbox.center_y()).collect());
+            let ref_h = median_value(band.iter().map(|l| l.bbox.h).collect()).max(1.0);
+            let min_h = ref_h.min(line.bbox.h).max(1.0);
+            let ov_y = ((ref_cy + ref_h * 0.5).min(line.bbox.bottom())
+                - (ref_cy - ref_h * 0.5).max(line.bbox.y))
+            .max(0.0);
+            if ov_y >= 0.55 * min_h && (ref_h - line.bbox.h).abs() <= 0.35 * min_h {
+                band.push(line.clone());
                 placed = true;
                 break;
             }
         }
         if !placed {
-            rows.push(vec![line]);
+            bands.push(vec![line]);
         }
     }
-    let mut merged = Vec::with_capacity(rows.len());
-    for mut row in rows {
-        row.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
-        let mut iter = row.into_iter();
-        let Some(mut cur) = iter.next() else { continue };
+    let gutters = find_column_gutters(&bands, median_h);
+    let mut out = Vec::with_capacity(bands.len());
+    for mut band in bands {
+        band.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+        let mut iter = band.into_iter();
+        let Some(first) = iter.next() else { continue };
+        let mut cur = LogicalLine {
+            first_fragment_has_colon: first.text.trim_end().ends_with([':', '：']),
+            fragment_count: 1,
+            line: first,
+        };
         for next in iter {
-            let h = (cur.bbox.h + next.bbox.h) * 0.5;
-            let gap_x = next.bbox.x - cur.bbox.right();
-            if (-0.35 * h..=1.6 * h).contains(&gap_x) {
-                let x = cur.bbox.x.min(next.bbox.x);
-                let y = cur.bbox.y.min(next.bbox.y);
-                let right = cur.bbox.right().max(next.bbox.right());
-                let bottom = cur.bbox.bottom().max(next.bbox.bottom());
-                let join_no_space = cur.text.trim_end().chars().last().is_some_and(is_cjk_char)
+            let h = (cur.line.bbox.h + next.bbox.h) * 0.5;
+            let gap_x = next.bbox.x - cur.line.bbox.right();
+            let crosses_gutter = gutters
+                .iter()
+                .any(|&(g0, g1)| cur.line.bbox.right() <= (g0 + g1) * 0.5 && next.bbox.x >= (g0 + g1) * 0.5);
+            if !crosses_gutter && (-0.35 * h..=1.6 * h).contains(&gap_x) {
+                let x = cur.line.bbox.x.min(next.bbox.x);
+                let y = cur.line.bbox.y.min(next.bbox.y);
+                let right = cur.line.bbox.right().max(next.bbox.right());
+                let bottom = cur.line.bbox.bottom().max(next.bbox.bottom());
+                let join_no_space = cur.line.text.trim_end().chars().last().is_some_and(is_cjk_char)
                     && next.text.trim_start().chars().next().is_some_and(is_cjk_char);
                 let sep = if join_no_space { "" } else { " " };
-                cur.text = format!("{}{}{}", cur.text.trim_end(), sep, next.text.trim_start());
-                cur.bbox = RectF { x, y, w: right - x, h: bottom - y };
-                cur.confidence = (cur.confidence + next.confidence) * 0.5;
+                cur.line.text = format!("{}{}{}", cur.line.text.trim_end(), sep, next.text.trim_start());
+                cur.line.bbox = RectF { x, y, w: right - x, h: bottom - y };
+                cur.line.confidence = (cur.line.confidence + next.confidence) * 0.5;
+                cur.fragment_count += 1;
             } else {
-                merged.push(cur);
-                cur = next;
+                out.push(cur);
+                cur = LogicalLine {
+                    first_fragment_has_colon: next.text.trim_end().ends_with([':', '：']),
+                    fragment_count: 1,
+                    line: next,
+                };
             }
         }
-        merged.push(cur);
+        out.push(cur);
     }
-    merged
+    out
 }
 
-fn candidate(group: &[OcrLine], next: &OcrLine, img: &RgbaImage) -> Option<f32> {
-    let last = group.last()?;
-    let a = last.bbox;
-    let b = next.bbox;
-    let h = (a.h+b.h)*0.5;
-    let gap = b.y-a.bottom();
-    let common = overlap(a,b);
-    if (a.h-b.h).abs() > 0.28*a.h.min(b.h) || !(-0.15*h..=0.85*h).contains(&gap) || common <= 0. {
-        return None;
-    }
-    let max_w = group.iter().map(|l| l.bbox.w).fold(0.0_f32, f32::max);
-    let dx = a.x-b.x;
-    let dr = a.right()-b.right();
-    let indent = group.len()==1 && dx > 0.45*h && dx <= 2.8*h;
-    let mid_sentence = !ends_sentence(&last.text) || starts_continuation(&next.text);
-    // A completed sentence followed by a new "Title: ..." heading always starts a new paragraph.
-    if !mid_sentence && HEADING_PREFIX.is_match(&next.text) {
-        return None;
-    }
-    let short_tail_ratio = if mid_sentence { 0.45 } else { 0.78 };
-    if (group.len() >= 2 && a.w < short_tail_ratio * max_w)
-        || (group.len() == 1 && !indent && a.w < 0.72 * b.w)
-    {
-        return None;
-    }
-    if group.len() >= 2 {
-        let intra_gap = median_value(
-            group
-                .windows(2)
-                .map(|w| (w[1].bbox.y - w[0].bbox.bottom()).max(0.0))
-                .collect(),
-        );
-        let intra_pitch = median_value(
-            group
-                .windows(2)
-                .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
-                .collect(),
-        );
-        let pitch = b.center_y() - a.center_y();
-        if mid_sentence {
-            let gap_limit = intra_gap.max(2.0) * 1.65 + 4.0;
-            let pitch_limit = intra_pitch.max(h) * 1.32;
-            if gap > gap_limit && pitch > pitch_limit {
-                return None;
-            }
-        } else {
-            let gap_limit = intra_gap.max(2.0) * 1.35 + 2.5;
-            let pitch_limit = intra_pitch.max(h) * 1.18;
-            if gap > gap_limit || pitch > pitch_limit {
-                return None;
-            }
+struct ColumnModel {
+    pitch: f32,
+    s_eff: f32,
+    has_pitch_model: bool,
+    repeated_headings: bool,
+}
+
+fn estimate_column_model(lines: &[LogicalLine]) -> ColumnModel {
+    let median_h = median_value(lines.iter().map(|l| l.line.bbox.h).collect()).max(4.0);
+    let mut pitches = Vec::new();
+    for pair in lines.windows(2) {
+        let a = pair[0].line.bbox;
+        let b = pair[1].line.bbox;
+        if overlap(a, b) <= 0. || (a.h - b.h).abs() > 0.28 * a.h.min(b.h) {
+            continue;
         }
+        let p = b.center_y() - a.center_y();
+        if (0.65 * median_h..=2.4 * median_h).contains(&p) {
+            pitches.push(p);
+        }
+    }
+    let (pitch, s_eff, has_pitch_model) = if pitches.len() >= 3 {
+        let med = median_value(pitches.clone());
+        let mad = median_value(pitches.iter().map(|&p| (p - med).abs()).collect());
+        (med, (1.4826 * mad).max(0.08 * median_h), true)
+    } else if !pitches.is_empty() {
+        let med = median_value(pitches);
+        (med, 0.12 * median_h, false)
+    } else {
+        (median_h * 1.25, 0.12 * median_h, false)
+    };
+    let heading_count = lines
+        .iter()
+        .filter(|l| has_heading_prefix(&l.line.text))
+        .count();
+    ColumnModel {
+        pitch,
+        s_eff,
+        has_pitch_model,
+        repeated_headings: heading_count >= 2,
+    }
+}
+
+fn candidate(group: &[LogicalLine], next: &LogicalLine, col: &ColumnModel, img: &RgbaImage) -> Option<f32> {
+    let last = group.last()?;
+    let a = last.line.bbox;
+    let b = next.line.bbox;
+    let h = (a.h + b.h) * 0.5;
+    let gap = b.y - a.bottom();
+    let common = overlap(a, b);
+    // Hard geometric boundaries
+    if (a.h - b.h).abs() > 0.28 * a.h.min(b.h) || !(-0.15 * h..=0.85 * h).contains(&gap) || common <= 0. {
+        return None;
+    }
+    let dx = a.x - b.x;
+    let dr = a.right() - b.right();
+    let indent = group.len() == 1 && dx > 0.45 * h && dx <= 2.8 * h;
+    if group.len() == 1 && !indent && a.w < 0.72 * b.w {
+        return None;
     }
     if has_left_bullet(img, b, h) && !has_left_bullet(img, a, h) {
         return None;
     }
-    let center = (dx+dr).abs()*0.5;
+    let center = (dx + dr).abs() * 0.5;
     let options = [
-        (if indent { 0. } else { dx.abs() }, 0.5*h),
-        (center, if common/(a.w+b.w-common)>=0.5 {0.4*h} else {-1.}),
-        (dr.abs(), 0.4*h),
+        (if indent { 0. } else { dx.abs() }, 0.5 * h),
+        (center, if common / (a.w + b.w - common) >= 0.5 { 0.4 * h } else { -1. }),
+        (dr.abs(), 0.4 * h),
     ];
-    let (error,_) = options.into_iter().filter(|(d,max)| d<=max)
-        .min_by(|a,b| a.0.total_cmp(&b.0))?;
-    if gap > 0. && divider(img,a,b) { return None; }
-    Some(gap+1.5*error)
+    let (error, _) = options
+        .into_iter()
+        .filter(|(d, max)| d <= max)
+        .min_by(|x, y| x.0.total_cmp(&y.0))?;
+    if gap > 0. && divider(img, a, b) {
+        return None;
+    }
+
+    // Hard structural boundary: repeated "Title: ..." heading pattern in this column
+    let b_has_heading = has_heading_prefix(&next.line.text);
+    if col.repeated_headings && b_has_heading {
+        return None;
+    }
+
+    // Independent soft-evidence boundary scoring (positive => break, negative => continue)
+    let a_end = classify_text_end(&last.line.text);
+    let b_cont = starts_continuation(&next.line.text);
+    let pitch = b.center_y() - a.center_y();
+    let max_w = group.iter().map(|l| l.line.bbox.w).fold(0.0_f32, f32::max);
+
+    let mut score = 0.0_f32;
+    if b_has_heading {
+        score += 2.5;
+        if next.fragment_count >= 2 && next.first_fragment_has_colon {
+            score += 1.0;
+        }
+    }
+    if col.has_pitch_model {
+        let z_pitch = (pitch - col.pitch) / col.s_eff;
+        if z_pitch > 2.5 && pitch > col.pitch * 1.14 {
+            score += 2.6;
+        } else if z_pitch > 1.8 && pitch > col.pitch * 1.10 {
+            score += 1.2;
+        } else if z_pitch <= 1.2 {
+            score -= 1.5;
+        }
+    } else if group.len() >= 2 {
+        let intra_gap = median_value(
+            group
+                .windows(2)
+                .map(|w| (w[1].line.bbox.y - w[0].line.bbox.bottom()).max(0.0))
+                .collect(),
+        );
+        if gap > intra_gap.max(2.0) * 1.45 + 3.0 {
+            score += 2.2;
+        } else {
+            score -= 1.2;
+        }
+    }
+    if group.len() >= 2 {
+        if a.w < 0.50 * max_w {
+            score += 2.0;
+        } else if a.w < 0.78 * max_w && a_end == TextEnd::StrongTerminal {
+            score += 1.5;
+        } else if a.w < 0.78 * max_w && a_end == TextEnd::Unknown {
+            score += 0.4;
+        } else if a.w >= 0.85 * max_w {
+            score -= 0.8;
+        }
+    }
+    match a_end {
+        TextEnd::StrongTerminal => score += 0.5,
+        TextEnd::Open => score -= 1.8,
+        TextEnd::Unknown => {}
+    }
+    if b_cont {
+        score -= 2.0;
+    }
+
+    if score > 0.0 {
+        return None;
+    }
+    Some(gap + 1.5 * error)
 }
 
 fn detect_alignment(lines: &[OcrLine], line_h: f32) -> TextAlign {
@@ -278,14 +501,15 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         r.y = r.y.max(0.);
         r.w>=1. && r.h>=1. && !line.text.trim().is_empty()
     });
-    lines = merge_same_row_fragments(lines);
-    lines.sort_by(|a,b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
-    let mut groups: Vec<Vec<OcrLine>> = vec![];
-    for line in lines {
-        if !LIST.is_match(&line.text) {
+    let mut logical = build_logical_lines(lines);
+    logical.sort_by(|a, b| a.line.bbox.y.total_cmp(&b.line.bbox.y).then(a.line.bbox.x.total_cmp(&b.line.bbox.x)));
+    let col_model = estimate_column_model(&logical);
+    let mut groups: Vec<Vec<LogicalLine>> = vec![];
+    for line in logical {
+        if !LIST.is_match(&line.line.text) {
             let best = groups.iter().enumerate().filter_map(|(i, lines)| {
-                candidate(lines, &line, img).map(|cost| (cost, i))
-            }).min_by(|a,b| a.0.total_cmp(&b.0));
+                candidate(lines, &line, &col_model, img).map(|cost| (cost, i))
+            }).min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((_, i)) = best {
                 groups[i].push(line);
                 continue;
@@ -294,7 +518,7 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         groups.push(vec![line]);
     }
     groups.into_iter().enumerate().map(|(id, lines)| {
-        make_paragraph(id as u32, lines, img)
+        make_paragraph(id as u32, lines.into_iter().map(|l| l.line).collect(), img)
     }).collect()
 }
 

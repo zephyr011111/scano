@@ -63,6 +63,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         selector::run(std::path::Path::new(path), w, h)?;
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("_ocr_worker") {
+        let dir = args
+            .get(1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(scano_ocr::default_ocr_models_dir);
+        scano_ocr::run_ocr_worker(&dir)?;
+        return Ok(());
+    }
     let cmd = parse(&args)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

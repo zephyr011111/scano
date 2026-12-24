@@ -227,22 +227,56 @@ fn two_full_lines_and_short_tail_stays_left_aligned() {
 
 #[test]
 fn ragged_right_mid_sentence_and_same_row_bold_prefix_stay_merged() {
-    let img = RgbaImage::from_pixel(520, 260, Rgba([255; 4]));
+    let img = RgbaImage::from_pixel(520, 460, Rgba([255; 4]));
+    // Real Amazon 5-bullet product description: NO trailing periods on any bullet,
+    // mid-sentence wrap in bullet 1 ("...upon" -> "application, helping..."),
+    // parentheses/hyphens/& in headings, and realistic inter-paragraph pitch (+6px).
     let lines = vec![
+        // Bullet 1 (same-row bold prefix + mid-sentence ragged wrap + NO trailing period)
         line(10., 10., 140., "Instant Itch Relief:"),
-        line(156., 10., 320., "Immediately stop the urge to scratch. This soothing cream"),
+        line(156., 10., 310., "Immediately stop the urge to scratch. This soothing cream"),
         line(10., 35., 460., "is formulated to relieve burning and intense itching caused by jock itch."),
         line(10., 60., 340., "It provides a cooling effect upon"),
-        line(10., 85., 420., "application, helping you get through the day without discomfort."),
-        // Next paragraph starts with slightly larger vertical gap (pitch=31 vs 25) and a heading prefix.
+        line(10., 85., 420., "application, helping you get through the day without discomfort"),
+        // Bullet 2 (NO trailing period)
         line(10., 116., 450., "Defend Against Bacteria: Maintain proper intimate hygiene with our"),
-        line(10., 141., 440., "targeted cream. It acts as an antiseptic barrier against harmful bacteria."),
+        line(10., 141., 440., "targeted cream. It acts as an antiseptic barrier against harmful bacteria"),
+        line(10., 166., 280., "preventing skin infection recurrence"),
+        // Bullet 3 (NO trailing period)
+        line(10., 197., 455., "Gentle on Sensitive Areas: Your intimate area needs careful care. Unlike"),
+        line(10., 222., 448., "harsh general-purpose creams, our pH-balanced formula reduces redness"),
+        line(10., 247., 120., "or irritation"),
+        // Bullet 4 (hyphen & ampersand in heading, NO trailing period)
+        line(10., 278., 460., "Non-Greasy & Fast-Absorbing: This lightweight cream absorbs quickly into"),
+        line(10., 303., 430., "the skin without oily residue, keeping you fresh, dry and comfortable"),
+        // Bullet 5 (parentheses & digits in heading, NO trailing period)
+        line(10., 334., 458., "Double Value Pack (2x20g): You will receive two 20g tubes so you always"),
+        line(10., 359., 445., "have relief on hand for daily use at home or in your gym bag"),
+    ];
+    let blocks = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(blocks.len(), 5);
+    assert!(blocks[0].source_text.contains("Instant Itch Relief: Immediately"));
+    assert!(blocks[0].source_text.contains("upon application, helping"));
+    assert!(blocks[0].source_text.ends_with("without discomfort"));
+    assert!(blocks[1].source_text.starts_with("Defend Against Bacteria:"));
+    assert!(blocks[2].source_text.starts_with("Gentle on Sensitive Areas:"));
+    assert!(blocks[3].source_text.starts_with("Non-Greasy & Fast-Absorbing:"));
+    assert!(blocks[4].source_text.starts_with("Double Value Pack (2x20g):"));
+}
+
+#[test]
+fn two_column_layout_does_not_merge_across_gutter() {
+    let img = RgbaImage::from_pixel(520, 120, Rgba([255; 4]));
+    let lines = vec![
+        line(10., 10., 180., "Left column line one"),
+        line(240., 10., 180., "Right column line one"),
+        line(10., 35., 180., "Left column line two"),
+        line(240., 35., 180., "Right column line two"),
     ];
     let blocks = cluster_lines_to_paragraphs(lines, &img);
     assert_eq!(blocks.len(), 2);
-    assert!(blocks[0].source_text.contains("Instant Itch Relief: Immediately"));
-    assert!(blocks[0].source_text.contains("upon application, helping"));
-    assert!(blocks[1].source_text.starts_with("Defend Against Bacteria:"));
+    assert!(blocks[0].source_text.contains("Left column line one Left column line two"));
+    assert!(blocks[1].source_text.contains("Right column line one Right column line two"));
 }
 
 #[test]

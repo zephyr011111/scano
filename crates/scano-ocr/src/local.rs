@@ -60,8 +60,8 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
         if local { "DirectML GPU / CPU" } else { "CPU" }
     } else if has_cuda_provider(dir) {
         "CUDA GPU"
-    } else if has_webgpu_provider(dir) {
-        "WebGPU (Vulkan) GPU"
+    } else if has_webgpu_provider(dir) && preferred_discrete_vulkan_icd().is_some() {
+        "WebGPU (Vulkan 独显)"
     } else {
         "CPU"
     }
@@ -105,15 +105,53 @@ fn build_with_ort_cfg(
         .ort_session(ort_cfg)
         .text_detection_config(ppocrv6_det_config())
         .region_batch_size(batch_size)
+        .with_recognition_width_bucketing(true)
         .build()
         .map_err(provider)
 }
 
-fn load(dir: &Path) -> Result<OAROCR, OcrError> {
+/// Returns the Vulkan ICD manifest path of a discrete GPU on Linux (NVIDIA or AMD)
+/// so the isolated `_ocr_worker` process can run WebGPU on the discrete GPU while
+/// the main UI process stays locked to the integrated GPU.
+pub fn preferred_discrete_vulkan_icd() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        for icd in [
+            "/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json",
+            "/usr/share/vulkan/icd.d/nvidia_icd.json",
+        ] {
+            if Path::new(icd).is_file()
+                && (Path::new("/dev/nvidia0").exists()
+                    || Path::new("/usr/lib64/libGLX_nvidia.so.0").exists()
+                    || Path::new("/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0").exists())
+            {
+                return Some(icd);
+            }
+        }
+        for icd in [
+            "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            "/usr/share/vulkan/icd.d/radeon_icd.json",
+        ] {
+            if Path::new(icd).is_file() && Path::new("/sys/module/amdgpu").exists() {
+                return Some(icd);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn load_with_ep(dir: &Path) -> Result<(OAROCR, String), OcrError> {
     let status = inspect_local_ocr(dir);
     let Some(dylib) = status.dylib_path.filter(|_|status.ready) else {
         return Err(provider(format!("本地 OCR 资源缺失或为空，请下载 det.onnx、rec.onnx、dict.txt 和 {LIB} 到 {}", dir.display())))
     };
+    let force_cpu = std::env::var("SCANO_OCR_EP")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("cpu"));
     // Serialize first initialization, allowing a retry after a failed library load.
     static INIT: Mutex<OnceLock<()>>=Mutex::new(OnceLock::new());
     {
@@ -121,7 +159,7 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
         if initialized.get().is_none() {
             let env = ort::init_from(&dylib).map_err(provider)?.build().map_err(provider)?;
             #[cfg(target_os = "linux")]
-            if has_webgpu_provider(dir) {
+            if !force_cpu && has_webgpu_provider(dir) {
                 let webgpu_path = dir.join(WEBGPU_LIB);
                 if let Err(e) = env.register_ep_library("webgpu", &webgpu_path) {
                     eprintln!("[scano-ocr] WebGPU EP plugin registration failed: {e}");
@@ -134,11 +172,26 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let physical = (logical / 2).clamp(2, 6);
 
+    let cpu_cfg = || {
+        oar_ocr::core::config::OrtSessionConfig::new()
+            .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
+            .with_intra_threads(physical)
+            .with_inter_threads(1)
+            .with_parallel_execution(false)
+            .with_memory_pattern(true)
+    };
+
+    if force_cpu {
+        let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
+        eprintln!("[scano-ocr] loaded {} (ep=CPU, threads={physical}, batch=8)", status.model_tag);
+        return Ok((ocr, "CPU".into()));
+    }
+
     // Try GPU acceleration automatically:
     // - Windows: DirectML (resolved via probe)
-    // - Linux: CUDA (if cuDNN + provider present), else WebGPU/Vulkan plugin EP
+    // - Linux: CUDA (if cuDNN + provider present), else WebGPU/Vulkan on discrete GPU
     // Cleanly fall back to tuned CPU execution if the GPU EP fails to initialize.
-    let (mut gpu_cfg, ep_label) = {
+    let (gpu_cfg, ep_label) = {
         #[cfg(target_os = "linux")]
         {
             if has_cuda_provider(dir) {
@@ -157,7 +210,7 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
                     .with_inter_threads(1);
                 cfg.arena_shrinkage = Some(true);
                 (cfg, "CUDA")
-            } else if has_webgpu_provider(dir) {
+            } else if has_webgpu_provider(dir) && preferred_discrete_vulkan_icd().is_some() {
                 let cfg = oar_ocr::core::config::OrtSessionConfig::new()
                     .with_execution_providers(vec![
                         oar_ocr::core::config::OrtExecutionProvider::WebGPU,
@@ -167,13 +220,7 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
                     .with_inter_threads(1);
                 (cfg, "WebGPU")
             } else {
-                let cfg = oar_ocr::core::config::OrtSessionConfig::new()
-                    .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
-                    .with_intra_threads(physical)
-                    .with_inter_threads(1)
-                    .with_parallel_execution(false)
-                    .with_memory_pattern(true);
-                (cfg, "CPU")
+                (cpu_cfg(), "CPU")
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -197,13 +244,8 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
     let uses_gpu = ep_label != "CPU";
     if uses_gpu && let Err(probe_err) = gpu_cfg.verify_execution_providers() {
         eprintln!("[scano-ocr] {ep_label} probe failed ({probe_err}), falling back to CPU");
-        gpu_cfg = oar_ocr::core::config::OrtSessionConfig::new()
-            .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
-            .with_intra_threads(physical)
-            .with_inter_threads(1)
-            .with_parallel_execution(false)
-            .with_memory_pattern(true);
-        return build_with_ort_cfg(dir, gpu_cfg, 8);
+        let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
+        return Ok((ocr, "CPU".into()));
     }
     let batch = if uses_gpu { 16 } else { 8 };
     match build_with_ort_cfg(dir, gpu_cfg, batch) {
@@ -212,20 +254,19 @@ fn load(dir: &Path) -> Result<OAROCR, OcrError> {
                 "[scano-ocr] loaded {} (ep={ep_label}, threads={physical}, batch={batch})",
                 status.model_tag
             );
-            Ok(ocr)
+            Ok((ocr, ep_label.into()))
         }
         Err(gpu_err) if uses_gpu => {
             eprintln!("[scano-ocr] {ep_label} init failed ({gpu_err}), falling back to CPU");
-            let cpu_cfg = oar_ocr::core::config::OrtSessionConfig::new()
-                .with_execution_providers(vec![oar_ocr::core::config::OrtExecutionProvider::CPU])
-                .with_intra_threads(physical)
-                .with_inter_threads(1)
-                .with_parallel_execution(false)
-                .with_memory_pattern(true);
-            build_with_ort_cfg(dir, cpu_cfg, 8)
+            let ocr = build_with_ort_cfg(dir, cpu_cfg(), 8)?;
+            Ok((ocr, "CPU".into()))
         }
         Err(e) => Err(e),
     }
+}
+
+fn load(dir: &Path) -> Result<OAROCR, OcrError> {
+    load_with_ep(dir).map(|(ocr, _)| ocr)
 }
 
 fn has_webgpu_provider(dir: &Path) -> bool {
@@ -342,6 +383,10 @@ impl LocalOarOcrEngine {
         .await
         .map_err(provider)?
     }
+}
+
+pub(crate) fn predict_rgb_inner(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
+    predict_rgb(ocr, rgb)
 }
 
 fn predict_rgb(ocr: &OAROCR, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {

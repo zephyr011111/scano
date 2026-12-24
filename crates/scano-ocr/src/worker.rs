@@ -1,0 +1,320 @@
+use crate::{OcrError, OcrLine, OcrOutput, local};
+use image::RgbImage;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Serialize, Deserialize)]
+struct WorkerReply {
+    ok: bool,
+    lines: Vec<OcrLine>,
+    error: Option<String>,
+    ep: String,
+    elapsed_ms: u64,
+}
+
+fn write_frame(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+fn read_frame(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(Some(buf))
+}
+
+/// Runs the isolated `_ocr_worker` loop over stdin/stdout (logs go to stderr).
+pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut r = io::BufReader::new(stdin.lock());
+    let mut w = io::BufWriter::new(stdout.lock());
+
+    let mut engine: Option<(oar_ocr::oarocr::OAROCR, String)> = None;
+
+    loop {
+        let mut header = [0u8; 12];
+        match r.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        let width = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let height = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        if width == 0 || height == 0 {
+            break;
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .unwrap_or(usize::MAX);
+        if len != expected {
+            let reply = WorkerReply {
+                ok: false,
+                lines: Vec::new(),
+                error: Some("invalid RGB frame size".into()),
+                ep: String::new(),
+                elapsed_ms: 0,
+            };
+            let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+            write_frame(&mut w, &bytes)?;
+            break;
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)?;
+
+        let t0 = Instant::now();
+        if engine.is_none() {
+            match local::load_with_ep(models_dir) {
+                Ok(loaded) => engine = Some(loaded),
+                Err(e) => {
+                    let reply = WorkerReply {
+                        ok: false,
+                        lines: Vec::new(),
+                        error: Some(e.to_string()),
+                        ep: "none".into(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    };
+                    let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                    write_frame(&mut w, &bytes)?;
+                    continue;
+                }
+            }
+        }
+        let (ocr, ep) = engine.as_ref().unwrap();
+        let reply = match RgbImage::from_raw(width, height, buf) {
+            Some(rgb) => match local::predict_rgb_inner(ocr, rgb) {
+                Ok(out) => WorkerReply {
+                    ok: true,
+                    lines: out.lines,
+                    error: None,
+                    ep: ep.clone(),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                },
+                Err(e) => WorkerReply {
+                    ok: false,
+                    lines: Vec::new(),
+                    error: Some(e.to_string()),
+                    ep: ep.clone(),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                },
+            },
+            None => WorkerReply {
+                ok: false,
+                lines: Vec::new(),
+                error: Some("RGB buffer mismatch".into()),
+                ep: ep.clone(),
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            },
+        };
+        let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+        write_frame(&mut w, &bytes)?;
+    }
+    Ok(())
+}
+
+struct ChildProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    force_cpu: bool,
+}
+
+impl ChildProcess {
+    fn shutdown(mut self) {
+        let _ = self.stdin.write_all(&[0u8; 12]);
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct WorkerState {
+    proc: Option<ChildProcess>,
+    generation: u64,
+}
+
+/// Manages an isolated `scano _ocr_worker` child process on Linux so the main
+/// GUI process stays locked to the integrated GPU while OCR uses the discrete
+/// Vulkan GPU (e.g. NVIDIA GTX 1650) and fully releases VRAM on idle exit.
+pub struct WorkerOcrClient {
+    models_dir: PathBuf,
+    idle_timeout: Duration,
+    state: Arc<Mutex<WorkerState>>,
+}
+
+impl WorkerOcrClient {
+    pub fn new(models_dir: PathBuf) -> Self {
+        Self {
+            models_dir,
+            idle_timeout: Duration::from_secs(600),
+            state: Arc::new(Mutex::new(WorkerState {
+                proc: None,
+                generation: 0,
+            })),
+        }
+    }
+
+    pub fn unload(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.generation = s.generation.wrapping_add(1);
+            if let Some(p) = s.proc.take() {
+                p.shutdown();
+            }
+        }
+    }
+
+    fn spawn(models_dir: &Path, force_cpu: bool) -> Result<ChildProcess, OcrError> {
+        let exe = std::env::current_exe().map_err(|e| OcrError::Provider(e.to_string()))?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("_ocr_worker")
+            .arg(models_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            // Strip GUI Vulkan overrides so the worker can see the discrete GPU.
+            .env_remove("VK_DRIVER_FILES")
+            .env_remove("VK_ICD_FILENAMES")
+            .env_remove("VK_ADD_DRIVER_FILES")
+            .env_remove("WGPU_POWER_PREF")
+            .env_remove("WGPU_POWER_PREFERENCE");
+
+        if force_cpu {
+            cmd.env("SCANO_OCR_EP", "cpu");
+        } else if let Some(icd) = local::preferred_discrete_vulkan_icd() {
+            cmd.env("VK_DRIVER_FILES", icd);
+        } else {
+            // No discrete GPU ICD found (only slow integrated GPU): prefer CPU to avoid regression.
+            cmd.env("SCANO_OCR_EP", "cpu");
+        }
+
+        let mut child = cmd.spawn().map_err(|e| OcrError::Provider(e.to_string()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| OcrError::Provider("failed to open worker stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| OcrError::Provider("failed to open worker stdout".into()))?;
+        Ok(ChildProcess {
+            child,
+            stdin,
+            stdout,
+            force_cpu,
+        })
+    }
+
+    fn call_once(proc: &mut ChildProcess, rgb: &RgbImage) -> Result<WorkerReply, OcrError> {
+        let w = rgb.width();
+        let h = rgb.height();
+        let raw = rgb.as_raw();
+        let len = u32::try_from(raw.len())
+            .map_err(|_| OcrError::Provider("image too large for worker".into()))?;
+        let mut header = [0u8; 12];
+        header[0..4].copy_from_slice(&w.to_le_bytes());
+        header[4..8].copy_from_slice(&h.to_le_bytes());
+        header[8..12].copy_from_slice(&len.to_le_bytes());
+        proc.stdin
+            .write_all(&header)
+            .and_then(|()| proc.stdin.write_all(raw))
+            .and_then(|()| proc.stdin.flush())
+            .map_err(|e| OcrError::Provider(e.to_string()))?;
+        let frame = read_frame(&mut proc.stdout)
+            .map_err(|e| OcrError::Provider(e.to_string()))?
+            .ok_or_else(|| OcrError::Provider("OCR worker exited unexpectedly".into()))?;
+        serde_json::from_slice::<WorkerReply>(&frame)
+            .map_err(|e| OcrError::Provider(e.to_string()))
+    }
+
+    pub async fn recognize_rgb(&self, rgb: RgbImage) -> Result<OcrOutput, OcrError> {
+        let state = self.state.clone();
+        let dir = self.models_dir.clone();
+        let timeout = self.idle_timeout;
+        tokio::task::spawn_blocking(move || {
+            let mut guard = state.lock().map_err(|e| OcrError::Provider(e.to_string()))?;
+            if guard.proc.is_none() {
+                guard.proc = Some(Self::spawn(&dir, false)?);
+            }
+            let first_try = {
+                let p = guard.proc.as_mut().unwrap();
+                Self::call_once(p, &rgb)
+            };
+            let reply = match first_try {
+                Ok(r) if r.ok => r,
+                err_or_fail => {
+                    let was_gpu = guard.proc.as_ref().is_some_and(|p| !p.force_cpu);
+                    if let Some(p) = guard.proc.take() {
+                        p.shutdown();
+                    }
+                    if was_gpu {
+                        eprintln!("[scano-ocr] GPU worker failed, retrying once on CPU worker");
+                        let mut cpu_proc = Self::spawn(&dir, true)?;
+                        let retry = Self::call_once(&mut cpu_proc, &rgb)?;
+                        guard.proc = Some(cpu_proc);
+                        retry
+                    } else {
+                        match err_or_fail {
+                            Ok(r) => r,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            };
+            guard.generation = guard.generation.wrapping_add(1);
+            let generation = guard.generation;
+            let weak = Arc::downgrade(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(timeout).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(st) = weak.upgrade() {
+                        if let Ok(mut g) = st.lock() {
+                            if g.generation == generation {
+                                if let Some(p) = g.proc.take() {
+                                    p.shutdown();
+                                }
+                            }
+                        }
+                    }
+                })
+                .await;
+            });
+            if !reply.ok {
+                return Err(OcrError::Provider(
+                    reply.error.unwrap_or_else(|| "OCR worker failed".into()),
+                ));
+            }
+            eprintln!(
+                "[scano-ocr] worker ep={} elapsed={}ms lines={}",
+                reply.ep,
+                reply.elapsed_ms,
+                reply.lines.len()
+            );
+            Ok(OcrOutput {
+                lines: reply.lines,
+                provider_id: "local-oar".into(),
+                ..Default::default()
+            })
+        })
+        .await
+        .map_err(|e| OcrError::Provider(e.to_string()))?
+    }
+}

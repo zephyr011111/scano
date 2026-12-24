@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 pub mod local;
 pub use local::*;
+pub mod worker;
+pub use worker::{WorkerOcrClient, run_ocr_worker};
 mod cloud;
 pub use cloud::*;
 use async_trait::async_trait;

@@ -37,6 +37,9 @@ pub async fn warmup_network() {
     if let Ok(bing) = cached_bing_raw() {
         bing.warmup().await;
     }
+    // On Windows, pre-warming DirectML does not wake an isolated Linux dGPU;
+    // on Linux, keep dGPU asleep until the user actually invokes local OCR.
+    #[cfg(not(target_os = "linux"))]
     if let Ok(cfg) = AppConfig::default_path().and_then(AppConfig::load) {
         let prefer_local = cfg.default_ocr_id == "local-oar"
             || cfg
@@ -132,7 +135,7 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     if prefer_local {
         let src = original.clone();
         let rgb = tokio::task::spawn_blocking(move || rgba_to_rgb(&src)).await?;
-        match local_ocr_engine().recognize_rgb(rgb).await {
+        match recognize_local_rgb(rgb).await {
             Ok(out) => local_out = Some(out),
             Err(e) => eprintln!("OCR local-oar: {e}"),
         }
@@ -170,7 +173,7 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                 if ready {
                     let src_fb = original.clone();
                     let rgb = tokio::task::spawn_blocking(move || rgba_to_rgb(&src_fb)).await?;
-                    local_ocr_engine().recognize_rgb(rgb).await.map_err(|_| cloud_err)?
+                    recognize_local_rgb(rgb).await.map_err(|_| cloud_err)?
                 } else {
                     return Err(cloud_err.into());
                 }
@@ -286,6 +289,25 @@ fn region_translation(mut lines: &[OcrLine], regions: &[scano_ocr::OcrRegionResu
     Some(parts.join("\n"))
 }
 
+#[cfg(target_os = "linux")]
+fn local_ocr_worker() -> Arc<scano_ocr::WorkerOcrClient> {
+    static WORKER: OnceLock<Arc<scano_ocr::WorkerOcrClient>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| Arc::new(scano_ocr::WorkerOcrClient::new(scano_ocr::default_ocr_models_dir())))
+        .clone()
+}
+
+async fn recognize_local_rgb(rgb: RgbImage) -> Result<scano_ocr::OcrOutput, scano_ocr::OcrError> {
+    #[cfg(target_os = "linux")]
+    {
+        local_ocr_worker().recognize_rgb(rgb).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        local_ocr_engine().recognize_rgb(rgb).await
+    }
+}
+
 fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
     static ENGINE: OnceLock<Arc<scano_ocr::LocalOarOcrEngine>> = OnceLock::new();
     ENGINE
@@ -294,6 +316,8 @@ fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
 }
 
 pub fn unload_local_ocr() {
+    #[cfg(target_os = "linux")]
+    local_ocr_worker().unload();
     local_ocr_engine().unload();
 }
 
