@@ -905,7 +905,7 @@ unsafe extern "system" fn wnd_proc(
                             let screen_y = state.origin_y + btn_rc.bottom() + 4;
                             if let Ok(menu) = CreatePopupMenu() {
                                 for (i, (label, active)) in engines.iter().enumerate() {
-                                    let mut wide: Vec<u16> =
+                                    let wide: Vec<u16> =
                                         label.encode_utf16().chain(std::iter::once(0)).collect();
                                     let flags = if *active {
                                         MF_STRING | MF_CHECKED
@@ -1005,12 +1005,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if matches!(state.stage, Stage::Ready { .. })
-                && let Some(hk) = state.pin_hotkey
-                && hk.matches(wparam.0 as u16)
-            {
-                let _ = state.event_tx.send(OverlayEvent::Action(OverlayAction::Pin));
-                return LRESULT(0);
+            if matches!(state.stage, Stage::Ready { .. }) {
+                if let Some(hk) = state.pin_hotkey {
+                    if hk.matches(wparam.0 as u16) {
+                        let _ = state.event_tx.send(OverlayEvent::Action(OverlayAction::Pin));
+                        return LRESULT(0);
+                    }
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
