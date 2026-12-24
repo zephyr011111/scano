@@ -24,19 +24,7 @@ const PAGES: [&str; 7] = [
     "翻译历史",
     "关于",
 ];
-const PAGE_SUBTITLES: [&str; 7] = [
-    "基础行为、贴图外观、网络代理与配置备份",
-    #[cfg(windows)]
-    "点击按键框录制快捷键，按 Esc 取消，按 Backspace 清除",
-    #[cfg(not(windows))]
-    "配置贴图快捷键与桌面系统全局快捷键命令",
-    "管理已启用的翻译服务、默认源与失败回落顺序",
-    "管理截图文字识别 (OCR) 引擎与失败回落顺序",
-    "管理本地文字识别、本地大模型与离线词典",
-    "搜索与清理主窗口翻译记录",
-    "应用版本与本地运行目录",
-];
-const TRANS: [T; 17] = [
+const TRANS: [T; 16] = [
     T::VolcengineFree,
     T::BingFree,
     T::GoogleFree,
@@ -44,7 +32,6 @@ const TRANS: [T; 17] = [
     T::BilibiliFree,
     T::MicrosoftFree,
     T::YoudaoFree,
-    T::IcibaFree,
     T::YandexFree,
     T::OpenAiCompat,
     T::DeepL,
@@ -55,7 +42,7 @@ const TRANS: [T; 17] = [
     T::LocalLlama,
     T::LocalNmt,
 ];
-const BUILTIN_FREE_TRANSLATORS: [(&str, T); 9] = [
+const BUILTIN_FREE_TRANSLATORS: [(&str, T); 8] = [
     ("youdao", T::YoudaoFree),
     ("volcengine", T::VolcengineFree),
     ("bing", T::BingFree),
@@ -63,7 +50,6 @@ const BUILTIN_FREE_TRANSLATORS: [(&str, T); 9] = [
     ("youdao_web", T::YoudaoWebFree),
     ("bilibili", T::BilibiliFree),
     ("microsoft", T::MicrosoftFree),
-    ("iciba", T::IcibaFree),
     ("yandex", T::YandexFree),
 ];
 const TRADITIONAL: [T; 5] = [T::DeepL, T::YoudaoCloud, T::Baidu, T::Tencent, T::Aliyun];
@@ -88,7 +74,7 @@ pub enum Event {
     PinCornerStep(i8),
     PinSaveDirInput(String),
     SavePinSaveDir,
-    ToggleSystemProxy(bool),
+    SetProxyMode(ProxyMode),
     CustomProxyInput(String),
     SaveCustomProxy,
     DragWindow,
@@ -641,13 +627,14 @@ impl SettingsState {
                     format!("贴图保存位置已设为 {trimmed}")
                 };
             }
-            ToggleSystemProxy(on) => {
-                c.general.use_system_proxy = on;
+            SetProxyMode(mode) => {
+                c.general.proxy_mode = mode;
+                c.general.use_system_proxy = mode == ProxyMode::System;
                 save = true;
-                self.status = if on {
-                    "已启用跟随系统代理".into()
-                } else {
-                    "已关闭系统代理（直连网络）".into()
+                self.status = match mode {
+                    ProxyMode::System => "已切换为系统代理".into(),
+                    ProxyMode::Direct => "已切换为直连".into(),
+                    ProxyMode::Custom => "已切换为自定义代理".into(),
                 };
             }
             CustomProxyInput(s) => self.custom_proxy_input = s,
@@ -1144,21 +1131,17 @@ impl SettingsState {
             0 => {
                 let behavior_card = card_wrap(
                     column![
-                        section_title("基础与阅读"),
+                        section_title("基础"),
                         checkbox(self.auto)
                             .label("开机自动启动")
                             .style(theme::checkbox)
                             .on_toggle(Auto),
                         h_divider(),
                         row![
-                            column![
-                                text("正文字号").size(14).color(theme::TEXT_PRIMARY),
-                                text("主翻译窗口与截图识字的阅读字号")
-                                    .size(12)
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(2)
-                            .width(Fill),
+                            text("正文字号")
+                                .size(14)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
                             [
                                 ("小", 15u8),
                                 ("标准", 18u8),
@@ -1184,14 +1167,10 @@ impl SettingsState {
                         .align_y(Center),
                         h_divider(),
                         row![
-                            column![
-                                text("历史记录上限").size(14).color(theme::TEXT_PRIMARY),
-                                text("主翻译窗口保留的最大历史条数")
-                                    .size(12)
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(2)
-                            .width(Fill),
+                            text("历史记录上限")
+                                .size(14)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
                             text_input("200", &self.limit)
                                 .style(theme::input)
                                 .padding(Padding::from([6, 10]))
@@ -1249,16 +1228,12 @@ impl SettingsState {
 
                 let pin_card = card_wrap(
                     column![
-                        section_title("贴图外观"),
+                        section_title("贴图"),
                         row![
-                            column![
-                                text("焦点阴影颜色").size(14).color(theme::TEXT_PRIMARY),
-                                text("获得焦点时的阴影色，失去焦点自动显示灰色")
-                                    .size(12)
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(2)
-                            .width(Fill),
+                            text("阴影颜色")
+                                .size(14)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
                             swatches,
                             text_input("#1D4ED8", &self.pin_shadow_input)
                                 .style(theme::input)
@@ -1274,14 +1249,10 @@ impl SettingsState {
                         .align_y(Center),
                         h_divider(),
                         row![
-                            column![
-                                text("贴图圆角").size(14).color(theme::TEXT_PRIMARY),
-                                text("范围 0–24 px，同步作用于贴图画面与阴影")
-                                    .size(12)
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(2)
-                            .width(Fill),
+                            text("圆角")
+                                .size(14)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
                             button(text("-").size(14))
                                 .padding(Padding::from([4, 10]))
                                 .style(theme::btn_secondary)
@@ -1305,22 +1276,15 @@ impl SettingsState {
                         .align_y(Center),
                         h_divider(),
                         row![
-                            column![
-                                text("贴图保存位置").size(14).color(theme::TEXT_PRIMARY),
-                                text("留空则保存到系统图片目录")
-                                    .size(12)
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(2)
-                            .width(Fill),
-                            text_input(
-                                &crate::pin::default_save_dir().display().to_string(),
-                                &self.pin_save_dir_input,
-                            )
-                            .style(theme::input)
-                            .padding(Padding::from([6, 10]))
-                            .on_input(PinSaveDirInput)
-                            .width(210),
+                            text("保存位置")
+                                .size(14)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
+                            text_input("默认图片目录", &self.pin_save_dir_input)
+                                .style(theme::input)
+                                .padding(Padding::from([6, 10]))
+                                .on_input(PinSaveDirInput)
+                                .width(210),
                             button(text("打开").size(12.5))
                                 .padding(Padding::from([6, 10]))
                                 .style(theme::btn_ghost)
@@ -1341,28 +1305,50 @@ impl SettingsState {
                     .into(),
                 );
 
-                let network_card = card_wrap(
-                    column![
-                        section_title("网络代理"),
-                        checkbox(c.general.use_system_proxy)
-                            .label("跟随系统代理（访问 Google 等海外源时建议开启）")
-                            .style(theme::checkbox)
-                            .on_toggle(ToggleSystemProxy),
-                        h_divider(),
-                        row![
-                            column![
-                                text("自定义代理").size(14).color(theme::TEXT_PRIMARY),
-                                text("留空则按系统代理开关；支持 http:// 与 socks5://")
-                                    .size(12)
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(2)
+                let proxy_modes = [
+                    ("系统代理", ProxyMode::System),
+                    ("直连", ProxyMode::Direct),
+                    ("自定义", ProxyMode::Custom),
+                ]
+                .into_iter()
+                .fold(row![].spacing(6), |r, (lbl, mode)| {
+                    let active = c.general.proxy_mode == mode;
+                    r.push(
+                        button(text(lbl).size(12.5))
+                            .padding(Padding::from([6, 12]))
+                            .style(if active {
+                                theme::btn_primary
+                            } else {
+                                theme::btn_secondary
+                            })
+                            .on_press(SetProxyMode(mode)),
+                    )
+                });
+                let mut net_col = column![
+                    section_title("代理"),
+                    row![
+                        text("代理模式")
+                            .size(14)
+                            .color(theme::TEXT_PRIMARY)
                             .width(Fill),
+                        proxy_modes,
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                ]
+                .spacing(12);
+                if c.general.proxy_mode == ProxyMode::Custom {
+                    net_col = net_col.push(h_divider()).push(
+                        row![
+                            text("代理地址")
+                                .size(14)
+                                .color(theme::TEXT_PRIMARY)
+                                .width(Fill),
                             text_input("http://127.0.0.1:7890", &self.custom_proxy_input)
                                 .style(theme::input)
                                 .padding(Padding::from([6, 10]))
                                 .on_input(CustomProxyInput)
-                                .width(200),
+                                .width(220),
                             button(text("应用").size(12.5))
                                 .padding(Padding::from([6, 12]))
                                 .style(theme::btn_secondary)
@@ -1370,46 +1356,20 @@ impl SettingsState {
                         ]
                         .spacing(8)
                         .align_y(Center),
-                    ]
-                    .spacing(12)
-                    .into(),
-                );
+                    );
+                }
+                let network_card = card_wrap(net_col.into());
 
                 let config_dir: PathBuf = path.parent().unwrap_or(&path).into();
                 let backup_card = card_wrap(
                     column![
-                        section_title("配置与备份"),
-                        container(
-                            row![
-                                column![
-                                    text("当前配置文件").size(12).color(theme::TEXT_MUTED),
-                                    text(path.display().to_string())
-                                        .size(13)
-                                        .font(Font::MONOSPACE)
-                                        .color(theme::TEXT_SECONDARY),
-                                ]
-                                .spacing(2)
-                                .width(Fill),
-                                button(text("打开目录").size(12.5))
-                                    .padding(Padding::from([6, 12]))
-                                    .style(theme::btn_secondary)
-                                    .on_press(Open(config_dir)),
-                            ]
-                            .spacing(8)
-                            .align_y(Center),
-                        )
-                        .width(Fill)
-                        .padding(12)
-                        .style(theme::card_muted),
-                        text(format!("备份路径：{}", backup().display()))
-                            .size(12.5)
-                            .color(theme::TEXT_MUTED),
+                        section_title("备份"),
                         row![
-                            button(text("导出配置（脱敏）").size(12.5))
+                            button(text("导出配置").size(12.5))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_primary)
                                 .on_press(Export(true)),
-                            button(text("导出（含明文 Key）").size(12.5))
+                            button(text("导出（含密钥）").size(12.5))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_secondary)
                                 .on_press(Export(false)),
@@ -1417,6 +1377,10 @@ impl SettingsState {
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::btn_secondary)
                                 .on_press(Import),
+                            button(text("打开配置目录").size(12.5))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::btn_ghost)
+                                .on_press(Open(config_dir)),
                         ]
                         .spacing(8)
                         .wrap(),
@@ -1437,16 +1401,13 @@ impl SettingsState {
             1 => {
                 let mut rows = column![
                     row![
-                        section_title("快捷键设置").width(Fill),
+                        section_title("快捷键").width(Fill),
                         button(text("恢复默认").size(12.5))
                             .padding(Padding::from([5, 12]))
                             .style(theme::btn_secondary)
                             .on_press(ResetHotkeys),
                     ]
                     .align_y(Center),
-                    text("翻译后贴图支持单键或组合键；全局快捷键需搭配 Ctrl / Alt / Shift / Win 或 F1–F12")
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
                 ]
                 .spacing(12);
 
@@ -1723,13 +1684,7 @@ impl SettingsState {
 
                 body = body.push(card_wrap(list_col.into()));
                 if !ocr {
-                    let mut disabled = column![
-                        section_title("未启用的内置源"),
-                        text("以下内置服务无需配置 API Key，可随时一键启用")
-                            .size(12)
-                            .color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(8);
+                    let mut disabled = column![section_title("未启用的内置源")].spacing(8);
                     let mut any_disabled = false;
                     for (id, kind) in BUILTIN_FREE_TRANSLATORS {
                         if c.translate_profiles.iter().any(|p| p.provider == kind) {
@@ -2249,26 +2204,10 @@ impl SettingsState {
                         ]
                         .spacing(10)
                         .align_y(Center),
-                        text("纯 Rust + iced 0.14 · 跨平台原位截图翻译与浮窗划词工具")
+                        text("跨平台原位截图翻译与浮窗查词工具")
                             .size(14)
                             .color(theme::TEXT_SECONDARY),
                         h_divider(),
-                        container(
-                            column![
-                                text(format!("配置文件：{}", path.display()))
-                                    .size(13)
-                                    .font(Font::MONOSPACE)
-                                    .color(theme::TEXT_SECONDARY),
-                                text(format!("数据目录：{}", data_dir.display()))
-                                    .size(13)
-                                    .font(Font::MONOSPACE)
-                                    .color(theme::TEXT_SECONDARY),
-                            ]
-                            .spacing(6),
-                        )
-                        .width(Fill)
-                        .padding(12)
-                        .style(theme::card_muted),
                         row![
                             button(text("打开数据目录").size(13))
                                 .padding(Padding::from([7, 14]))
@@ -2303,16 +2242,10 @@ impl SettingsState {
         })
         .align_y(Center);
 
-        let header = column![
-            text(PAGES[self.page])
-                .size(theme::PAGE_TITLE_SIZE)
-                .font(theme::ui_semibold())
-                .color(theme::INK),
-            text(PAGE_SUBTITLES[self.page])
-                .size(13)
-                .color(theme::SECONDARY),
-        ]
-        .spacing(4);
+        let header = text(PAGES[self.page])
+            .size(theme::PAGE_TITLE_SIZE)
+            .font(theme::ui_semibold())
+            .color(theme::INK);
 
         let mut main_col = column![
             header,
@@ -2462,6 +2395,7 @@ mod tests {
             app.windows.values_mut().next().unwrap() else { panic!() };
         let path =
             std::env::temp_dir().join(format!("scano-settings-{}.toml",std::process::id()));
+        let base = app.cfg.translate_profiles.len();
         let mut keys = Keys::default();
         let mut send =
             |e|
@@ -2484,18 +2418,18 @@ mod tests {
             }
             send(Save)
         }
-        send(Action(6, Op::Up));
-        send(Action(5, Op::Default));
-        send(Action(5, Op::Popup));
-        send(Action(5, Op::Edit));
+        send(Action(base + 1, Op::Up));
+        send(Action(base, Op::Default));
+        send(Action(base, Op::Popup));
+        send(Action(base, Op::Edit));
         send(Input(Field::Name, "renamed".into()));
         send(Save);
-        send(Action(5, Op::Down));
-        send(Action(5, Op::Delete));
+        send(Action(base, Op::Down));
+        send(Action(base, Op::Delete));
         assert_eq!(app.cfg.screenshot_default_id,"renamed");
         assert_eq!(app.cfg.popup_enabled_ids.last().unwrap(),"renamed");
-        assert_eq!(app.cfg.translate_profiles.len(),6);
-        assert_eq!(split_prompt(&app.cfg.translate_profiles[5]).1,"custom");
+        assert_eq!(app.cfg.translate_profiles.len(), base + 1);
+        assert_eq!(split_prompt(&app.cfg.translate_profiles[base]).1,"custom");
         assert_eq!(keys.0["translate/renamed"],"private-two");
         assert_eq!(keys.0["translate/one"],"private-one");
         assert!(!fs::read_to_string(&path).unwrap().contains("private-"));
@@ -2650,7 +2584,6 @@ mod tests {
         for kind in [
             T::BilibiliFree,
             T::MicrosoftFree,
-            T::IcibaFree,
             T::YandexFree,
         ] {
             let profile = TranslateProfile::new("test-free", kind);

@@ -602,9 +602,14 @@ fn boot(
                     }
                     AppConfig::default()
                 });
-    // Remove retired TransmartFree profiles from existing user configs.
-    cfg.translate_profiles
-        .retain(|p| p.provider != scano_core::config::TranslateProviderKind::TransmartFree);
+    // Remove retired TransmartFree / IcibaFree profiles from existing user configs.
+    cfg.translate_profiles.retain(|p| {
+        !matches!(
+            p.provider,
+            scano_core::config::TranslateProviderKind::TransmartFree
+                | scano_core::config::TranslateProviderKind::IcibaFree
+        )
+    });
     cfg.popup_enabled_ids
         .retain(|id| cfg.translate_profiles.iter().any(|p| &p.id == id));
     if !cfg
@@ -629,7 +634,7 @@ fn boot(
             *id = "volcengine".into();
         }
     }
-    scano_core::config::set_runtime_proxy(cfg.general.use_system_proxy, &cfg.general.custom_proxy);
+    scano_core::config::set_runtime_proxy(cfg.general.proxy_mode, &cfg.general.custom_proxy);
     std::thread::spawn(pipeline::warmup);
     let commands =
         iced::futures::stream::unfold(rx,
@@ -1004,14 +1009,14 @@ impl App {
                 }
                 if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
                     let was_rec = s.is_recording_hotkey();
-                    let prev_sys_proxy = self.cfg.general.use_system_proxy;
+                    let prev_proxy_mode = self.cfg.general.proxy_mode;
                     let prev_custom_proxy = self.cfg.general.custom_proxy.clone();
                     let task = s.update(event,&mut self.cfg,AppConfig::default_path());
-                    if self.cfg.general.use_system_proxy != prev_sys_proxy
+                    if self.cfg.general.proxy_mode != prev_proxy_mode
                         || self.cfg.general.custom_proxy != prev_custom_proxy
                     {
                         scano_core::config::set_runtime_proxy(
-                            self.cfg.general.use_system_proxy,
+                            self.cfg.general.proxy_mode,
                             &self.cfg.general.custom_proxy,
                         );
                         pipeline::reset_http_clients();

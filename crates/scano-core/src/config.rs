@@ -6,16 +6,24 @@ use std::{
     sync::{OnceLock, RwLock},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProxyMode {
+    #[default]
+    System,
+    Direct,
+    Custom,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeProxyConfig {
-    pub use_system_proxy: bool,
+    pub mode: ProxyMode,
     pub custom_proxy: String,
 }
 
 impl Default for RuntimeProxyConfig {
     fn default() -> Self {
         Self {
-            use_system_proxy: true,
+            mode: ProxyMode::System,
             custom_proxy: String::new(),
         }
     }
@@ -23,10 +31,10 @@ impl Default for RuntimeProxyConfig {
 
 static RUNTIME_PROXY: OnceLock<RwLock<RuntimeProxyConfig>> = OnceLock::new();
 
-pub fn set_runtime_proxy(use_system_proxy: bool, custom_proxy: &str) {
+pub fn set_runtime_proxy(mode: ProxyMode, custom_proxy: &str) {
     let lock = RUNTIME_PROXY.get_or_init(|| RwLock::new(RuntimeProxyConfig::default()));
     if let Ok(mut guard) = lock.write() {
-        guard.use_system_proxy = use_system_proxy;
+        guard.mode = mode;
         guard.custom_proxy = custom_proxy.trim().to_string();
     }
 }
@@ -119,6 +127,7 @@ pub struct GeneralConfig {
     pub pin_shadow_color: String,
     pub pin_corner_radius: u8,
     pub pin_save_dir: String,
+    pub proxy_mode: ProxyMode,
     pub use_system_proxy: bool,
     pub custom_proxy: String,
     pub popup_size: Option<[f32; 2]>,
@@ -136,6 +145,7 @@ impl Default for GeneralConfig {
             pin_shadow_color: "#1D4ED8".into(),
             pin_corner_radius: 8,
             pin_save_dir: String::new(),
+            proxy_mode: ProxyMode::System,
             use_system_proxy: true,
             custom_proxy: String::new(),
             popup_size: None,
@@ -200,11 +210,10 @@ impl Default for AppConfig {
                 Profile::new("youdao", TranslateProviderKind::YoudaoFree),
                 Profile::new("volcengine", TranslateProviderKind::VolcengineFree),
                 Profile::new("bing", TranslateProviderKind::BingFree),
-                Profile::new("google", TranslateProviderKind::GoogleFree),
                 Profile::new("youdao_web", TranslateProviderKind::YoudaoWebFree),
             ],
             screenshot_default_id: "youdao".into(),
-            popup_enabled_ids: vec!["volcengine".into(), "bing".into(), "google".into()],
+            popup_enabled_ids: vec!["volcengine".into(), "bing".into()],
         }
     }
 }
