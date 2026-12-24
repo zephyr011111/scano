@@ -280,6 +280,28 @@ fn two_column_layout_does_not_merge_across_gutter() {
 }
 
 #[test]
+fn hanging_bullet_included_in_first_line_box_merges_with_body() {
+    let mut img = RgbaImage::from_pixel(520, 140, Rgba([255; 4]));
+    // Draw a bullet dot inside the left side of line 1's bbox (x=12..18, y=16..22).
+    for y in 16..22 {
+        for x in 12..18 {
+            img[(x, y)] = Rgba([20, 20, 20, 255]);
+        }
+    }
+    // Line 1 bbox starts at x=10 (swallowing the bullet), body lines start at x=30.
+    let lines = vec![
+        line(10., 10., 460., "Defend Against Bacteria: Maintain proper intimate"),
+        line(30., 35., 440., "hygiene with our targeted cream. It acts as a barrier"),
+        line(30., 60., 280., "preventing skin infection recurrence"),
+    ];
+    let blocks = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].source_lines.len(), 3);
+    assert_eq!(blocks[0].style.align, TextAlign::Left);
+    assert!(blocks[0].style.keep_top);
+}
+
+#[test]
 fn region_pitch_ignores_fragments_and_large_gaps() {
     let img = white();
     let lines = vec![line(10., 98., 100., "far"), line(10., 32., 100., "second"),

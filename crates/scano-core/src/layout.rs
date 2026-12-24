@@ -365,7 +365,11 @@ fn candidate(group: &[LogicalLine], next: &LogicalLine, col: &ColumnModel, img: 
     }
     let dx = a.x - b.x;
     let dr = a.right() - b.right();
-    let indent = group.len() == 1 && dx > 0.45 * h && dx <= 2.8 * h;
+    let first_line_indent = group.len() == 1 && dx > 0.45 * h && dx <= 2.8 * h;
+    // OCR often includes a left bullet dot ("•") inside the first line's box,
+    // shifting line 1 left relative to body lines 2..N (hanging indent).
+    let hanging_bullet_indent = group.len() == 1 && (-dx) > 0.45 * h && (-dx) <= 2.2 * h;
+    let indent = first_line_indent || hanging_bullet_indent;
     if group.len() == 1 && !indent && a.w < 0.72 * b.w {
         return None;
     }
@@ -468,6 +472,7 @@ fn detect_alignment(lines: &[OcrLine], line_h: f32) -> TextAlign {
     let first_indent = lines[0].bbox.x - tail_min_x;
     if left_span <= 0.65 * line_h
         || ((1.2 * line_h..=2.8 * line_h).contains(&first_indent) && tail_left_span <= 0.65 * line_h)
+        || ((-2.2 * line_h..=-0.45 * line_h).contains(&first_indent) && tail_left_span <= 0.65 * line_h)
     {
         return TextAlign::Left;
     }
@@ -638,7 +643,7 @@ fn hanging_indent(p: &ParagraphBlock) -> Option<f32> {
     let (first, rest) = p.source_lines.split_first()?;
     let x = rest.iter().map(|l| l.bbox.x).reduce(f32::min)?;
     let indent = (x - first.bbox.x) / first.bbox.h;
-    ((0.45..=1.8).contains(&indent) && x < first.bbox.right()).then_some(x)
+    ((0.45..=2.2).contains(&indent) && x < first.bbox.right()).then_some(x)
 }
 
 // Reserve the same gutter during inpainting, wrapping and hit testing.
