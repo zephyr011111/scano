@@ -246,7 +246,9 @@ fn wide_pitch_follows_source_then_tightens_before_shrinking() {
     assert_eq!(ps.len(), 1);
     let mut fonts = FontSystem::new();
     let mut cache = SwashCache::new();
-    for (text, height) in [("A\nB", 32.), ("A\nB\nC", 28.), ("A\nB\nC\nD", 21.)] {
+    // 2 lines relax gently into available box height (84 / 2 = 42 <= 32 * 1.35);
+    // 3 lines tighten to 28; 4 lines tighten to 21 without shrinking font size.
+    for (text, height) in [("A\nB", 42.), ("A\nB\nC", 28.), ("A\nB\nC\nD", 21.)] {
         ps[0].translated_text = text.into();
         layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
         let p = &ps[0];
@@ -256,6 +258,16 @@ fn wide_pitch_follows_source_then_tightens_before_shrinking() {
         assert!(!p.style.is_truncated);
         assert_eq!(p.glyph_hitboxes[1].rect.y - p.glyph_hitboxes[0].rect.y, height);
     }
+
+    // Single-box integrated region (e.g. Youdao) with `line_height` hint recovers pitch.
+    let single = vec![OcrLine {
+        bbox: RectF { x: 10., y: 10., w: 280., h: 100. },
+        text: "multi line paragraph".into(),
+        confidence: 1.,
+    }];
+    let p = paragraph_from_region_with_line_height(single, Some(20.), &img).unwrap();
+    assert_eq!(p.style.source_line_pitch, 20.);
+    assert!((p.style.orig_font_size - 13.6).abs() < 0.01);
 }
 
 #[test]
@@ -354,15 +366,16 @@ fn fractional_baselines_round_without_drift_and_clip_at_bottom() {
     ps[0].translated_text = "A\nA\nA".into();
     let out = layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
     let p = &ps[0];
-    assert_eq!(p.style.line_height, 24.5);
+    let expected_lh = p.source_bbox.h / 3.0;
+    assert!((p.style.line_height - expected_lh).abs() < 0.01);
     let tops: Vec<_> = p.glyph_hitboxes.iter().map(|hit| {
         let r = hit.rect;
         (r.y.ceil() as u32..r.bottom().ceil() as u32)
             .find(|&y| (10..240).any(|x| out[(x, y)] != img[(x, y)])).unwrap()
     }).collect();
     assert_eq!(tops.len(), 3);
-    assert!((24..=25).contains(&(tops[1] - tops[0])));
-    assert_eq!(tops[2] - tops[0], 49);
+    assert!((31..=32).contains(&(tops[1] - tops[0])));
+    assert!((62..=63).contains(&(tops[2] - tops[0])));
 
     ps[0].translated_text = "g\n".repeat(20);
     let out = layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);

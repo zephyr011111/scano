@@ -195,7 +195,15 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
     }).collect()
 }
 
-pub fn paragraph_from_region(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Option<ParagraphBlock> {
+pub fn paragraph_from_region(lines: Vec<OcrLine>, img: &RgbaImage) -> Option<ParagraphBlock> {
+    paragraph_from_region_with_line_height(lines, None, img)
+}
+
+pub fn paragraph_from_region_with_line_height(
+    mut lines: Vec<OcrLine>,
+    line_height: Option<f32>,
+    img: &RgbaImage,
+) -> Option<ParagraphBlock> {
     lines.retain_mut(|line| {
         let r = &mut line.bbox;
         if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
@@ -211,7 +219,7 @@ pub fn paragraph_from_region(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Option
         return None;
     }
     lines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
-    Some(make_paragraph(0, lines, img))
+    Some(make_paragraph_with_hint(0, lines, line_height, img))
 }
 
 fn median_value(mut values: Vec<f32>) -> f32 {
@@ -223,6 +231,15 @@ fn median_value(mut values: Vec<f32>) -> f32 {
 
 // Both entry points supply nonempty lines in reading order.
 fn make_paragraph(id: u32, lines: Vec<OcrLine>, img: &RgbaImage) -> ParagraphBlock {
+    make_paragraph_with_hint(id, lines, None, img)
+}
+
+fn make_paragraph_with_hint(
+    id: u32,
+    lines: Vec<OcrLine>,
+    line_height_hint: Option<f32>,
+    img: &RgbaImage,
+) -> ParagraphBlock {
     let bbox = lines
         .iter()
         .map(|l| l.bbox)
@@ -236,11 +253,22 @@ fn make_paragraph(id: u32, lines: Vec<OcrLine>, img: &RgbaImage) -> ParagraphBlo
                 h: a.bottom().max(b.bottom()) - y,
             }
         }).unwrap();
-    let median_h = median_value(lines.iter().map(|l| l.bbox.h).collect());
-    let source_line_pitch = median_value(lines.windows(2)
+    let mut median_h = median_value(lines.iter().map(|l| l.bbox.h).collect());
+    let mut source_line_pitch = median_value(lines.windows(2)
         .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
         .filter(|&d| d > 0.45 * median_h && d <= 2.5 * median_h)
         .collect());
+    // Integrated OCR+translation APIs (e.g. Youdao) often return a single paragraph box
+    // with `lines` empty plus a `lineheight` hint. Recover real line height & pitch from it.
+    if source_line_pitch <= 0.
+        && lines.len() == 1
+        && let Some(lh) = line_height_hint.filter(|v| v.is_finite() && *v > 4.0)
+        && bbox.h > lh * 1.55
+    {
+        median_h = lh;
+        let est_rows = (bbox.h / lh).round().max(2.0);
+        source_line_pitch = (bbox.h / est_rows).clamp(lh, lh * 1.85);
+    }
     let first = &lines[0];
     let keep_top = LIST.is_match(&first.text)
         || first.bbox.x - bbox.x > 0.45 * median_h

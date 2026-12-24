@@ -282,7 +282,7 @@ impl Geometry {
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    Blur, Resize(Size), Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
+    Blur, Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
     CaptureTranslate, CaptureOcr, OpenSettings,
     DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
     Edit(text_editor::Action), FocusInput, Prefill(String), SelectSourceLang(SourceLang), SelectTarget(TargetLang), Swap,
@@ -1930,7 +1930,7 @@ mod tests {
         pane.sheet = Some(Sheet::new(Box::new(Document::new(session,vec![None,None]))));
         let mut app = App {
             windows: [(id, WindowKind::Pane(pane))].into(),
-            geometry: Geometry::default(), clipboard: None, capturing: false,
+            geometry: Geometry::default(), settings_size: None, ocr_size: None, clipboard: None, capturing: false,
             cfg: Arc::new(AppConfig { popup_enabled_ids: vec![], ..Default::default() }),
             #[cfg(windows)]
             _tray: None,

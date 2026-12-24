@@ -10,11 +10,11 @@ static MASK_ALPHA: LazyLock<[u8; 256]> = LazyLock::new(|| {
 fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,f32) {
     let ratio = (size/p.style.orig_font_size-0.62)/0.13;
     let pitch = p.style.source_line_pitch;
-    let follow_pitch = p.source_lines.len() > 1 && pitch > 0.;
+    let follow_pitch = pitch > 0. && (p.source_lines.len() > 1 || p.source_bbox.h > pitch * 1.45);
     let mut height = if follow_pitch {
-        pitch.clamp(size * 1.18, size * 1.85)
+        pitch.clamp(size * 1.32, size * 1.85)
     } else {
-        size * (1.1 + 0.1 * ratio.clamp(0., 1.))
+        size * (1.22 + 0.12 * ratio.clamp(0., 1.))
     };
     let mut buf = Buffer::new(fonts,Metrics::new(size,height));
     buf.set_size(fonts,Some(p.render_bbox.w),None);
@@ -23,11 +23,20 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
     buf.shape_until_scroll(fonts,false);
     if follow_pitch {
         // At a fixed width and font size, line spacing does not affect wrapping.
-        // Solve directly for the largest spacing that fits all runs.
+        // Tighten before shrinking when overflowing, and gently relax when fewer
+        // translated lines leave vertical room inside the source paragraph box.
         let rows = buf.layout_runs().count().max(1);
         let available = p.source_bbox.h / rows as f32;
-        if available < height {
-            height = available.max(size * 1.10);
+        let next_height = if available < height {
+            available.max(size * 1.10)
+        } else if rows >= 2 && available > height * 1.05 {
+            let relax_cap = (pitch * 1.35).max(size * 1.65);
+            available.min(relax_cap)
+        } else {
+            height
+        };
+        if (next_height - height).abs() > 0.05 {
+            height = next_height;
             buf.set_metrics(fonts, Metrics::new(size, height));
             buf.shape_until_scroll(fonts, false);
         }
@@ -40,7 +49,9 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
 }
 
 fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> Buffer {
-    let mut high = if p.source_lines.len() <= 1 {
+    let is_multiline = p.source_lines.len() > 1
+        || (p.style.source_line_pitch > 0. && p.source_bbox.h > p.style.source_line_pitch * 1.45);
+    let mut high = if !is_multiline {
         (p.source_bbox.h / 1.15)
             .min(p.style.orig_font_size * 1.45)
             .max(p.style.orig_font_size)

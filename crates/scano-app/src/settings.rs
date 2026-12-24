@@ -49,12 +49,16 @@ const TRANS: [T; 17] = [
     T::LocalLlama,
     T::LocalNmt,
 ];
-const BUILTIN_FREE_TRANSLATORS: [(&str, T); 5] = [
+const BUILTIN_FREE_TRANSLATORS: [(&str, T); 9] = [
     ("youdao", T::YoudaoFree),
     ("volcengine", T::VolcengineFree),
     ("bing", T::BingFree),
     ("google", T::GoogleFree),
     ("youdao_web", T::YoudaoWebFree),
+    ("bilibili", T::BilibiliFree),
+    ("microsoft", T::MicrosoftFree),
+    ("iciba", T::IcibaFree),
+    ("yandex", T::YandexFree),
 ];
 const TRADITIONAL: [T; 5] = [T::DeepL, T::YoudaoCloud, T::Baidu, T::Tencent, T::Aliyun];
 const LLM: [T; 2] = [T::OpenAiCompat, T::LocalLlama];
@@ -2190,7 +2194,7 @@ mod tests {
         let _ = s.update(ClearHotkey(3), &mut cfg, Ok(path.clone()));
         assert!(cfg.hotkeys.pin_overlay.is_empty());
         let _ = s.update(ResetHotkeys, &mut cfg, Ok(path.clone()));
-        assert_eq!(cfg.hotkeys.pin_overlay, "T");
+        assert_eq!(cfg.hotkeys.pin_overlay, "Ctrl+W");
         fs::remove_file(path).unwrap();
     }
 
@@ -2228,6 +2232,8 @@ mod tests {
             App {
                 windows: HashMap::new(),
                 geometry: Default::default(),
+                settings_size: None,
+                ocr_size: None,
                 clipboard: None,
                 cfg: Arc::default(),
                 capturing: false,
@@ -2384,6 +2390,11 @@ mod tests {
 
         let _ = s.apply(Page(2), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         for (id, kind) in BUILTIN_FREE_TRANSLATORS {
+            if !cfg.translate_profiles.iter().any(|p| p.provider == kind) {
+                let _ = s
+                    .apply(AddQuickFree(id, kind), &mut cfg, Ok(path.clone()), &mut keys)
+                    .unwrap();
+            }
             let i = cfg.translate_profiles.iter().position(|p| p.provider == kind).unwrap();
             let _ = s.apply(Action(i, Op::Edit), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
             assert!(!s.form.is_llm);

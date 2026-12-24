@@ -192,7 +192,11 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned);
                 if region_tr.is_some() {
-                    if let Some(mut p) = paragraph_from_region(region.lines.clone(), &original) {
+                    if let Some(mut p) = scano_core::layout::paragraph_from_region_with_line_height(
+                        region.lines.clone(),
+                        region.line_height,
+                        &original,
+                    ) {
                         p.id = paragraphs.len() as u32;
                         paragraphs.push(p);
                         integrated.push(region_tr);

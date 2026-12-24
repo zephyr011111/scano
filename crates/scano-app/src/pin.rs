@@ -7,9 +7,9 @@ use crate::{
     theme,
 };
 use iced::{
-    Background, Border, Center, Color, Element, Fill, Padding, Point, Shadow, Size, Task, Vector,
-    mouse,
-    widget::{button, column, container, mouse_area, row, text, tooltip},
+    Background, Border, Center, Color, Element, Fill, Length, Padding, Point, Shadow, Size, Task,
+    Vector, mouse,
+    widget::{button, column, container, mouse_area, row, stack, text, tooltip},
     window,
 };
 use image::RgbaImage;
@@ -24,7 +24,7 @@ const SHADOW_PAD: f32 = 12.;
 const BAR_GAP: f32 = 8.;
 const BAR_H: f32 = 34.;
 const BAR_SLOT: f32 = BAR_GAP + BAR_H;
-const MIN_BAR_W: f32 = 236.;
+const MIN_BAR_W: f32 = 320.;
 
 /// PixPin-style borderless pin frame:
 /// - Focused: configurable glow shadow (default blue `#3B82F6`) evenly framing the pin.
@@ -244,7 +244,13 @@ impl Pane {
     ///   translated text selects it.
     /// - When hovered, a compact dark vector-icon capsule appears *below* the image
     ///   so it never covers a single translated word.
-    pub fn pin_view(&self, shadow_color: &str, corner_radius: u8) -> Element<'_, Msg> {
+    pub fn pin_view<'a>(
+        &'a self,
+        shadow_color: &str,
+        corner_radius: u8,
+        profile: &'a str,
+        engines: Vec<(String, bool)>,
+    ) -> Element<'a, Msg> {
         let sf = self.scale_factor.max(0.5);
         let size = self.scaled();
         let (_, _, left_px, top_px) = self.window_metrics_phys();
@@ -266,7 +272,8 @@ impl Pane {
             left: left_px / sf,
         });
 
-        let bar_slot: Element<'_, Msg> = if self.hovered {
+        let show_bar = self.hovered || self.engine_menu_open || self.loading;
+        let bar_slot: Element<'_, Msg> = if show_bar {
             let is_original = self.sheet.as_ref().is_some_and(Sheet::original);
             let muted = Color::from_rgba(
                 theme::FLOAT_TEXT.r,
@@ -280,6 +287,36 @@ impl Pane {
             .on_press(Msg::Do(self.id, Drag))
             .interaction(mouse::Interaction::Grab);
 
+            let engine_label = if self.loading {
+                "翻译中…".to_string()
+            } else {
+                crate::popup::source_short_label(profile).to_string()
+            };
+            let switch_action = if engines.len() > 1 {
+                ToggleEngineMenu
+            } else {
+                Switch
+            };
+            let sw_fg = if self.engine_menu_open {
+                theme::INK
+            } else {
+                theme::FLOAT_TEXT
+            };
+            let switch_btn = tip(
+                button(
+                    row![
+                        text(engine_label).size(11.5).color(sw_fg),
+                        icon(Icon::ChevronDown, 10.5, sw_fg),
+                    ]
+                    .spacing(3)
+                    .align_y(Center),
+                )
+                .padding(Padding::from([4, 7]))
+                .style(theme::btn_icon_capsule(self.engine_menu_open))
+                .on_press(Msg::Do(self.id, switch_action)),
+                "切换翻译源",
+            );
+
             let mut items = row![
                 grip,
                 pin_icon_btn(
@@ -289,6 +326,8 @@ impl Pane {
                     Compare,
                     is_original,
                 ),
+                switch_btn,
+                capsule_sep(),
                 pin_icon_btn(self.id, Icon::Copy, "复制译文", CopyText, false),
                 pin_icon_btn(self.id, Icon::Image, "复制图片", CopyImage, false),
                 pin_icon_btn(self.id, Icon::Save, "另存为 PNG", Save, false),
@@ -333,11 +372,41 @@ impl Pane {
                 .into()
         };
 
-        let content = container(
-            column![framed_row, bar_slot].width(Fill),
-        )
-        .width(Fill)
-        .height(Fill);
+        let base = container(column![framed_row, bar_slot].width(Fill))
+            .width(Fill)
+            .height(Fill);
+
+        let content: Element<'_, Msg> = if self.engine_menu_open && engines.len() > 1 {
+            let mut menu_col = column![].spacing(2);
+            for (idx, (label, active)) in engines.into_iter().enumerate() {
+                let fg = if active { theme::INK } else { theme::FLOAT_TEXT };
+                menu_col = menu_col.push(
+                    button(text(label).size(12).color(fg))
+                        .width(Fill)
+                        .padding(Padding::from([5, 10]))
+                        .style(theme::btn_icon_capsule(active))
+                        .on_press(Msg::Do(self.id, SelectEngine(idx))),
+                );
+            }
+            let menu_box = container(menu_col)
+                .width(Length::Fixed(148.0))
+                .padding(5)
+                .style(theme::floating_bar);
+            let menu_overlay = container(menu_box)
+                .width(Fill)
+                .height(Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: BAR_SLOT + 6.0,
+                    left: 0.0,
+                })
+                .align_x(Center)
+                .align_y(iced::alignment::Vertical::Bottom);
+            stack![base, menu_overlay].width(Fill).height(Fill).into()
+        } else {
+            base.into()
+        };
 
         mouse_area(content)
             .on_enter(Msg::Do(self.id, Hover(true)))
@@ -379,12 +448,12 @@ mod tests {
 
         pane.zoom = 0.6;
         assert_eq!(pane.scaled(), Size::new(300., 240.));
-        assert_eq!(pane.window_size(), Size::new(300. + pad_x, 240. + slot));
+        assert_eq!(pane.window_size(), Size::new(300_f32.max(MIN_BAR_W) + pad_x, 240. + slot));
 
         let _ = pane.set_scale_factor(2.0);
         pane.zoom = 1.0;
         assert_eq!(pane.scaled(), Size::new(250., 200.));
-        assert_eq!(pane.window_size(), Size::new(250. + pad_x, 200. + slot));
+        assert_eq!(pane.window_size(), Size::new(250_f32.max(MIN_BAR_W) + pad_x, 200. + slot));
 
         pane.zoom = 0.4;
         assert_eq!(pane.scaled(), Size::new(100., 80.));

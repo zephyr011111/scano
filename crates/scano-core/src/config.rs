@@ -38,6 +38,9 @@ pub struct GeneralConfig {
     pub font_size: u8,
     pub pin_shadow_color: String,
     pub pin_corner_radius: u8,
+    pub popup_size: Option<[f32; 2]>,
+    pub settings_size: Option<[f32; 2]>,
+    pub ocr_size: Option<[f32; 2]>,
 }
 
 impl Default for GeneralConfig {
@@ -49,6 +52,9 @@ impl Default for GeneralConfig {
             font_size: 18,
             pin_shadow_color: "#3B82F6".into(),
             pin_corner_radius: 8,
+            popup_size: None,
+            settings_size: None,
+            ocr_size: None,
         }
     }
 }
@@ -67,10 +73,10 @@ impl Default for HotkeyConfig {
         #[cfg(windows)]
         {
             Self {
-                capture_translate: "Alt+Q".into(),
-                capture_ocr: "Alt+W".into(),
-                text_popup: "Alt+E".into(),
-                pin_overlay: "T".into(),
+                capture_translate: "Ctrl+Q".into(),
+                capture_ocr: "Alt+Q".into(),
+                text_popup: "Alt+W".into(),
+                pin_overlay: "Ctrl+W".into(),
             }
         }
         #[cfg(not(windows))]
@@ -79,7 +85,7 @@ impl Default for HotkeyConfig {
                 capture_translate: String::new(),
                 capture_ocr: String::new(),
                 text_popup: String::new(),
-                pin_overlay: "T".into(),
+                pin_overlay: "Ctrl+W".into(),
             }
         }
     }

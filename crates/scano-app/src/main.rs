@@ -204,6 +204,7 @@ enum Msg {
     SplitCursor(window::Id, f32),
     SplitRelease(window::Id),
     Rescaled(window::Id, f32),
+    WindowResized(window::Id, iced::Size),
     WindowFocus(window::Id, bool),
     Closed(window::Id),
     #[cfg(windows)]
@@ -521,7 +522,7 @@ fn events() -> Subscription<Msg> {
                         Event::Window(window::Event::Unfocused) =>
                             return Some(Msg::WindowFocus(id, false)),
                         Event::Window(window::Event::Resized(size)) =>
-                            return Some(Msg::Popup(id, popup::Event::Resize(size))),
+                            return Some(Msg::WindowResized(id, size)),
                         Event::Window(window::Event::Moved(pos)) =>
                             return Some(Msg::Popup(id, popup::Event::Move(pos))),
                         Event::Window(window::Event::Rescaled(factor)) =>
@@ -552,6 +553,8 @@ fn events() -> Subscription<Msg> {
 struct App {
     windows: HashMap<window::Id, WindowKind>,
     geometry: popup::Geometry,
+    settings_size: Option<iced::Size>,
+    ocr_size: Option<iced::Size>,
     clipboard: Option<SystemClipboard>,
     cfg: Arc<AppConfig>,
     capturing: bool,
@@ -626,9 +629,17 @@ fn boot(
             None
         }
     };
+    let geometry = popup::Geometry {
+        size: cfg.general.popup_size.map(|[w, h]| iced::Size::new(w, h)),
+        position: None,
+    };
+    let settings_size = cfg.general.settings_size.map(|[w, h]| iced::Size::new(w, h));
+    let ocr_size = cfg.general.ocr_size.map(|[w, h]| iced::Size::new(w, h));
     (App {
             windows: HashMap::new(),
-            geometry: Default::default(),
+            geometry,
+            settings_size,
+            ocr_size,
             clipboard: SystemClipboard::new().inspect_err(|e|
                         eprintln!("{e}")).ok(),
             cfg: Arc::new(cfg),
@@ -712,30 +723,32 @@ impl App {
             Some(WindowKind::Pane(p)) => p,
             None => return iced::widget::text("").into(),
         };
+        let active_id = p
+            .sheet
+            .as_ref()
+            .map(|sheet| sheet.doc.actual_source.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.cfg.translate_profiles.get(p.index).map(|v| v.id.as_str()))
+            .unwrap_or("无");
+        let engines = self
+            .cfg
+            .translate_profiles
+            .iter()
+            .map(|prof| {
+                (
+                    crate::popup::source_short_label(&prof.id).to_string(),
+                    prof.id == active_id,
+                )
+            })
+            .collect();
         if p.screen.is_none() {
             p.pin_view(
                 &self.cfg.general.pin_shadow_color,
                 self.cfg.general.pin_corner_radius,
+                active_id,
+                engines,
             )
         } else {
-            let active_id = p
-                .sheet
-                .as_ref()
-                .map(|sheet| sheet.doc.actual_source.as_str())
-                .filter(|id| !id.is_empty())
-                .or_else(|| self.cfg.translate_profiles.get(p.index).map(|v| v.id.as_str()))
-                .unwrap_or("无");
-            let engines = self
-                .cfg
-                .translate_profiles
-                .iter()
-                .map(|prof| {
-                    (
-                        crate::popup::source_short_label(&prof.id).to_string(),
-                        prof.id == active_id,
-                    )
-                })
-                .collect();
             p.view(active_id, engines)
         }
     }
@@ -746,6 +759,7 @@ impl App {
         let (id, open) = match existing {
             Some(id) if !pin_on_open => {
                 self.windows.remove(&id);
+                self.persist_window_sizes();
                 return window::close(id)
             }
             Some(id) => {
@@ -773,10 +787,36 @@ impl App {
             .any(|w| matches!(w, WindowKind::Pane(p) if p.screen.is_some()))
     }
 
+    fn persist_window_sizes(&mut self) {
+        let popup_sz = self.geometry.size.map(|s| [s.width.round(), s.height.round()]);
+        let settings_sz = self.settings_size.map(|s| [s.width.round(), s.height.round()]);
+        let ocr_sz = self.ocr_size.map(|s| [s.width.round(), s.height.round()]);
+        if self.cfg.general.popup_size == popup_sz
+            && self.cfg.general.settings_size == settings_sz
+            && self.cfg.general.ocr_size == ocr_sz
+        {
+            return;
+        }
+        let mut next = (*self.cfg).clone();
+        next.general.popup_size = popup_sz;
+        next.general.settings_size = settings_sz;
+        next.general.ocr_size = ocr_sz;
+        if let Ok(path) = AppConfig::default_path() {
+            let _ = next.save(path);
+        }
+        self.cfg = Arc::new(next);
+    }
+
     fn close_window(&mut self, id: window::Id) -> Task<Msg> {
         let removed = self.windows.remove(&id);
         let was_overlay = matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
         let was_popup = matches!(removed, Some(WindowKind::Popup(_)));
+        if matches!(
+            removed,
+            Some(WindowKind::Popup(_) | WindowKind::Settings(_) | WindowKind::Ocr(_))
+        ) {
+            self.persist_window_sizes();
+        }
         if let Some(WindowKind::Settings(s)) = removed
             && s.is_recording_hotkey()
         {
@@ -807,7 +847,6 @@ impl App {
             Msg::Popup(id, event) => {
                 if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id) {
                     match event {
-                        popup::Event::Resize(size) => self.geometry.size = Some(size),
                         popup::Event::Move(pos) => self.geometry.position = Some(pos),
                         popup::Event::Blur => (),
                         popup::Event::Close =>
@@ -837,6 +876,7 @@ impl App {
                 }
             }
             Msg::Command(Quit) => {
+                self.persist_window_sizes();
                 release_selector();
                 #[cfg(windows)]
                 {
@@ -882,7 +922,7 @@ impl App {
                         application_id: "scano".into(),
                         ..Default::default()
                     },
-                    size: iced::Size::new(900., 640.),
+                    size: self.settings_size.unwrap_or(iced::Size::new(900., 640.)),
                     min_size: Some(iced::Size::new(680., 460.)),
                     position: window::Position::Centered,
                     decorations: false,
@@ -1070,6 +1110,16 @@ impl App {
                     return p.set_scale_factor(factor);
                 }
             }
+            Msg::WindowResized(id, size) => {
+                if size.width >= 300.0 && size.height >= 240.0 {
+                    match self.windows.get(&id) {
+                        Some(WindowKind::Popup(_)) => self.geometry.size = Some(size),
+                        Some(WindowKind::Settings(_)) => self.settings_size = Some(size),
+                        Some(WindowKind::Ocr(_)) => self.ocr_size = Some(size),
+                        _ => {}
+                    }
+                }
+            }
             Msg::WindowFocus(id, focused) => match self.windows.get_mut(&id) {
                 Some(WindowKind::Pane(p)) => p.focused = focused,
                 Some(WindowKind::Popup(_)) if !focused => {
@@ -1079,6 +1129,12 @@ impl App {
             },
             Msg::Closed(id) => {
                 let removed = self.windows.remove(&id);
+                if matches!(
+                    removed,
+                    Some(WindowKind::Popup(_) | WindowKind::Settings(_) | WindowKind::Ocr(_))
+                ) {
+                    self.persist_window_sizes();
+                }
                 let was_overlay =
                     matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
                 if let Some(WindowKind::Settings(s)) = removed
@@ -1327,7 +1383,7 @@ impl App {
                             "识别完成".to_string()
                         };
                         let (ocr_id, open) = window::open(window::Settings {
-                            size: iced::Size::new(560., 420.),
+                            size: self.ocr_size.unwrap_or(iced::Size::new(560., 420.)),
                             min_size: Some(iced::Size::new(380., 280.)),
                             position: window::Position::Centered,
                             decorations: false,
@@ -1464,7 +1520,7 @@ impl App {
                                 application_id: "scano".into(),
                                 ..Default::default()
                             },
-                            size: iced::Size::new(560., 400.),
+                            size: self.ocr_size.unwrap_or(iced::Size::new(560., 400.)),
                             min_size: Some(iced::Size::new(380., 260.)),
                             position: window::Position::Centered,
                             decorations: false,
@@ -1492,6 +1548,9 @@ impl App {
                             p.index = actual_idx;
                         }
                         p.sheet = Some(Sheet::new(doc));
+                        if p.screen.is_none() {
+                            p.refresh_scaled();
+                        }
                     }
                     Err(e) => { eprintln!("{e}"); p.error = Some(e) }
                 }
@@ -1510,7 +1569,10 @@ impl App {
                     }
                     RightClose => return self.close_window(id),
                     Drag if pinned => return window::drag(id),
-                    ClearSelection => p.clear_selection(),
+                    ClearSelection => {
+                        p.clear_selection();
+                        p.engine_menu_open = false;
+                    }
                     Hover(h) if pinned => return p.set_hovered(h),
                     Zoom(d) if pinned => return p.zoom(d),
                     Select(region) if !p.loading && p.sheet.is_none() => {
@@ -1533,10 +1595,10 @@ impl App {
                         }
                     }
                     _ if p.loading => (),
-                    ToggleEngineMenu if !pinned => {
+                    ToggleEngineMenu => {
                         p.engine_menu_open = !p.engine_menu_open;
                     }
-                    Switch | SelectEngine(_) if !pinned && !self.cfg.translate_profiles.is_empty() => {
+                    Switch | SelectEngine(_) if !self.cfg.translate_profiles.is_empty() => {
                         p.engine_menu_open = false;
                         p.index = match a {
                             SelectEngine(idx) if idx < self.cfg.translate_profiles.len() => idx,
