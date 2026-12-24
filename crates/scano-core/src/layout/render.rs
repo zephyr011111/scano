@@ -40,8 +40,9 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
         buf.set_text(
             fonts,
             &p.translated_text,
-            Attrs::new().weight(Weight::SEMIBOLD),
+            &Attrs::new().weight(Weight::SEMIBOLD),
             Shaping::Advanced,
+            None,
         );
     } else if p.style.bold_prefix
         && let Some(end) = translated_bold_prefix_end(&p.translated_text)
@@ -50,9 +51,9 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
             (&p.translated_text[..end], Attrs::new().weight(Weight::BOLD)),
             (&p.translated_text[end..], Attrs::new()),
         ];
-        buf.set_rich_text(fonts, spans, Attrs::new(), Shaping::Advanced);
+        buf.set_rich_text(fonts, spans, &Attrs::new(), Shaping::Advanced, None);
     } else {
-        buf.set_text(fonts,&p.translated_text,Attrs::new(),Shaping::Advanced);
+        buf.set_text(fonts, &p.translated_text, &Attrs::new(), Shaping::Advanced, None);
     }
     buf.shape_until_scroll(fonts,false);
     if follow_pitch {
@@ -157,6 +158,14 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
         0.
     };
     let clip_top = (r.y - top_trim).max(0.);
+    let stroke_shade = if p.style.needs_stroke {
+        Some(if contrast_ratio(p.style.fg_color, [255; 4]) > 4.5 { 255u8 } else { 0u8 })
+    } else {
+        None
+    };
+    let (img_w, img_h) = (img.width() as i32, img.height() as i32);
+    let (rx0, rx1) = (r.x.ceil() as i32, r.right().ceil() as i32);
+    let (ry0, ry1) = (clip_top.ceil() as i32, r.bottom().ceil() as i32);
     for (index,run) in buf.layout_runs().enumerate() {
         let y = r.y+y_offset+run.line_top;
         if y>=r.bottom() { break; }
@@ -177,16 +186,13 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,
                 let px = physical.x+dx;
                 let py = physical.y+dy;
                 let mut blend = |a:i32,b:i32,ink:Rgba<u8>| {
-                    let fx = a as f32;
-                    let fy = b as f32;
-                    if fx >= r.x && fx < r.right() && fy >= clip_top && fy < r.bottom()
-                        && (a as u32)<img.width() && (b as u32)<img.height()
+                    if a >= rx0 && a < rx1 && b >= ry0 && b < ry1
+                        && a >= 0 && a < img_w && b >= 0 && b < img_h
                     {
                         img[(a as u32,b as u32)].blend(&ink);
                     }
                 };
-                if p.style.needs_stroke {
-                    let shade = if contrast_ratio(p.style.fg_color,[255;4])>4.5 {255} else {0};
+                if let Some(shade) = stroke_shade {
                     blend(px+1,py+1,Rgba([shade,shade,shade,c.a()/3]));
                 }
                 let mut rgba = c.as_rgba();

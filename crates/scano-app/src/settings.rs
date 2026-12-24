@@ -1,11 +1,11 @@
 use crate::{
     icons::window_controls,
-    theme::{self, Tide},
+    theme,
 };
 use iced::{
     Center, Element, Fill, Font, Padding, Task,
     widget::{
-        Space, button, checkbox, column, container, mouse_area, pick_list, row, rule, scrollable,
+        Space, button, checkbox, column, container, pick_list, row, rule, scrollable,
         text, text_input,
     },
 };
@@ -198,11 +198,8 @@ fn translate_provider_label(kind: &str) -> &str {
         "Baidu" => "百度翻译",
         "Tencent" => "腾讯云翻译",
         "Aliyun" => "阿里云翻译",
-        "LocalLlama" => "本地大模型 (Ollama / llama.cpp)",
-        "LocalNmt" => "本地轻量翻译 (NMT)",
         "BilibiliFree" => "哔哩哔哩翻译 (Index-Translate)",
         "MicrosoftFree" => "微软翻译 (免 Key)",
-        "IcibaFree" => "金山词霸 (免 Key)",
         "YandexFree" => "Yandex 翻译 (免 Key)",
         other => other,
     }
@@ -482,6 +479,25 @@ fn upsert<K: Copy + std::fmt::Debug +
     Ok(())
 }
 
+fn card_wrap<'a>(content: Element<'a, Event>) -> Element<'a, Event> {
+    container(content)
+        .width(Fill)
+        .padding(16)
+        .style(theme::card)
+        .into()
+}
+
+fn badge<'a>(label: String, style: fn(&iced::Theme) -> container::Style) -> Element<'a, Event> {
+    container(text(label).size(12))
+        .padding(Padding::from([2, 8]))
+        .style(style)
+        .into()
+}
+
+fn h_divider<'a>() -> Element<'a, Event> {
+    rule::horizontal(1).style(theme::rule_divider).into()
+}
+
 impl SettingsState {
     pub fn new(cfg: &AppConfig) -> Self {
         Self {
@@ -647,7 +663,7 @@ impl SettingsState {
             CustomProxyInput(s) => self.custom_proxy_input = s,
             SaveCustomProxy => {
                 let trimmed = self.custom_proxy_input.trim().to_string();
-                if !trimmed.is_empty() && reqwest::Proxy::all(&trimmed).is_err() {
+                if !scano_translate::validate_proxy_url(&trimmed) {
                     return Err("代理地址格式无效，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890".into());
                 }
                 c.general.custom_proxy = trimmed.clone();
@@ -676,7 +692,7 @@ impl SettingsState {
                 }
                 use std::io::Write;
                 let temp = backup().with_extension("toml.tmp");
-                opts.create_new(true).write(true).open(&temp)?.write_all(content.as_bytes())?;
+                opts.create(true).truncate(true).write(true).open(&temp)?.write_all(content.as_bytes())?;
                 fs::rename(temp, backup())?;
                 self.status =
                     format!("已导出{}：{}",if
@@ -1062,27 +1078,13 @@ impl SettingsState {
         }
     }
     pub fn view<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
-        let card_wrap = |content: Element<'a, Event>| {
-            container(content)
-                .width(Fill)
-                .padding(16)
-                .style(theme::card)
-        };
-        let badge = |label: String, style: fn(&iced::Theme) -> container::Style| {
-            container(text(label).size(12))
-                .padding(Padding::from([2, 8]))
-                .style(style)
-        };
-        let h_divider = || rule::horizontal(1).style(theme::rule_divider);
-
         let mut nav_items = column![].spacing(4).width(Fill);
         for (i, label) in PAGES.iter().enumerate() {
-            let active = self.page == i;
             nav_items = nav_items.push(
                 button(text(*label).size(14))
                     .width(Fill)
                     .padding(Padding::from([8, 12]))
-                    .style(theme::btn_nav(active))
+                    .style(theme::btn_nav(self.page == i))
                     .on_press(Page(i)),
             );
         }
@@ -1105,1060 +1107,29 @@ impl SettingsState {
         )
         .width(196)
         .height(Fill)
-        .padding(Padding {
-            top: 20.0,
-            right: 14.0,
-            bottom: 20.0,
-            left: 16.0,
-        })
+        .padding(Padding { top: 20.0, right: 14.0, bottom: 20.0, left: 16.0 })
         .style(theme::sidebar);
 
         let v_divider = container(text("")).width(1).height(Fill).style(theme::v_divider_fade);
-
-        let path = AppConfig::default_path().unwrap_or_default();
-        let mut body = column![].spacing(12).width(Fill).padding(Padding {
-            top: 0.0,
-            right: 8.0,
-            bottom: 8.0,
-            left: 0.0,
-        });
-
-        match self.page {
-            0 => {
-                let behavior_card = card_wrap(
-                    column![
-                        section_title("基础"),
-                        checkbox(self.auto)
-                            .label("开机自动启动")
-                            .style(theme::checkbox)
-                            .on_toggle(Auto),
-                        h_divider(),
-                        row![
-                            text("正文字号")
-                                .size(14)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
-                            [
-                                ("小", 15u8),
-                                ("标准", 18u8),
-                                ("大", 21u8),
-                                ("特大", 24u8),
-                            ]
-                            .into_iter()
-                            .fold(row![].spacing(6), |r, (lbl, sz)| {
-                                let active = c.general.font_size == sz;
-                                r.push(
-                                    button(text(lbl).size(12.5))
-                                        .padding(Padding::from([6, 12]))
-                                        .style(if active {
-                                            theme::btn_primary
-                                        } else {
-                                            theme::btn_secondary
-                                        })
-                                        .on_press(FontSize(sz)),
-                                )
-                            }),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                        h_divider(),
-                        row![
-                            text("历史记录上限")
-                                .size(14)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
-                            text_input("200", &self.limit)
-                                .style(theme::input)
-                                .padding(Padding::from([6, 10]))
-                                .on_input(Limit)
-                                .width(92),
-                            button(text("保存").size(12.5))
-                                .padding(Padding::from([6, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(SaveLimit),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                    ]
-                    .spacing(12)
-                    .into(),
-                );
-
-                let pin_presets: [(&str, &str); 6] = [
-                    ("深蓝", "#1D4ED8"),
-                    ("深青", "#0E7490"),
-                    ("深紫", "#6D28D9"),
-                    ("深橙", "#C2410C"),
-                    ("深绿", "#15803D"),
-                    ("墨灰", "#1F1E1B"),
-                ];
-                let active_hex = theme::normalize_hex_rgb(&c.general.pin_shadow_color)
-                    .unwrap_or_else(|| "#1D4ED8".into());
-                let swatches = pin_presets.into_iter().fold(row![].spacing(8).align_y(Center), |r, (_name, hex)| {
-                    let (cr, cg, cb) = theme::parse_hex_rgb(hex).unwrap_or((0x1D, 0x4E, 0xD8));
-                    let selected = active_hex.eq_ignore_ascii_case(hex);
-                    r.push(
-                        button(Space::new().width(18).height(18))
-                            .padding(0)
-                            .style(move |_, status| {
-                                let hovered = matches!(status, button::Status::Hovered);
-                                button::Style {
-                                    background: Some(iced::Background::Color(theme::rgba(cr, cg, cb, 1.0))),
-                                    border: iced::Border {
-                                        color: if selected {
-                                            theme::INK
-                                        } else if hovered {
-                                            theme::SECONDARY
-                                        } else {
-                                            theme::rgba(0, 0, 0, 0.18)
-                                        },
-                                        width: if selected { 2.2 } else { 1.0 },
-                                        radius: 9.0.into(),
-                                    },
-                                    ..Default::default()
-                                }
-                            })
-                            .on_press(PinShadowPreset(hex)),
-                    )
-                });
-
-                let pin_card = card_wrap(
-                    column![
-                        section_title("贴图"),
-                        row![
-                            text("阴影颜色")
-                                .size(14)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
-                            swatches,
-                            text_input("#1D4ED8", &self.pin_shadow_input)
-                                .style(theme::input)
-                                .padding(Padding::from([5, 8]))
-                                .on_input(PinShadowInput)
-                                .width(92),
-                            button(text("应用").size(12.5))
-                                .padding(Padding::from([6, 12]))
-                                .style(theme::btn_secondary)
-                                .on_press(SavePinShadow),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                        h_divider(),
-                        row![
-                            text("圆角")
-                                .size(14)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
-                            button(text("-").size(14))
-                                .padding(Padding::from([4, 10]))
-                                .style(theme::btn_secondary)
-                                .on_press(PinCornerStep(-2)),
-                            text_input("8", &self.pin_corner_input)
-                                .style(theme::input)
-                                .padding(Padding::from([5, 8]))
-                                .on_input(PinCornerInput)
-                                .width(56),
-                            text("px").size(13).color(theme::TEXT_MUTED),
-                            button(text("+").size(14))
-                                .padding(Padding::from([4, 10]))
-                                .style(theme::btn_secondary)
-                                .on_press(PinCornerStep(2)),
-                            button(text("应用").size(12.5))
-                                .padding(Padding::from([6, 12]))
-                                .style(theme::btn_secondary)
-                                .on_press(SavePinCorner),
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                        h_divider(),
-                        row![
-                            text("保存位置")
-                                .size(14)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
-                            text_input("默认图片目录", &self.pin_save_dir_input)
-                                .style(theme::input)
-                                .padding(Padding::from([6, 10]))
-                                .on_input(PinSaveDirInput)
-                                .width(210),
-                            button(text("打开").size(12.5))
-                                .padding(Padding::from([6, 10]))
-                                .style(theme::btn_ghost)
-                                .on_press(Open(if c.general.pin_save_dir.trim().is_empty() {
-                                    crate::pin::default_save_dir()
-                                } else {
-                                    PathBuf::from(c.general.pin_save_dir.trim())
-                                })),
-                            button(text("应用").size(12.5))
-                                .padding(Padding::from([6, 12]))
-                                .style(theme::btn_secondary)
-                                .on_press(SavePinSaveDir),
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                    ]
-                    .spacing(12)
-                    .into(),
-                );
-
-                let proxy_modes = [
-                    ("系统代理", ProxyMode::System),
-                    ("直连", ProxyMode::Direct),
-                    ("自定义", ProxyMode::Custom),
-                ]
-                .into_iter()
-                .fold(row![].spacing(6), |r, (lbl, mode)| {
-                    let active = c.general.proxy_mode == mode;
-                    r.push(
-                        button(text(lbl).size(12.5))
-                            .padding(Padding::from([6, 12]))
-                            .style(if active {
-                                theme::btn_primary
-                            } else {
-                                theme::btn_secondary
-                            })
-                            .on_press(SetProxyMode(mode)),
-                    )
-                });
-                let mut net_col = column![
-                    section_title("代理"),
-                    row![
-                        text("代理模式")
-                            .size(14)
-                            .color(theme::TEXT_PRIMARY)
-                            .width(Fill),
-                        proxy_modes,
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                ]
-                .spacing(12);
-                if c.general.proxy_mode == ProxyMode::Custom {
-                    net_col = net_col.push(h_divider()).push(
-                        row![
-                            text("代理地址")
-                                .size(14)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Fill),
-                            text_input("http://127.0.0.1:7890", &self.custom_proxy_input)
-                                .style(theme::input)
-                                .padding(Padding::from([6, 10]))
-                                .on_input(CustomProxyInput)
-                                .width(220),
-                            button(text("应用").size(12.5))
-                                .padding(Padding::from([6, 12]))
-                                .style(theme::btn_secondary)
-                                .on_press(SaveCustomProxy),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                    );
-                }
-                let network_card = card_wrap(net_col.into());
-
-                let config_dir: PathBuf = path.parent().unwrap_or(&path).into();
-                let backup_card = card_wrap(
-                    column![
-                        section_title("备份"),
-                        row![
-                            button(text("导出配置").size(12.5))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_primary)
-                                .on_press(Export(true)),
-                            button(text("导出（含密钥）").size(12.5))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(Export(false)),
-                            button(text("导入配置").size(12.5))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(Import),
-                            button(text("打开配置目录").size(12.5))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_ghost)
-                                .on_press(Open(config_dir)),
-                        ]
-                        .spacing(8)
-                        .wrap(),
-                    ]
-                    .spacing(12)
-                    .into(),
-                );
-
-                body = body
-                    .push(behavior_card)
-                    .push(h_divider())
-                    .push(pin_card)
-                    .push(h_divider())
-                    .push(network_card)
-                    .push(h_divider())
-                    .push(backup_card);
-            }
-            1 => {
-                let mut rows = column![
-                    row![
-                        section_title("快捷键").width(Fill),
-                        button(text("恢复默认").size(12.5))
-                            .padding(Padding::from([5, 12]))
-                            .style(theme::btn_secondary)
-                            .on_press(ResetHotkeys),
-                    ]
-                    .align_y(Center),
-                ]
-                .spacing(12);
-
-                for (idx, (label, value)) in [
-                    ("截图翻译", c.hotkeys.capture_translate.as_str()),
-                    ("截图识字", c.hotkeys.capture_ocr.as_str()),
-                    ("文本翻译窗口", c.hotkeys.text_popup.as_str()),
-                    ("翻译后贴图", c.hotkeys.pin_overlay.as_str()),
-                ]
-                .into_iter()
-                .enumerate()
-                .skip(if cfg!(windows) { 0 } else { 3 })
-                {
-                    let recording = self.recording_hotkey == Some(idx);
-                    let display = if recording {
-                        "请按下快捷键…（Esc 取消）"
-                    } else if value.is_empty() {
-                        "未设置（点击录制）"
-                    } else {
-                        value
-                    };
-                    let rec_btn = button(
-                        text(display)
-                            .size(13)
-                            .color(if recording {
-                                iced::Color::WHITE
-                            } else if value.is_empty() {
-                                theme::TEXT_MUTED
-                            } else {
-                                theme::TEXT_PRIMARY
-                            }),
-                    )
-                    .width(220)
-                    .padding(Padding::from([7, 12]))
-                    .style(if recording {
-                        theme::btn_primary
-                    } else {
-                        theme::btn_secondary
-                    })
-                    .on_press(StartRecordHotkey(idx));
-
-                    let mut line = row![
-                        text(label).size(14).width(108).color(theme::TEXT_PRIMARY),
-                        rec_btn,
-                    ]
-                    .spacing(10)
-                    .align_y(Center);
-
-                    if !value.is_empty() {
-                        line = line.push(
-                            button(text("清除").size(12))
-                                .padding(Padding::from([5, 10]))
-                                .style(theme::btn_ghost)
-                                .on_press(ClearHotkey(idx)),
-                        );
-                    }
-                    rows = rows.push(line);
-                }
-
-                body = body.push(card_wrap(rows.into()));
-                #[cfg(not(windows))]
-                {
-                    let mut cmd_list = column![
-                        text("GNOME 自定义快捷键命令")
-                            .size(15)
-                            .color(theme::TEXT_PRIMARY),
-                        text("在系统设置 → 键盘 → 自定义快捷键中绑定以下命令")
-                            .size(12)
-                            .color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(10);
-
-                    for (((_, cmd), key), label) in hotkeys::recommended_linux_commands()
-                        .into_iter()
-                        .zip([
-                            &c.hotkeys.capture_translate,
-                            &c.hotkeys.capture_ocr,
-                            &c.hotkeys.text_popup,
-                        ])
-                        .zip(["截图翻译", "截图 OCR", "文本浮窗"])
-                    {
-                        let key_label = if key.is_empty() {
-                            "未设置".to_string()
-                        } else {
-                            key.clone()
-                        };
-                        cmd_list = cmd_list.push(
-                            row![
-                                text(label).size(14).width(76).color(theme::TEXT_PRIMARY),
-                                badge(key_label, theme::badge_neutral),
-                                container(
-                                    text(cmd)
-                                        .size(13)
-                                        .font(Font::MONOSPACE)
-                                        .color(theme::TEXT_SECONDARY),
-                                )
-                                .width(Fill)
-                                .padding(Padding::from([6, 10]))
-                                .style(theme::card_muted),
-                                button(text("复制").size(13))
-                                    .padding(Padding::from([6, 12]))
-                                    .style(theme::btn_secondary)
-                                    .on_press(CopyCommand(cmd.into())),
-                            ]
-                            .spacing(8)
-                            .align_y(Center),
-                        );
-                    }
-
-                    let portal_card = card_wrap(
-                        column![
-                            text("Wayland 权限与 Portal")
-                                .size(15)
-                                .color(theme::TEXT_PRIMARY),
-                            row![
-                                button(text("授权 Wayland 截屏权限").size(13))
-                                    .padding(Padding::from([8, 14]))
-                                    .style(theme::btn_primary)
-                                    .on_press(AuthorizeScreenshot),
-                                button(text("尝试注册 Portal 快捷键").size(13))
-                                    .padding(Padding::from([8, 14]))
-                                    .style(theme::btn_secondary)
-                                    .on_press(Portal),
-                            ]
-                            .spacing(8)
-                            .wrap(),
-                            text("提示：从应用菜单打开 Scano 并点击「授权 Wayland 截屏权限」一次后，未开终端时直接按快捷键也可静默截图。")
-                                .size(12)
-                                .color(theme::TEXT_SECONDARY),
-                        ]
-                        .spacing(12)
-                        .into(),
-                    );
-
-                    body = body.push(card_wrap(cmd_list.into())).push(portal_card);
-                }
-            }
-            2 | 3 => {
-                let ocr = self.page == 3;
-
-                let items: Vec<_> = if ocr {
-                    c.ocr_profiles
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| (i, &p.id, format!("{:?}", p.provider), p.id == c.default_ocr_id))
-                        .collect()
-                } else {
-                    c.translate_profiles
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            (
-                                i,
-                                &p.id,
-                                format!("{:?}", p.provider),
-                                p.id == c.screenshot_default_id,
-                            )
-                        })
-                        .collect()
-                };
-
-                let mut list_col = column![
-                    row![
-                        section_title(if ocr { "已启用识别引擎" } else { "已启用翻译源" })
-                            .width(Fill),
-                        badge(format!("{} 项", items.len()), theme::badge_neutral),
-                    ]
-                    .align_y(Center),
-                    text(if ocr {
-                        "优先使用默认引擎，失败后按列表顺序自动回落"
-                    } else {
-                        "截图翻译与主窗口默认源可分别指定，失败后按列表顺序自动回落"
-                    })
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                ]
-                .spacing(10)
-                .width(Fill);
-                if ocr {
-                    let using_local = c.default_ocr_id == "local-oar"
-                        || c.ocr_profiles
-                            .iter()
-                            .any(|p| p.id == c.default_ocr_id && p.provider == O::LocalOar);
-                    if !using_local {
-                        let tip = if self.local_ocr.ready {
-                            "提示：本地极速识别已就绪，将其设为默认可显著加快截图识别速度并支持离线使用。"
-                        } else {
-                            "提示：前往「离线能力」下载本地极速识别模型，可显著加快截图识别速度并支持离线使用。"
-                        };
-                        list_col = list_col.push(
-                            container(text(tip).size(12.5).color(theme::TEXT_SECONDARY))
-                                .width(Fill)
-                                .padding(Padding::from([8, 12]))
-                                .style(theme::card_muted),
-                        );
-                    }
-                }
-
-                for (i, name, kind, default) in items {
-                    let builtin = !ocr && BUILTIN_FREE_TRANSLATORS.iter()
-                        .any(|&(_, k)| k == c.translate_profiles[i].provider);
-                    let popup_allowed = !ocr && kind != "YoudaoFree";
-                    let is_popup_default = popup_allowed
-                        && c.popup_enabled_ids.first().map(String::as_str) == Some(name.as_str());
-                    let (title, subtitle) = profile_display_title(name, &kind, ocr);
-                    let mut row1 = row![
-                        text(title).size(14).color(theme::TEXT_PRIMARY),
-                    ]
-                    .spacing(8)
-                    .align_y(Center)
-                    .width(Fill);
-                    if let Some(sub) = subtitle {
-                        row1 = row1.push(text(sub).size(12).color(theme::TEXT_MUTED));
-                    }
-                    if default {
-                        row1 = row1.push(badge(
-                            if ocr { "默认".into() } else { "截图默认".into() },
-                            theme::badge_accent,
-                        ));
-                    }
-                    if is_popup_default {
-                        row1 = row1.push(badge("主窗默认".into(), theme::badge_neutral));
-                    }
-                    row1 = row1.push(Space::new().width(Fill));
-                    if !ocr {
-                        row1 = row1.push(
-                            button(text("测试连通").size(12))
-                                .padding(Padding::from([4, 10]))
-                                .style(theme::btn_secondary)
-                                .on_press(Action(i, Op::Probe)),
-                        );
-                    }
-
-                    let default_btn_label = if ocr {
-                        if default { "当前默认" } else { "设为默认" }
-                    } else if default {
-                        "当前截图默认"
-                    } else {
-                        "设截图默认"
-                    };
-                    let mut left_ops = row![
-                        button(text(default_btn_label).size(12))
-                            .padding(Padding::from([4, 8]))
-                            .style(theme::btn_secondary)
-                            .on_press_maybe((!default).then_some(Action(i, Op::Default))),
-                    ]
-                    .spacing(6)
-                    .align_y(Center);
-                    if popup_allowed {
-                        left_ops = left_ops.push(
-                            button(text(if is_popup_default { "当前主窗默认" } else { "设主窗默认" }).size(12))
-                                .padding(Padding::from([4, 8]))
-                                .style(theme::btn_secondary)
-                                .on_press_maybe((!is_popup_default).then_some(Action(i, Op::Popup))),
-                        );
-                    }
-
-                    let actions = row![
-                        button(text("上移").size(12))
-                            .padding(Padding::from([4, 8]))
-                            .style(theme::btn_ghost)
-                            .on_press(Action(i, Op::Up)),
-                        button(text("下移").size(12))
-                            .padding(Padding::from([4, 8]))
-                            .style(theme::btn_ghost)
-                            .on_press(Action(i, Op::Down)),
-                        button(text("编辑").size(12))
-                            .padding(Padding::from([4, 8]))
-                            .style(theme::btn_secondary)
-                            .on_press(Action(i, Op::Edit)),
-                        button(text(if builtin { "停用" } else { "删除" }).size(12))
-                            .padding(Padding::from([4, 8]))
-                            .style(theme::btn_danger)
-                            .on_press(Action(i, Op::Delete)),
-                    ]
-                    .spacing(4)
-                    .align_y(Center);
-
-                    let row2 = row![left_ops, Space::new().width(Fill), actions]
-                        .spacing(8)
-                        .align_y(Center)
-                        .width(Fill);
-
-                    let item_col = column![row1, row2].spacing(8).width(Fill);
-
-                    list_col = list_col.push(
-                        container(item_col)
-                            .width(Fill)
-                            .padding(Padding::from([10, 12]))
-                            .style(theme::card_muted),
-                    );
-                }
-
-                body = body.push(card_wrap(list_col.into()));
-                if !ocr {
-                    let mut disabled = column![section_title("未启用的内置源")].spacing(8);
-                    let mut any_disabled = false;
-                    for (id, kind) in BUILTIN_FREE_TRANSLATORS {
-                        if c.translate_profiles.iter().any(|p| p.provider == kind) {
-                            continue;
-                        }
-                        if any_disabled {
-                            disabled = disabled.push(h_divider());
-                        }
-                        any_disabled = true;
-                        let clean = translate_provider_label(&format!("{kind:?}"))
-                            .trim_end_matches(" (免 Key)")
-                            .to_owned();
-                        disabled = disabled.push(row![
-                            text(clean).size(13.5).color(theme::TEXT_PRIMARY).width(Fill),
-                            button(text("启用").size(12))
-                                .padding(Padding::from([4, 12]))
-                                .style(theme::btn_secondary)
-                                .on_press(AddQuickFree(id, kind)),
-                        ].align_y(Center));
-                    }
-                    if any_disabled {
-                        body = body.push(h_divider()).push(card_wrap(disabled.into()));
-                    }
-                }
-
-                let f = &self.form;
-                let kinds: Vec<ProviderOption> = if ocr {
-                    OCR.iter().map(|k| ProviderOption(format!("{k:?}"), true)).collect()
-                } else {
-                    let providers: &[T] = if f.is_llm { &LLM } else { &TRADITIONAL };
-                    providers.iter().map(|k| ProviderOption(format!("{k:?}"), false)).collect()
-                };
-                let selected_kind = Some(ProviderOption(f.kind.clone(), ocr));
-
-                let mut form_col = column![
-                    row![
-                        section_title(if f.editing.is_some() {
-                            if ocr { "编辑识别引擎" } else { "编辑翻译服务" }
-                        } else if ocr {
-                            "添加识别引擎"
-                        } else {
-                            "添加自定义翻译服务"
-                        })
-                        .width(Fill),
-                        button(text("重置表单").size(12))
-                            .padding(Padding::from([5, 10]))
-                            .style(theme::btn_ghost)
-                            .on_press(New),
-                    ]
-                    .align_y(Center),
-                ]
-                .spacing(12)
-                .width(Fill);
-
-                if !ocr {
-                    let category = |label: &'static str, llm| {
-                        button(text(label).size(12.5))
-                            .padding(Padding::from([6, 12]))
-                            .style(if f.is_llm == llm { theme::btn_primary } else { theme::btn_secondary })
-                            .on_press(TranslateCategory(llm))
-                    };
-                    form_col = form_col.push(row![
-                        category("传统翻译 API", false),
-                        category("大模型 (LLM)", true),
-                    ].spacing(8));
-                }
-                form_col = form_col.push(
-                    row![
-                        column![
-                            text("显示名称").size(12).color(theme::TEXT_MUTED),
-                            text_input("例如：DeepL / OpenAI", &f.name)
-                                .style(theme::input)
-                                .padding(Padding::from([7, 10]))
-                                .on_input(|s| Input(Field::Name, s))
-                                .width(Fill),
-                        ]
-                        .spacing(4)
-                        .width(Fill),
-                        column![
-                            text("服务类型").size(12).color(theme::TEXT_MUTED),
-                            pick_list(kinds, selected_kind, |opt| Provider(opt.0))
-                                .style(theme::pick_list)
-                                .menu_style(theme::menu)
-                                .padding(Padding::from([7, 10]))
-                                .width(240),
-                        ]
-                        .spacing(4),
-                    ]
-                    .spacing(10)
-                    .align_y(Center),
-                );
-
-                if !ocr && f.is_llm {
-                    form_col = form_col
-                        .push(
-                            row![
-                                column![
-                                    text("接口地址 (Base URL)").size(12).color(theme::TEXT_MUTED),
-                                    text_input("https://api.openai.com/v1", &f.url)
-                                        .style(theme::input)
-                                        .padding(Padding::from([7, 10]))
-                                        .on_input(|s| Input(Field::Url, s))
-                                        .width(Fill),
-                                ]
-                                .spacing(4)
-                                .width(Fill),
-                                column![
-                                    text("模型名称 (Model)").size(12).color(theme::TEXT_MUTED),
-                                    text_input("例如：gpt-4o-mini / qwen2.5:3b", &f.model)
-                                        .style(theme::input)
-                                        .padding(Padding::from([7, 10]))
-                                        .on_input(|s| Input(Field::Model, s))
-                                        .width(Fill),
-                                ]
-                                .spacing(4)
-                                .width(Fill),
-                            ]
-                            .spacing(10),
-                        )
-                        .push(
-                            column![
-                                text("系统提示词（支持 {from} / {to} 占位符）")
-                                    .size(12)
-                                    .color(theme::TEXT_MUTED),
-                                text_input("留空使用默认提示词", &f.prompt)
-                                    .style(theme::input)
-                                    .padding(Padding::from([7, 10]))
-                                    .on_input(|s| Input(Field::Prompt, s)),
-                            ]
-                            .spacing(4),
-                        );
-                }
-
-                let needs_key = !f.kind.ends_with("Free") && !f.kind.starts_with("Local");
-                if needs_key {
-                    form_col = form_col.push(
-                        column![
-                            text("API 密钥（双凭据填 ID:Secret，编辑时留空保留原密钥）")
-                                .size(12)
-                                .color(theme::TEXT_MUTED),
-                            text_input("请输入密钥", &f.key)
-                                .style(theme::input)
-                                .padding(Padding::from([7, 10]))
-                                .secure(true)
-                                .on_input(|s| Input(Field::Key, s)),
-                        ]
-                        .spacing(4),
-                    );
-                }
-                form_col = form_col.push(row![
-                    button(text("保存配置").size(13))
-                        .padding(Padding::from([8, 18]))
-                        .style(theme::btn_primary)
-                        .on_press(Save),
-                ]);
-
-                body = body.push(h_divider()).push(card_wrap(form_col.into()));
-            }
-            4 => {
-                let local_is_default = c.default_ocr_id == "local-oar"
-                    || c.ocr_profiles
-                        .iter()
-                        .any(|p| p.id == c.default_ocr_id && p.provider == O::LocalOar);
-                let ocr_badge = if self.local_ocr.ready {
-                    let size_mb = self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0);
-                    if local_is_default {
-                        badge(format!("已启用 · {size_mb:.1} MB"), theme::badge_success)
-                    } else {
-                        badge(format!("已下载 · {size_mb:.1} MB"), theme::badge_accent)
-                    }
-                } else {
-                    badge("未下载".into(), theme::badge_warn)
-                };
-
-                let mut ocr_meta = column![
-                    text("使用本地识别模型可显著加快截图识别速度（通常快于云端识别），且无需联网、支持离线使用。")
-                        .size(13)
-                        .color(theme::TEXT_SECONDARY),
-                ]
-                .spacing(6);
-                if self.local_ocr.ready {
-                    ocr_meta = ocr_meta.push(
-                        text(format!(
-                            "加速方式：{}",
-                            friendly_accelerator_label(&self.local_ocr.accelerator)
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                    );
-                } else {
-                    ocr_meta = ocr_meta.push(
-                        text("支持国内高速镜像一键下载，无需代理（约 90 MB）。")
-                            .size(12.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                }
-
-                let mut ocr_actions = row![].spacing(8);
-                if !self.local_ocr.ready {
-                    ocr_actions = ocr_actions.push(
-                        button(
-                            text(if self.downloading_ocr {
-                                "下载中…"
-                            } else {
-                                "下载本地识别模型"
-                            })
-                            .size(13),
-                        )
-                        .padding(Padding::from([7, 14]))
-                        .style(theme::btn_primary)
-                        .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
-                    );
-                } else {
-                    if !local_is_default {
-                        ocr_actions = ocr_actions.push(
-                            button(text("设为默认识别").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_primary)
-                                .on_press(AddLocalOcr),
-                        );
-                    }
-                    ocr_actions = ocr_actions.push(
-                        button(
-                            text(if self.downloading_ocr {
-                                "下载中…"
-                            } else {
-                                "重新下载"
-                            })
-                            .size(13),
-                        )
-                        .padding(Padding::from([7, 14]))
-                        .style(theme::btn_secondary)
-                        .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
-                    );
-                    ocr_actions = ocr_actions.push(
-                        button(text("清理模型").size(13))
-                            .padding(Padding::from([7, 14]))
-                            .style(theme::btn_danger)
-                            .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
-                    );
-                }
-
-                let ocr_card = card_wrap(
-                    column![
-                        row![
-                            section_title("本地极速识别").width(Fill),
-                            ocr_badge,
-                        ]
-                        .align_y(Center),
-                        container(ocr_meta)
-                            .width(Fill)
-                            .padding(12)
-                            .style(theme::card_muted),
-                        ocr_actions.wrap(),
-                    ]
-                    .spacing(12)
-                    .into(),
-                );
-
-                let ecdict_path = scano_translate::default_ecdict_path();
-                let ecdict_ready = ecdict_path.as_ref().is_some_and(|p| p.is_file());
-                let ecdict_badge = if ecdict_ready {
-                    badge("已就绪".into(), theme::badge_accent)
-                } else {
-                    badge("未放置词库".into(), theme::badge_neutral)
-                };
-                let ecdict_path_str = ecdict_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "未知目录".into());
-                let ecdict_dir = ecdict_path
-                    .as_ref()
-                    .and_then(|p| p.parent())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(home);
-                let ecdict_card = card_wrap(
-                    column![
-                        row![
-                            section_title("离线英汉词典 (ECDICT)").width(Fill),
-                            ecdict_badge,
-                        ]
-                        .align_y(Center),
-                        container(
-                            column![
-                                text("将开源 ECDICT SQLite 词库文件 stardict.db 放入下方路径后即可 0ms 离线查词（含音标、四六级/雅思标签、词形变化）。")
-                                    .size(12.5)
-                                    .color(theme::TEXT_SECONDARY),
-                                text(format!("词库路径：{ecdict_path_str}"))
-                                    .size(12.5)
-                                    .font(Font::MONOSPACE)
-                                    .color(theme::TEXT_MUTED),
-                            ]
-                            .spacing(6),
-                        )
-                        .width(Fill)
-                        .padding(12)
-                        .style(theme::card_muted),
-                        row![
-                            button(text("打开词库目录").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(Open(ecdict_dir)),
-                            button(text("刷新状态").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_ghost)
-                                .on_press(RefreshOffline),
-                        ]
-                        .spacing(8),
-                    ]
-                    .spacing(12)
-                    .into(),
-                );
-
-                body = body
-                    .push(ocr_card)
-                    .push(h_divider())
-                    .push(ecdict_card);
-            }
-            5 => {
-                let results = self.history.search(&self.query);
-                let top_row = row![
-                    text_input("搜索原文或译文…", &self.query)
-                        .style(theme::input)
-                        .size(14)
-                        .padding(Padding::from([9, 12]))
-                        .on_input(Search)
-                        .width(Fill),
-                    text(format!("{} 条", results.len()))
-                        .size(12.5)
-                        .color(theme::TERTIARY),
-                    button(text("清空全部").size(13).color(theme::SECONDARY))
-                        .padding(Padding::from([7, 12]))
-                        .style(theme::btn_ghost)
-                        .on_press(Clear),
-                ]
-                .spacing(10)
-                .align_y(Center);
-                body = body.push(top_row);
-
-                if results.is_empty() {
-                    body = body.push(
-                        container(
-                            text("暂无匹配的翻译历史记录。")
-                                .size(15)
-                                .color(theme::SECONDARY),
-                        )
-                        .padding(Padding::from([32, 0])),
-                    );
-                } else {
-                    let slivers = [Tide::Listening, Tide::Speaking, Tide::Idle];
-                    let mut list = column![].width(Fill);
-                    for (i, h) in results.iter().enumerate() {
-                        let flat_src: String = h
-                            .source_text
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let src = if flat_src.chars().count() > 78 {
-                            format!("{}…", flat_src.chars().take(78).collect::<String>())
-                        } else {
-                            flat_src
-                        };
-                        let sliver = container(text(""))
-                            .width(3)
-                            .height(34)
-                            .style(theme::tide_sliver(slivers[i % 3]));
-                        let mut col = column![
-                            text(src)
-                                .size(theme::HISTORY_ITEM_SIZE)
-                                .color(theme::INK),
-                        ]
-                        .spacing(4)
-                        .width(Fill);
-                        if let Some(r) = h.results.first() {
-                            let flat_dst: String = r
-                                .translated_text
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            let dst = if flat_dst.chars().count() > 96 {
-                                format!("{}…", flat_dst.chars().take(96).collect::<String>())
-                            } else {
-                                flat_dst
-                            };
-                            col = col.push(
-                                text(format!("{} · {}", r.provider_name, dst))
-                                    .size(13)
-                                    .color(theme::SECONDARY),
-                            );
-                        }
-                        list = list
-                            .push(
-                                container(
-                                    row![sliver, col]
-                                        .spacing(14)
-                                        .align_y(Center)
-                                        .width(Fill),
-                                )
-                                .width(Fill)
-                                .padding(Padding::from([14, 2])),
-                            )
-                            .push(h_divider());
-                    }
-                    body = body.push(list);
-                }
-                body = body.push(container(text("")).height(60));
-            }
-            _ => {
-                let data_dir = data();
-                let about_card = container(
-                    column![
-                        row![
-                            text("Scano")
-                                .size(theme::BRAND_LARGE_SIZE)
-                                .font(theme::ui_semibold())
-                                .color(theme::INK),
-                            badge(
-                                format!("v{}", env!("CARGO_PKG_VERSION")),
-                                theme::badge_accent,
-                            ),
-                        ]
-                        .spacing(10)
-                        .align_y(Center),
-                        text("跨平台原位截图翻译与浮窗查词工具")
-                            .size(14)
-                            .color(theme::TEXT_SECONDARY),
-                        h_divider(),
-                        row![
-                            button(text("打开数据目录").size(13))
-                                .padding(Padding::from([7, 14]))
-                                .style(theme::btn_secondary)
-                                .on_press(Open(data_dir)),
-                        ],
-                    ]
-                    .spacing(14),
-                )
-                .max_width(540)
-                .width(Fill)
-                .padding(24)
-                .style(theme::card);
-
-                body = body.push(container(about_card).width(Fill).center_x(Fill));
-            }
-        }
+        let page_content = match self.page {
+            0 => self.view_general_page(c),
+            1 => self.view_hotkeys_page(c),
+            2 => self.view_providers_page(c, false),
+            3 => self.view_providers_page(c, true),
+            4 => self.view_offline_page(c),
+            5 => self.view_history_page(),
+            _ => self.view_about_page(),
+        };
+        let body = container(page_content)
+            .width(Fill)
+            .padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 0.0 });
 
         let titlebar = row![
-            mouse_area(container(text("")).width(Fill).height(Fill))
-                .on_press(DragWindow)
-                .on_double_click(MaximizeWindow)
-                .on_right_press(ShowWindowMenu),
+            theme::drag_strip(DragWindow, MaximizeWindow, ShowWindowMenu),
             window_controls(MinimizeWindow, MaximizeWindow, CloseWindow, false),
         ]
         .height(46)
-        .padding(Padding {
-            top: 8.0,
-            right: 12.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
+        .padding(Padding { top: 8.0, right: 12.0, bottom: 0.0, left: 0.0 })
         .align_y(Center);
 
         let header = text(PAGES[self.page])
@@ -2190,15 +1161,869 @@ impl SettingsState {
         let main_body = container(main_col)
             .width(Fill)
             .height(Fill)
-            .padding(Padding {
-                top: 4.0,
-                right: 28.0,
-                bottom: 20.0,
-                left: 28.0,
-            });
+            .padding(Padding { top: 4.0, right: 28.0, bottom: 20.0, left: 28.0 });
         let main_pane = column![titlebar, main_body].width(Fill).height(Fill);
 
         theme::wrap_window_frame(row![sidebar, v_divider, main_pane].width(Fill).height(Fill))
+    }
+
+    fn view_general_page<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
+        let path = AppConfig::default_path().unwrap_or_default();
+        let behavior_card = card_wrap(
+            column![
+                section_title("基础"),
+                checkbox(self.auto)
+                    .label("开机自动启动")
+                    .style(theme::checkbox)
+                    .on_toggle(Auto),
+                h_divider(),
+                row![
+                    text("正文字号").size(14).color(theme::TEXT_PRIMARY).width(Fill),
+                    [("小", 15u8), ("标准", 18u8), ("大", 21u8), ("特大", 24u8)]
+                        .into_iter()
+                        .fold(row![].spacing(6), |r, (lbl, sz)| {
+                            r.push(
+                                button(text(lbl).size(12.5))
+                                    .padding(Padding::from([6, 12]))
+                                    .style(if c.general.font_size == sz {
+                                        theme::btn_primary
+                                    } else {
+                                        theme::btn_secondary
+                                    })
+                                    .on_press(FontSize(sz)),
+                            )
+                        }),
+                ]
+                .spacing(8)
+                .align_y(Center),
+                h_divider(),
+                row![
+                    text("历史记录上限").size(14).color(theme::TEXT_PRIMARY).width(Fill),
+                    text_input("200", &self.limit)
+                        .style(theme::input)
+                        .padding(Padding::from([6, 10]))
+                        .on_input(Limit)
+                        .width(92),
+                    button(text("保存").size(12.5))
+                        .padding(Padding::from([6, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press(SaveLimit),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            ]
+            .spacing(12)
+            .into(),
+        );
+
+        let pin_presets: [&str; 6] = ["#1D4ED8", "#0E7490", "#6D28D9", "#C2410C", "#15803D", "#1F1E1B"];
+        let active_hex = theme::normalize_hex_rgb(&c.general.pin_shadow_color)
+            .unwrap_or_else(|| "#1D4ED8".into());
+        let swatches = pin_presets.into_iter().fold(row![].spacing(8).align_y(Center), |r, hex| {
+            let (cr, cg, cb) = theme::parse_hex_rgb(hex).unwrap_or((0x1D, 0x4E, 0xD8));
+            let selected = active_hex.eq_ignore_ascii_case(hex);
+            r.push(
+                button(Space::new().width(18).height(18))
+                    .padding(0)
+                    .style(move |_, status| {
+                        let hovered = matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(iced::Background::Color(theme::rgba(cr, cg, cb, 1.0))),
+                            border: iced::Border {
+                                color: if selected {
+                                    theme::INK
+                                } else if hovered {
+                                    theme::SECONDARY
+                                } else {
+                                    theme::rgba(0, 0, 0, 0.18)
+                                },
+                                width: if selected { 2.2 } else { 1.0 },
+                                radius: 9.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(PinShadowPreset(hex)),
+            )
+        });
+
+        let pin_card = card_wrap(
+            column![
+                section_title("贴图"),
+                row![
+                    text("阴影颜色").size(14).color(theme::TEXT_PRIMARY).width(Fill),
+                    swatches,
+                    text_input("#1D4ED8", &self.pin_shadow_input)
+                        .style(theme::input)
+                        .padding(Padding::from([5, 8]))
+                        .on_input(PinShadowInput)
+                        .width(92),
+                    button(text("应用").size(12.5))
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::btn_secondary)
+                        .on_press(SavePinShadow),
+                ]
+                .spacing(8)
+                .align_y(Center),
+                h_divider(),
+                row![
+                    text("圆角").size(14).color(theme::TEXT_PRIMARY).width(Fill),
+                    button(text("-").size(14))
+                        .padding(Padding::from([4, 10]))
+                        .style(theme::btn_secondary)
+                        .on_press(PinCornerStep(-2)),
+                    text_input("8", &self.pin_corner_input)
+                        .style(theme::input)
+                        .padding(Padding::from([5, 8]))
+                        .on_input(PinCornerInput)
+                        .width(56),
+                    text("px").size(13).color(theme::TEXT_MUTED),
+                    button(text("+").size(14))
+                        .padding(Padding::from([4, 10]))
+                        .style(theme::btn_secondary)
+                        .on_press(PinCornerStep(2)),
+                    button(text("应用").size(12.5))
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::btn_secondary)
+                        .on_press(SavePinCorner),
+                ]
+                .spacing(6)
+                .align_y(Center),
+                h_divider(),
+                row![
+                    text("保存位置").size(14).color(theme::TEXT_PRIMARY).width(Fill),
+                    text_input("默认图片目录", &self.pin_save_dir_input)
+                        .style(theme::input)
+                        .padding(Padding::from([6, 10]))
+                        .on_input(PinSaveDirInput)
+                        .width(210),
+                    button(text("打开").size(12.5))
+                        .padding(Padding::from([6, 10]))
+                        .style(theme::btn_ghost)
+                        .on_press(Open(if c.general.pin_save_dir.trim().is_empty() {
+                            crate::pin::default_save_dir()
+                        } else {
+                            PathBuf::from(c.general.pin_save_dir.trim())
+                        })),
+                    button(text("应用").size(12.5))
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::btn_secondary)
+                        .on_press(SavePinSaveDir),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            ]
+            .spacing(12)
+            .into(),
+        );
+
+        let proxy_modes = [
+            ("系统代理", ProxyMode::System),
+            ("直连", ProxyMode::Direct),
+            ("自定义", ProxyMode::Custom),
+        ]
+        .into_iter()
+        .fold(row![].spacing(6), |r, (lbl, mode)| {
+            r.push(
+                button(text(lbl).size(12.5))
+                    .padding(Padding::from([6, 12]))
+                    .style(if c.general.proxy_mode == mode {
+                        theme::btn_primary
+                    } else {
+                        theme::btn_secondary
+                    })
+                    .on_press(SetProxyMode(mode)),
+            )
+        });
+        let mut net_col = column![
+            section_title("代理"),
+            row![
+                text("代理模式").size(14).color(theme::TEXT_PRIMARY).width(Fill),
+                proxy_modes,
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ]
+        .spacing(12);
+        if c.general.proxy_mode == ProxyMode::Custom {
+            net_col = net_col.push(h_divider()).push(
+                row![
+                    text("代理地址").size(14).color(theme::TEXT_PRIMARY).width(Fill),
+                    text_input("http://127.0.0.1:7890", &self.custom_proxy_input)
+                        .style(theme::input)
+                        .padding(Padding::from([6, 10]))
+                        .on_input(CustomProxyInput)
+                        .width(220),
+                    button(text("应用").size(12.5))
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::btn_secondary)
+                        .on_press(SaveCustomProxy),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
+        let network_card = card_wrap(net_col.into());
+
+        let config_dir: PathBuf = path.parent().unwrap_or(&path).into();
+        let backup_card = card_wrap(
+            column![
+                section_title("备份"),
+                row![
+                    button(text("导出配置").size(12.5))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_primary)
+                        .on_press(Export(true)),
+                    button(text("导出（含密钥）").size(12.5))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press(Export(false)),
+                    button(text("导入配置").size(12.5))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press(Import),
+                    button(text("打开配置目录").size(12.5))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_ghost)
+                        .on_press(Open(config_dir)),
+                ]
+                .spacing(8)
+                .wrap(),
+            ]
+            .spacing(12)
+            .into(),
+        );
+
+        column![
+            behavior_card,
+            h_divider(),
+            pin_card,
+            h_divider(),
+            network_card,
+            h_divider(),
+            backup_card,
+        ]
+        .spacing(12)
+        .width(Fill)
+        .into()
+    }
+
+    fn view_hotkeys_page<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
+        let mut rows = column![
+            row![
+                section_title("快捷键").width(Fill),
+                button(text("恢复默认").size(12.5))
+                    .padding(Padding::from([5, 12]))
+                    .style(theme::btn_secondary)
+                    .on_press(ResetHotkeys),
+            ]
+            .align_y(Center),
+        ]
+        .spacing(12);
+
+        for (idx, (label, value)) in [
+            ("截图翻译", c.hotkeys.capture_translate.as_str()),
+            ("截图识字", c.hotkeys.capture_ocr.as_str()),
+            ("文本翻译窗口", c.hotkeys.text_popup.as_str()),
+            ("翻译后贴图", c.hotkeys.pin_overlay.as_str()),
+        ]
+        .into_iter()
+        .enumerate()
+        .skip(if cfg!(windows) { 0 } else { 3 })
+        {
+            let recording = self.recording_hotkey == Some(idx);
+            let display = if recording {
+                "请按下快捷键…（Esc 取消）"
+            } else if value.is_empty() {
+                "未设置（点击录制）"
+            } else {
+                value
+            };
+            let rec_btn = button(
+                text(display).size(13).color(if recording {
+                    iced::Color::WHITE
+                } else if value.is_empty() {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::TEXT_PRIMARY
+                }),
+            )
+            .width(220)
+            .padding(Padding::from([7, 12]))
+            .style(if recording { theme::btn_primary } else { theme::btn_secondary })
+            .on_press(StartRecordHotkey(idx));
+
+            let mut line = row![
+                text(label).size(14).width(108).color(theme::TEXT_PRIMARY),
+                rec_btn,
+            ]
+            .spacing(10)
+            .align_y(Center);
+            if !value.is_empty() {
+                line = line.push(
+                    button(text("清除").size(12))
+                        .padding(Padding::from([5, 10]))
+                        .style(theme::btn_ghost)
+                        .on_press(ClearHotkey(idx)),
+                );
+            }
+            rows = rows.push(line);
+        }
+
+        let mut col = column![card_wrap(rows.into())].spacing(12).width(Fill);
+        #[cfg(not(windows))]
+        {
+            let mut cmd_list = column![
+                text("GNOME 自定义快捷键命令").size(15).color(theme::TEXT_PRIMARY),
+                text("在系统设置 → 键盘 → 自定义快捷键中绑定以下命令")
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(10);
+
+            for ((label, cmd), key) in hotkeys::recommended_linux_commands()
+                .into_iter()
+                .zip([
+                    &c.hotkeys.capture_translate,
+                    &c.hotkeys.capture_ocr,
+                    &c.hotkeys.text_popup,
+                ])
+            {
+                let key_label = if key.is_empty() { "未设置".to_string() } else { key.clone() };
+                cmd_list = cmd_list.push(
+                    row![
+                        text(label).size(14).width(92).color(theme::TEXT_PRIMARY),
+                        badge(key_label, theme::badge_neutral),
+                        container(text(cmd.clone()).size(13).font(Font::MONOSPACE).color(theme::TEXT_SECONDARY))
+                            .width(Fill)
+                            .padding(Padding::from([6, 10]))
+                            .style(theme::card_muted),
+                        button(text("复制").size(13))
+                            .padding(Padding::from([6, 12]))
+                            .style(theme::btn_secondary)
+                            .on_press(CopyCommand(cmd)),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                );
+            }
+
+            let portal_card = card_wrap(
+                column![
+                    text("Wayland 权限与 Portal").size(15).color(theme::TEXT_PRIMARY),
+                    row![
+                        button(text("授权 Wayland 截屏权限").size(13))
+                            .padding(Padding::from([8, 14]))
+                            .style(theme::btn_primary)
+                            .on_press(AuthorizeScreenshot),
+                        button(text("配置 Portal 全局快捷键").size(13))
+                            .padding(Padding::from([8, 14]))
+                            .style(theme::btn_secondary)
+                            .on_press(Portal),
+                    ]
+                    .spacing(8)
+                    .wrap(),
+                    text("提示：从应用菜单打开 Scano 并点击「授权 Wayland 截屏权限」一次后，未开终端时直接按快捷键也可静默截图。")
+                        .size(12)
+                        .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(12)
+                .into(),
+            );
+            col = col.push(card_wrap(cmd_list.into())).push(portal_card);
+        }
+        col.into()
+    }
+
+    fn view_providers_page<'a>(&'a self, c: &'a AppConfig, ocr: bool) -> Element<'a, Event> {
+        let items: Vec<_> = if ocr {
+            c.ocr_profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, &p.id, format!("{:?}", p.provider), p.id == c.default_ocr_id))
+                .collect()
+        } else {
+            c.translate_profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, &p.id, format!("{:?}", p.provider), p.id == c.screenshot_default_id))
+                .collect()
+        };
+
+        let mut list_col = column![
+            row![
+                section_title(if ocr { "已启用识别引擎" } else { "已启用翻译源" }).width(Fill),
+                badge(format!("{} 项", items.len()), theme::badge_neutral),
+            ]
+            .align_y(Center),
+            text(if ocr {
+                "优先使用默认引擎，失败后按列表顺序自动回落"
+            } else {
+                "截图翻译与主窗口默认源可分别指定，失败后按列表顺序自动回落"
+            })
+            .size(12)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(10)
+        .width(Fill);
+
+        if ocr && !crate::pipeline::prefer_local_ocr(c) {
+            let tip = if self.local_ocr.ready {
+                "提示：本地极速识别已就绪，将其设为默认可显著加快截图识别速度并支持离线使用。"
+            } else {
+                "提示：前往「离线能力」下载本地极速识别模型，可显著加快截图识别速度并支持离线使用。"
+            };
+            list_col = list_col.push(
+                container(text(tip).size(12.5).color(theme::TEXT_SECONDARY))
+                    .width(Fill)
+                    .padding(Padding::from([8, 12]))
+                    .style(theme::card_muted),
+            );
+        }
+
+        for (i, name, kind, default) in items {
+            let builtin = !ocr && BUILTIN_FREE_TRANSLATORS.iter()
+                .any(|&(_, k)| k == c.translate_profiles[i].provider);
+            let popup_allowed = !ocr && kind != "YoudaoFree";
+            let is_popup_default = popup_allowed
+                && c.popup_enabled_ids.first().map(String::as_str) == Some(name.as_str());
+            let (title, subtitle) = profile_display_title(name, &kind, ocr);
+            let mut row1 = row![text(title).size(14).color(theme::TEXT_PRIMARY)]
+                .spacing(8)
+                .align_y(Center)
+                .width(Fill);
+            if let Some(sub) = subtitle {
+                row1 = row1.push(text(sub).size(12).color(theme::TEXT_MUTED));
+            }
+            if default {
+                row1 = row1.push(badge(
+                    if ocr { "默认".into() } else { "截图默认".into() },
+                    theme::badge_accent,
+                ));
+            }
+            if is_popup_default {
+                row1 = row1.push(badge("主窗默认".into(), theme::badge_neutral));
+            }
+            row1 = row1.push(Space::new().width(Fill));
+            if !ocr {
+                row1 = row1.push(
+                    button(text("测试连通").size(12))
+                        .padding(Padding::from([4, 10]))
+                        .style(theme::btn_secondary)
+                        .on_press(Action(i, Op::Probe)),
+                );
+            }
+
+            let default_btn_label = if ocr {
+                if default { "当前默认" } else { "设为默认" }
+            } else if default {
+                "当前截图默认"
+            } else {
+                "设截图默认"
+            };
+            let mut left_ops = row![
+                button(text(default_btn_label).size(12))
+                    .padding(Padding::from([4, 8]))
+                    .style(theme::btn_secondary)
+                    .on_press_maybe((!default).then_some(Action(i, Op::Default))),
+            ]
+            .spacing(6)
+            .align_y(Center);
+            if popup_allowed {
+                left_ops = left_ops.push(
+                    button(text(if is_popup_default { "当前主窗默认" } else { "设主窗默认" }).size(12))
+                        .padding(Padding::from([4, 8]))
+                        .style(theme::btn_secondary)
+                        .on_press_maybe((!is_popup_default).then_some(Action(i, Op::Popup))),
+                );
+            }
+
+            let actions = row![
+                button(text("上移").size(12))
+                    .padding(Padding::from([4, 8]))
+                    .style(theme::btn_ghost)
+                    .on_press(Action(i, Op::Up)),
+                button(text("下移").size(12))
+                    .padding(Padding::from([4, 8]))
+                    .style(theme::btn_ghost)
+                    .on_press(Action(i, Op::Down)),
+                button(text("编辑").size(12))
+                    .padding(Padding::from([4, 8]))
+                    .style(theme::btn_secondary)
+                    .on_press(Action(i, Op::Edit)),
+                button(text(if builtin { "停用" } else { "删除" }).size(12))
+                    .padding(Padding::from([4, 8]))
+                    .style(theme::btn_danger)
+                    .on_press(Action(i, Op::Delete)),
+            ]
+            .spacing(4)
+            .align_y(Center);
+
+            let row2 = row![left_ops, Space::new().width(Fill), actions]
+                .spacing(8)
+                .align_y(Center)
+                .width(Fill);
+            list_col = list_col.push(
+                container(column![row1, row2].spacing(8).width(Fill))
+                    .width(Fill)
+                    .padding(Padding::from([10, 12]))
+                    .style(theme::card_muted),
+            );
+        }
+
+        let mut col = column![card_wrap(list_col.into())].spacing(12).width(Fill);
+        if !ocr {
+            let mut disabled = column![section_title("未启用的内置源")].spacing(8);
+            let mut any_disabled = false;
+            for (id, kind) in BUILTIN_FREE_TRANSLATORS {
+                if c.translate_profiles.iter().any(|p| p.provider == kind) {
+                    continue;
+                }
+                if any_disabled {
+                    disabled = disabled.push(h_divider());
+                }
+                any_disabled = true;
+                let clean = translate_provider_label(&format!("{kind:?}"))
+                    .trim_end_matches(" (免 Key)")
+                    .to_owned();
+                disabled = disabled.push(
+                    row![
+                        text(clean).size(13.5).color(theme::TEXT_PRIMARY).width(Fill),
+                        button(text("启用").size(12))
+                            .padding(Padding::from([4, 12]))
+                            .style(theme::btn_secondary)
+                            .on_press(AddQuickFree(id, kind)),
+                    ]
+                    .align_y(Center),
+                );
+            }
+            if any_disabled {
+                col = col.push(h_divider()).push(card_wrap(disabled.into()));
+            }
+        }
+
+        let f = &self.form;
+        let kinds: Vec<ProviderOption> = if ocr {
+            OCR.iter().map(|k| ProviderOption(format!("{k:?}"), true)).collect()
+        } else {
+            let providers: &[T] = if f.is_llm { &LLM } else { &TRADITIONAL };
+            providers.iter().map(|k| ProviderOption(format!("{k:?}"), false)).collect()
+        };
+        let selected_kind = Some(ProviderOption(f.kind.clone(), ocr));
+
+        let mut form_col = column![
+            row![
+                section_title(if f.editing.is_some() {
+                    if ocr { "编辑识别引擎" } else { "编辑翻译服务" }
+                } else if ocr {
+                    "添加识别引擎"
+                } else {
+                    "添加自定义翻译服务"
+                })
+                .width(Fill),
+                button(text("重置表单").size(12))
+                    .padding(Padding::from([5, 10]))
+                    .style(theme::btn_ghost)
+                    .on_press(New),
+            ]
+            .align_y(Center),
+        ]
+        .spacing(12)
+        .width(Fill);
+
+        if !ocr {
+            let category = |label: &'static str, llm| {
+                button(text(label).size(12.5))
+                    .padding(Padding::from([6, 12]))
+                    .style(if f.is_llm == llm { theme::btn_primary } else { theme::btn_secondary })
+                    .on_press(TranslateCategory(llm))
+            };
+            form_col = form_col.push(row![
+                category("传统翻译 API", false),
+                category("大模型 (LLM)", true),
+            ].spacing(8));
+        }
+        form_col = form_col.push(
+            row![
+                column![
+                    text("显示名称").size(12).color(theme::TEXT_MUTED),
+                    text_input("例如：DeepL / OpenAI", &f.name)
+                        .style(theme::input)
+                        .padding(Padding::from([7, 10]))
+                        .on_input(|s| Input(Field::Name, s))
+                        .width(Fill),
+                ]
+                .spacing(4)
+                .width(Fill),
+                column![
+                    text("服务类型").size(12).color(theme::TEXT_MUTED),
+                    pick_list(kinds, selected_kind, |opt| Provider(opt.0))
+                        .style(theme::pick_list)
+                        .menu_style(theme::menu)
+                        .padding(Padding::from([7, 10]))
+                        .width(240),
+                ]
+                .spacing(4),
+            ]
+            .spacing(10)
+            .align_y(Center),
+        );
+
+        if !ocr && f.is_llm {
+            form_col = form_col
+                .push(
+                    row![
+                        column![
+                            text("接口地址 (Base URL)").size(12).color(theme::TEXT_MUTED),
+                            text_input("https://api.openai.com/v1", &f.url)
+                                .style(theme::input)
+                                .padding(Padding::from([7, 10]))
+                                .on_input(|s| Input(Field::Url, s))
+                                .width(Fill),
+                        ]
+                        .spacing(4)
+                        .width(Fill),
+                        column![
+                            text("模型名称 (Model)").size(12).color(theme::TEXT_MUTED),
+                            text_input("例如：gpt-4o-mini / qwen2.5:3b", &f.model)
+                                .style(theme::input)
+                                .padding(Padding::from([7, 10]))
+                                .on_input(|s| Input(Field::Model, s))
+                                .width(Fill),
+                        ]
+                        .spacing(4)
+                        .width(Fill),
+                    ]
+                    .spacing(10),
+                )
+                .push(
+                    column![
+                        text("系统提示词（支持 {from} / {to} 占位符）")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                        text_input("留空使用默认提示词", &f.prompt)
+                            .style(theme::input)
+                            .padding(Padding::from([7, 10]))
+                            .on_input(|s| Input(Field::Prompt, s)),
+                    ]
+                    .spacing(4),
+                );
+        }
+
+        if !f.kind.ends_with("Free") && !f.kind.starts_with("Local") {
+            form_col = form_col.push(
+                column![
+                    text("API 密钥（双凭据填 ID:Secret，编辑时留空保留原密钥）")
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                    text_input("请输入密钥", &f.key)
+                        .style(theme::input)
+                        .padding(Padding::from([7, 10]))
+                        .secure(true)
+                        .on_input(|s| Input(Field::Key, s)),
+                ]
+                .spacing(4),
+            );
+        }
+        form_col = form_col.push(row![
+            button(text("保存配置").size(13))
+                .padding(Padding::from([8, 18]))
+                .style(theme::btn_primary)
+                .on_press(Save),
+        ]);
+
+        col.push(h_divider()).push(card_wrap(form_col.into())).into()
+    }
+
+    fn view_offline_page<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
+        let local_is_default = crate::pipeline::prefer_local_ocr(c);
+        let ocr_badge = if self.local_ocr.ready {
+            let size_mb = self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0);
+            if local_is_default {
+                badge(format!("已启用 · {size_mb:.1} MB"), theme::badge_success)
+            } else {
+                badge(format!("已下载 · {size_mb:.1} MB"), theme::badge_accent)
+            }
+        } else {
+            badge("未下载".into(), theme::badge_warn)
+        };
+
+        let mut ocr_meta = column![
+            text("使用本地识别模型可显著加快截图识别速度（通常快于云端识别），且无需联网、支持离线使用。")
+                .size(13)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(6);
+        if self.local_ocr.ready {
+            ocr_meta = ocr_meta.push(
+                text(format!("加速方式：{}", friendly_accelerator_label(&self.local_ocr.accelerator)))
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        } else {
+            ocr_meta = ocr_meta.push(
+                text("支持国内高速镜像一键下载，无需代理（约 90 MB）。")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+
+        let mut ocr_actions = row![].spacing(8);
+        if !self.local_ocr.ready {
+            ocr_actions = ocr_actions.push(
+                button(text(if self.downloading_ocr { "下载中…" } else { "下载本地识别模型" }).size(13))
+                    .padding(Padding::from([7, 14]))
+                    .style(theme::btn_primary)
+                    .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
+            );
+        } else {
+            if !local_is_default {
+                ocr_actions = ocr_actions.push(
+                    button(text("设为默认识别").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_primary)
+                        .on_press(AddLocalOcr),
+                );
+            }
+            ocr_actions = ocr_actions
+                .push(
+                    button(text(if self.downloading_ocr { "下载中…" } else { "重新下载" }).size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
+                )
+                .push(
+                    button(text("清理模型").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_danger)
+                        .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
+                );
+        }
+
+        let ocr_card = card_wrap(
+            column![
+                row![section_title("本地极速识别").width(Fill), ocr_badge].align_y(Center),
+                container(ocr_meta).width(Fill).padding(12).style(theme::card_muted),
+                ocr_actions.wrap(),
+            ]
+            .spacing(12)
+            .into(),
+        );
+
+        let ecdict_path = scano_translate::default_ecdict_path();
+        let ecdict_ready = ecdict_path.as_ref().is_some_and(|p| p.is_file());
+        let ecdict_badge = if ecdict_ready {
+            badge("已就绪".into(), theme::badge_accent)
+        } else {
+            badge("未放置词库".into(), theme::badge_neutral)
+        };
+        let ecdict_path_str = ecdict_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "未知目录".into());
+        let ecdict_dir = ecdict_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .unwrap_or_else(home);
+        let ecdict_card = card_wrap(
+            column![
+                row![section_title("离线英汉词典 (ECDICT)").width(Fill), ecdict_badge].align_y(Center),
+                container(
+                    column![
+                        text("将开源 ECDICT SQLite 词库文件 stardict.db 放入下方路径后即可 0ms 离线查词（含音标、四六级/雅思标签、词形变化）。")
+                            .size(12.5)
+                            .color(theme::TEXT_SECONDARY),
+                        text(format!("词库路径：{ecdict_path_str}"))
+                            .size(12.5)
+                            .font(Font::MONOSPACE)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(6),
+                )
+                .width(Fill)
+                .padding(12)
+                .style(theme::card_muted),
+                row![
+                    button(text("打开词库目录").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press(Open(ecdict_dir)),
+                    button(text("刷新状态").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_ghost)
+                        .on_press(RefreshOffline),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12)
+            .into(),
+        );
+
+        column![ocr_card, h_divider(), ecdict_card].spacing(12).width(Fill).into()
+    }
+
+    fn view_history_page(&self) -> Element<'_, Event> {
+        let results = self.history.search(&self.query);
+        let top_row = row![
+            text_input("搜索原文或译文…", &self.query)
+                .style(theme::input)
+                .size(14)
+                .padding(Padding::from([9, 12]))
+                .on_input(Search)
+                .width(Fill),
+            text(format!("{} 条", results.len())).size(12.5).color(theme::TERTIARY),
+            button(text("清空全部").size(13).color(theme::SECONDARY))
+                .padding(Padding::from([7, 12]))
+                .style(theme::btn_ghost)
+                .on_press(Clear),
+        ]
+        .spacing(10)
+        .align_y(Center);
+
+        let content: Element<'_, Event> = if results.is_empty() {
+            container(text("暂无匹配的翻译历史记录。").size(15).color(theme::SECONDARY))
+                .padding(Padding::from([32, 0]))
+                .into()
+        } else {
+            theme::history_list(&results, 78, 96, None::<fn(String) -> Event>)
+        };
+
+        column![top_row, content, container(text("")).height(60)]
+            .spacing(12)
+            .width(Fill)
+            .into()
+    }
+
+    fn view_about_page(&self) -> Element<'_, Event> {
+        let about_card = container(
+            column![
+                row![
+                    text("Scano")
+                        .size(theme::BRAND_LARGE_SIZE)
+                        .font(theme::ui_semibold())
+                        .color(theme::INK),
+                    badge(format!("v{}", env!("CARGO_PKG_VERSION")), theme::badge_accent),
+                ]
+                .spacing(10)
+                .align_y(Center),
+                text("跨平台原位截图翻译与浮窗查词工具").size(14).color(theme::TEXT_SECONDARY),
+                h_divider(),
+                row![
+                    button(text("打开数据目录").size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_secondary)
+                        .on_press(Open(data())),
+                ],
+            ]
+            .spacing(14),
+        )
+        .max_width(540)
+        .width(Fill)
+        .padding(24)
+        .style(theme::card);
+
+        container(about_card).width(Fill).center_x(Fill).into()
     }
 }
 

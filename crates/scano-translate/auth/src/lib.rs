@@ -2,12 +2,46 @@
 use hmac::{Hmac, Mac};
 use sha2::{Sha256, Digest};
 use time::OffsetDateTime;
+use std::fmt::Write as _;
 use std::time::Instant;
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, ClientBuilder, RequestBuilder};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-fn hash(s: &str) -> String { hex::encode(Sha256::digest(s)) }
+pub fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub fn apply_proxy(builder: ClientBuilder) -> ClientBuilder {
+    let cfg = scano_core::config::runtime_proxy();
+    match cfg.mode {
+        scano_core::config::ProxyMode::Direct => builder.no_proxy(),
+        scano_core::config::ProxyMode::Custom => {
+            if !cfg.custom_proxy.is_empty()
+                && let Ok(proxy) = reqwest::Proxy::all(&cfg.custom_proxy)
+            {
+                builder.no_proxy().proxy(proxy)
+            } else {
+                builder.no_proxy()
+            }
+        }
+        scano_core::config::ProxyMode::System => {
+            if let Some(url) = scano_core::config::detect_desktop_system_proxy()
+                && let Ok(proxy) = reqwest::Proxy::all(&url)
+            {
+                return builder.proxy(proxy);
+            }
+            builder
+        }
+    }
+}
+
+fn hash(s: &str) -> String { hex_encode(Sha256::digest(s)) }
 pub fn v3(id: &str, key: &str, q: &str, salt: &str, t: &str) -> String {
     let n = q.chars().count();
     let input =
@@ -41,7 +75,7 @@ pub fn tc3(key: &str, service: &str, body: &str, now: OffsetDateTime)
         format!("TC3-HMAC-SHA256\n{ts}\n{date}/{service}/tc3_request\n{}",hash(&canonical));
     let dated = mac(format!("TC3{key}").as_bytes(), &date);
     let signing = mac(&mac(&dated, service), "tc3_request");
-    hex::encode(mac(&signing, &input))
+    hex_encode(mac(&signing, &input))
 }
 pub fn tencent(http: &Client, id: &str, key: &str, service: &str,
     action: &str, version: &str, payload: Value) -> RequestBuilder {

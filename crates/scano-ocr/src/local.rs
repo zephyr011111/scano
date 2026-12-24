@@ -401,7 +401,7 @@ impl FastRecognizer {
         }
     }
 
-    fn recognize_crops(&self, crops: &[image::RgbImage]) -> Result<Vec<(String, f32)>, OcrError> {
+    fn recognize_crops(&self, crops: &[&image::RgbImage]) -> Result<Vec<(String, f32)>, OcrError> {
         if crops.is_empty() {
             return Ok(Vec::new());
         }
@@ -430,7 +430,7 @@ impl FastRecognizer {
         let mut out = vec![(String::new(), 0.0f32); crops.len()];
         for (bucket_w, indices) in merged {
             for chunk in indices.chunks(self.max_batch) {
-                let refs: Vec<&image::RgbImage> = chunk.iter().map(|&i| &crops[i]).collect();
+                let refs: Vec<&image::RgbImage> = chunk.iter().map(|&i| crops[i]).collect();
                 let res = self.run_bucket(&refs, bucket_w)?;
                 for (&orig_idx, item) in chunk.iter().zip(res) {
                     out[orig_idx] = item;
@@ -1154,11 +1154,11 @@ fn predict_rgb_with_stream(
             select_priority_indices(&valid_rects),
         ) {
             let mut is_priority = vec![false; valid_crops.len()];
-            let first_crops: Vec<image::RgbImage> = priority
+            let first_crops: Vec<&image::RgbImage> = priority
                 .iter()
                 .map(|&i| {
                     is_priority[i] = true;
-                    valid_crops[i].clone()
+                    &valid_crops[i]
                 })
                 .collect();
             let first_res = loaded.rec.recognize_crops(&first_crops)?;
@@ -1184,16 +1184,15 @@ fn predict_rgb_with_stream(
             let rest_indices: Vec<usize> = (0..valid_crops.len())
                 .filter(|&i| !is_priority[i])
                 .collect();
-            let rest_crops: Vec<image::RgbImage> = rest_indices
-                .iter()
-                .map(|&i| valid_crops[i].clone())
-                .collect();
+            let rest_crops: Vec<&image::RgbImage> =
+                rest_indices.iter().map(|&i| &valid_crops[i]).collect();
             let rest_res = loaded.rec.recognize_crops(&rest_crops)?;
             for (idx, item) in rest_indices.into_iter().zip(rest_res) {
                 recognized[idx] = item;
             }
         } else {
-            recognized = loaded.rec.recognize_crops(&valid_crops)?;
+            let all_refs: Vec<&image::RgbImage> = valid_crops.iter().collect();
+            recognized = loaded.rec.recognize_crops(&all_refs)?;
         }
         let rec_ms = tr.elapsed().as_millis();
 

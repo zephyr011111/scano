@@ -13,24 +13,14 @@ fn endpoint(key: &str) -> &'static str {
         "https://api-free.deepl.com/v2/translate"
     } else { "https://api.deepl.com/v2/translate" }
 }
-fn encode(s: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char)
-        } else { write!(out,"%{b:02X}").unwrap() }
-    }
-    out
-}
 fn canonical(params: &BTreeMap<&str, &str>) -> String {
     params.iter().map(|(k, v)|
-                    format!("{}={}",encode(k),encode(v))).collect::<Vec<_>>().join("&")
+                    format!("{}={}", url_encode(k), url_encode(v))).collect::<Vec<_>>().join("&")
 }
 fn aliyun_sign(key: &str, query: &str) -> String {
     let mut mac =
         Hmac::<sha1::Sha1>::new_from_slice(format!("{key}&").as_bytes()).expect("HMAC accepts any key length");
-    mac.update(format!("POST&%2F&{}",encode(query)).as_bytes());
+    mac.update(format!("POST&%2F&{}", url_encode(query)).as_bytes());
     STANDARD.encode(mac.finalize().into_bytes())
 }
 fn aliyun_body(id: &str, key: &str, q: &str, from: &str, to: &str) -> String {
@@ -46,7 +36,7 @@ fn aliyun_body(id: &str, key: &str, q: &str, from: &str, to: &str) -> String {
                             ("SignatureNonce", &nonce), ("FormatType", "text"),
                             ("SourceLanguage", from), ("TargetLanguage", to),
                             ("SourceText", q), ("Scene", "general")]));
-    format!("{query}&Signature={}",encode(&aliyun_sign(key,&query)))
+    format!("{query}&Signature={}", url_encode(&aliyun_sign(key, &query)))
 }
 fn lang(code: &str, kind: Kind) -> String {
     let code =
@@ -234,12 +224,10 @@ pub fn build_translator(profile: &TranslateProfile, secret: Option<&str>)
                 profile.endpoint.as_deref(),
                 profile.model.as_deref()).ok()?),
             Kind::MicrosoftFree => Arc::new(MicrosoftFreeTranslator::new().ok()?),
-            Kind::TransmartFree => Arc::new(TransmartFreeTranslator::new().ok()?),
             Kind::VolcengineFree => Arc::new(VolcengineFreeTranslator::new().ok()?),
             Kind::YoudaoWebFree => Arc::new(YoudaoWebFreeTranslator::new().ok()?),
-            Kind::IcibaFree => Arc::new(IcibaFreeTranslator::new().ok()?),
             Kind::YandexFree => Arc::new(YandexFreeTranslator::new().ok()?),
-            Kind::LocalLlama | Kind::LocalNmt => return None,
+            Kind::TransmartFree | Kind::IcibaFree | Kind::LocalLlama | Kind::LocalNmt => return None,
             Kind::OpenAiCompat =>
                 Arc::new(OpenAiCompatTranslator::new(profile.endpoint.as_deref()?,
                                 key.into(), profile.model.clone()?, String::new()).ok()?),

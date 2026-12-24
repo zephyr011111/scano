@@ -3,7 +3,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use sha2::Sha256;
-use std::fmt::Write as _;
 use time::{Month, OffsetDateTime, Weekday};
 
 const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -17,17 +16,12 @@ const BILIBILI_SYSTEM_PROMPT: &str =
 
 const MS_SECRET_B64: &str =
     "oik6PdDdMnOXemTbwvMn9de/h9lFnfBaCWbGMMZqqoSaQaqUOqjVGm5NqsmjcBI1x+sS9ugjB55HEJWRiFXYFw==";
-const TRANSMART_ENDPOINT: &str = "https://transmart.qq.com/api/imt";
-const TRANSMART_CLIENT_KEY: &str =
-    "browser-chrome-110.0.0-Mac OS-df4bd4c5-a65d-44b2-a40f-42f34f3535f2-1677486696487";
-const TRANSMART_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36";
 const VOLCENGINE_ENDPOINT: &str = "https://translate.volcengine.com/crx/translate/v1/";
 const YOUDAO_WEB_ENDPOINT: &str = "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4";
 const YOUDAO_WEB_KEY_FROM: &str = "webdict";
 const YOUDAO_WEB_CLIENT: &str = "web";
 const YOUDAO_WEB_SIGN_KEY: &str = "Mk6hqtUp33DGGtoS63tTJbMUYjRrG1Lu";
 const YOUDAO_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-const ICIBA_ENDPOINT: &str = "https://ifanyi.iciba.com/index.php";
 const YANDEX_ENDPOINT: &str = "https://translate.yandex.net/api/v1/tr.json/translate";
 
 fn body_preview(body: &str) -> String {
@@ -57,16 +51,6 @@ async fn read_json(provider: &str, resp: reqwest::Response) -> Result<Value, Tra
     })
 }
 
-#[cfg(test)]
-fn contains_cjk(text: &str) -> bool {
-    text.chars().any(|c| {
-        matches!(
-            c,
-            '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
-        )
-    })
-}
-
 fn strip_think_blocks(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -82,18 +66,6 @@ fn strip_think_blocks(s: &str) -> String {
     }
     out.push_str(rest);
     out.trim().to_owned()
-}
-
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 fn format_rfc1123(dt: OffsetDateTime) -> String {
@@ -219,43 +191,19 @@ impl Translator for BilibiliFreeTranslator {
         if r.texts.is_empty() {
             return Ok(out);
         }
-        let active = non_empty_indices(&r.texts);
-        let mut results = r.texts.clone();
-        match active.as_slice() {
-            [] => {}
-            &[idx] => {
-                results[idx] = Self::translate_one(
-                    &self.http,
-                    &self.endpoint,
-                    &self.model,
-                    &r.from,
-                    &r.to,
-                    &r.texts[idx],
-                )
-                .await?;
+        let (results, _) = translate_concurrent(&r.texts, |text| {
+            let http = self.http.clone();
+            let endpoint = self.endpoint.clone();
+            let model = self.model.clone();
+            let from = r.from.clone();
+            let to = r.to.clone();
+            async move {
+                let translated =
+                    Self::translate_one(&http, &endpoint, &model, &from, &to, &text).await?;
+                Ok((translated, None))
             }
-            indices => {
-                let mut set = tokio::task::JoinSet::new();
-                for &idx in indices {
-                    let http = self.http.clone();
-                    let endpoint = self.endpoint.clone();
-                    let model = self.model.clone();
-                    let from = r.from.clone();
-                    let to = r.to.clone();
-                    let text = r.texts[idx].clone();
-                    set.spawn(async move {
-                        let translated =
-                            Self::translate_one(&http, &endpoint, &model, &from, &to, &text)
-                                .await?;
-                        Ok::<_, TranslateError>((idx, translated))
-                    });
-                }
-                while let Some(res) = set.join_next().await {
-                    let (idx, translated) = res??;
-                    results[idx] = translated;
-                }
-            }
-        }
+        })
+        .await?;
         out.translations = results;
         Ok(out)
     }
@@ -374,210 +322,7 @@ impl Translator for MicrosoftFreeTranslator {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Tencent Transmart (native batch)
-// ---------------------------------------------------------------------------
-
-fn transmart_lang(code: &str) -> &str {
-    match code {
-        "zh-CHS" | "zh-CN" | "zh-Hans" => "zh",
-        "auto" | "" => "auto",
-        other => other,
-    }
-}
-
-fn parse_transmart(v: &Value) -> Result<Vec<String>, TranslateError> {
-    if v.pointer("/header/ret_code").and_then(Value::as_str) != Some("succ") {
-        return Err(TranslateError::Message(format!(
-            "Transmart error: {}",
-            body_preview(&v.to_string())
-        )));
-    }
-    let items = v
-        .get("auto_translation")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-        .ok_or(TranslateError::Invalid("Transmart"))?;
-    items
-        .iter()
-        .map(|item| {
-            item.as_str()
-                .map(String::from)
-                .ok_or(TranslateError::Invalid("Transmart"))
-        })
-        .collect()
-}
-
-pub struct TransmartFreeTranslator(Client);
-
-impl TransmartFreeTranslator {
-    pub fn new() -> Result<Self, TranslateError> {
-        Ok(Self(client().build()?))
-    }
-}
-
-#[async_trait]
-impl Translator for TransmartFreeTranslator {
-    async fn translate(&self, r: &TranslateRequest) -> Response {
-        let mut out = response("transmart", "腾讯交互翻译");
-        if r.texts.is_empty() {
-            return Ok(out);
-        }
-        let active = non_empty_indices(&r.texts);
-        if active.is_empty() {
-            out.translations = r.texts.clone();
-            return Ok(out);
-        }
-        let texts: Vec<&str> = active.iter().map(|&i| r.texts[i].as_str()).collect();
-        let from_lang = if r.from.is_empty() || r.from == "auto" {
-            "auto"
-        } else {
-            transmart_lang(&r.from)
-        };
-        let body = json!({
-            "header": {
-                "fn": "auto_translation",
-                "client_key": TRANSMART_CLIENT_KEY
-            },
-            "type": "plain",
-            "model_category": "normal",
-            "source": {
-                "lang": from_lang,
-                "text_list": texts
-            },
-            "target": {
-                "lang": transmart_lang(&r.to)
-            }
-        });
-        let resp = self
-            .0
-            .post(TRANSMART_ENDPOINT)
-            .header("Accept", "application/json")
-            .header("User-Agent", TRANSMART_UA)
-            .header("Referer", "https://transmart.qq.com/zh-CN/index")
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await?;
-        let data = read_json("Transmart", resp).await?;
-        let translated = parse_transmart(&data)?;
-        if translated.len() != active.len() {
-            return Err(TranslateError::Invalid("Transmart"));
-        }
-        let mut results = r.texts.clone();
-        for (idx, text) in active.into_iter().zip(translated) {
-            results[idx] = text;
-        }
-        out.translations = results;
-        Ok(out)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. Kingsoft iCiba (concurrent per-paragraph)
-// ---------------------------------------------------------------------------
-
-pub fn iciba_sign(text: &str) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(b"6key_web_fanyiifanyiweb8hc9s98e");
-    hasher.update(text.trim().as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(16);
-    for b in &digest[..8] {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn iciba_lang(code: &str) -> &str {
-    match code {
-        "zh-CHS" | "zh-CN" | "zh-Hans" | "zh-CHT" | "zh-TW" | "zh-Hant" => "zh",
-        "auto" | "" => "auto",
-        other => other,
-    }
-}
-
-fn parse_iciba(v: &Value) -> Result<String, TranslateError> {
-    if v.get("status").and_then(Value::as_i64) != Some(1) {
-        return Err(TranslateError::Message(format!(
-            "iCiba error: {}",
-            body_preview(&v.to_string())
-        )));
-    }
-    v.pointer("/content/out")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .ok_or_else(|| {
-            TranslateError::Message(format!(
-                "iCiba missing output: {}",
-                body_preview(&v.to_string())
-            ))
-        })
-}
-
-pub struct IcibaFreeTranslator(Client);
-
-impl IcibaFreeTranslator {
-    pub fn new() -> Result<Self, TranslateError> {
-        Ok(Self(client().build()?))
-    }
-}
-
-#[async_trait]
-impl Translator for IcibaFreeTranslator {
-    async fn translate(&self, r: &TranslateRequest) -> Response {
-        let mut out = response("iciba", "金山词霸");
-        if r.texts.is_empty() {
-            return Ok(out);
-        }
-        let mut set = tokio::task::JoinSet::new();
-        for (i, s) in r.texts.iter().enumerate() {
-            if s.trim().is_empty() {
-                continue;
-            }
-            let http = self.0.clone();
-            let from = iciba_lang(&r.from).to_owned();
-            let to = iciba_lang(&r.to).to_owned();
-            let text = s.clone();
-            set.spawn(async move {
-                let sign = iciba_sign(&text);
-                let resp = http
-                    .post(ICIBA_ENDPOINT)
-                    .header("User-Agent", CHROME_UA)
-                    .header("Origin", "https://www.iciba.com")
-                    .header("Referer", "https://www.iciba.com/")
-                    .query(&[
-                        ("c", "trans"),
-                        ("m", "fy"),
-                        ("client", "6"),
-                        ("auth_user", "key_web_fanyi"),
-                        ("sign", sign.as_str()),
-                    ])
-                    .form(&[
-                        ("from", from.as_str()),
-                        ("to", to.as_str()),
-                        ("q", text.as_str()),
-                    ])
-                    .send()
-                    .await?;
-                let data = read_json("iCiba", resp).await?;
-                let translated = parse_iciba(&data)?;
-                Ok::<_, TranslateError>((i, translated))
-            });
-        }
-        let mut results = r.texts.clone();
-        while let Some(res) = set.join_next().await {
-            let (i, translated) = res??;
-            results[i] = translated;
-        }
-        out.translations = results;
-        Ok(out)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 5. Yandex Translate (Android API, concurrent per-paragraph)
+// 3. Yandex Translate (Android API, concurrent per-paragraph)
 // ---------------------------------------------------------------------------
 
 fn yandex_lang(code: &str) -> &str {
@@ -626,15 +371,11 @@ impl Translator for YandexFreeTranslator {
         if r.texts.is_empty() {
             return Ok(out);
         }
-        let mut set = tokio::task::JoinSet::new();
-        for (i, s) in r.texts.iter().enumerate() {
-            if s.trim().is_empty() {
-                continue;
-            }
+        let lang_pair = yandex_lang_pair(&r.from, &r.to);
+        let (results, detected) = translate_concurrent(&r.texts, |text| {
             let http = self.0.clone();
-            let lang_pair = yandex_lang_pair(&r.from, &r.to);
-            let text = s.clone();
-            set.spawn(async move {
+            let lang_pair = lang_pair.clone();
+            async move {
                 let id = format!("{}-0-0", uuid::Uuid::new_v4().simple());
                 let resp = http
                     .post(YANDEX_ENDPOINT)
@@ -649,17 +390,12 @@ impl Translator for YandexFreeTranslator {
                     .send()
                     .await?;
                 let data = read_json("Yandex", resp).await?;
-                let (translated, lang) = parse_yandex(&data)?;
-                Ok::<_, TranslateError>((i, translated, lang))
-            });
-        }
-        let mut results = r.texts.clone();
-        while let Some(res) = set.join_next().await {
-            let (i, translated, lang) = res??;
-            results[i] = translated;
-            out.detected_source_lang = out.detected_source_lang.or(lang);
-        }
+                parse_yandex(&data)
+            }
+        })
+        .await?;
         out.translations = results;
+        out.detected_source_lang = detected;
         Ok(out)
     }
 }
@@ -715,16 +451,13 @@ impl Translator for VolcengineFreeTranslator {
         if r.texts.is_empty() {
             return Ok(out);
         }
-        let mut set = tokio::task::JoinSet::new();
-        for (i, s) in r.texts.iter().enumerate() {
-            if s.trim().is_empty() {
-                continue;
-            }
+        let from = volcengine_lang(&r.from);
+        let to = volcengine_lang(&r.to);
+        let (results, _) = translate_concurrent(&r.texts, |text| {
             let http = self.0.clone();
-            let from = volcengine_lang(&r.from).to_owned();
-            let to = volcengine_lang(&r.to).to_owned();
-            let text = s.clone();
-            set.spawn(async move {
+            let from = from.to_owned();
+            let to = to.to_owned();
+            async move {
                 let resp = http
                     .post(VOLCENGINE_ENDPOINT)
                     .header("Accept", "application/json")
@@ -737,31 +470,19 @@ impl Translator for VolcengineFreeTranslator {
                     .send()
                     .await?;
                 let data = read_json("Volcengine", resp).await?;
-                let translated = parse_volcengine(&data)?;
-                Ok::<_, TranslateError>((i, translated))
-            });
-        }
-        let mut results = r.texts.clone();
-        while let Some(res) = set.join_next().await {
-            let (i, translated) = res??;
-            results[i] = translated;
-        }
+                Ok((parse_volcengine(&data)?, None))
+            }
+        })
+        .await?;
         out.translations = results;
         Ok(out)
     }
 }
 
-// ── 7. Youdao Web Free (有道网页翻译免 Key, manggo-plugin-free-pack) ─────────
+// ── 5. Youdao Web Free (有道网页翻译免 Key, manggo-plugin-free-pack) ─────────
 
 fn md5_hex(input: &str) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(input.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(32);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    scano_cloud_auth::hex_encode(Md5::digest(input.as_bytes()))
 }
 
 fn youdao_web_sign(text: &str) -> (String, usize) {
@@ -950,16 +671,11 @@ impl Translator for YoudaoWebFreeTranslator {
         if r.texts.is_empty() {
             return Ok(out);
         }
-        let mut set = tokio::task::JoinSet::new();
-        for (i, s) in r.texts.iter().enumerate() {
-            if s.trim().is_empty() {
-                continue;
-            }
+        let (results, _) = translate_concurrent(&r.texts, |text| {
             let http = self.0.clone();
             let from = r.from.clone();
             let to = r.to.clone();
-            let text = s.clone();
-            set.spawn(async move {
+            async move {
                 let le = resolve_youdao_le(&text, &from, &to);
                 let (sign, time) = youdao_web_sign(&text);
                 let t_str = time.to_string();
@@ -980,15 +696,10 @@ impl Translator for YoudaoWebFreeTranslator {
                     .send()
                     .await?;
                 let data = read_json("YoudaoWeb", resp).await?;
-                let translated = parse_youdao_web(&data)?;
-                Ok::<_, TranslateError>((i, translated))
-            });
-        }
-        let mut results = r.texts.clone();
-        while let Some(res) = set.join_next().await {
-            let (i, translated) = res??;
-            results[i] = translated;
-        }
+                Ok((parse_youdao_web(&data)?, None))
+            }
+        })
+        .await?;
         out.translations = results;
         Ok(out)
     }
@@ -1016,22 +727,6 @@ mod tests {
     }
 
     #[test]
-    fn iciba_signature_matches_md5_prefix() {
-        let sig = iciba_sign("  hello world  ");
-        assert_eq!(sig.len(), 16);
-        assert_eq!(sig, iciba_sign("hello world"));
-        assert!(sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        // Verify against independent MD5 calculation of "6key_web_fanyiifanyiweb8hc9s98ehello world"
-        let mut h = Md5::new();
-        h.update(b"6key_web_fanyiifanyiweb8hc9s98ehello world");
-        let expected: String = h.finalize()[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(sig, expected);
-    }
-
-    #[test]
     fn parse_microsoft_response() {
         let v = json!([
             {"detectedLanguage": {"language": "en", "score": 1.0}, "translations": [{"text": "你好", "to": "zh-Hans"}]},
@@ -1056,38 +751,6 @@ mod tests {
             "Hello world"
         );
         assert_eq!(strip_think_blocks("Hello<think>unclosed"), "Hello");
-    }
-
-    #[test]
-    fn parse_transmart_response() {
-        let v = json!({
-            "header": {"ret_code": "succ"},
-            "auto_translation": ["你好", "世界"]
-        });
-        let texts = parse_transmart(&v).unwrap();
-        assert_eq!(texts, vec!["你好", "世界"]);
-        assert!(matches!(
-            parse_transmart(&json!({"header": {"ret_code": "fail"}})),
-            Err(TranslateError::Message(_))
-        ));
-        assert!(parse_transmart(&json!({"header": {"ret_code": "succ"}, "auto_translation": []})).is_err());
-        assert!(parse_transmart(&json!({})).is_err());
-        assert!(contains_cjk("你好 world"));
-        assert!(!contains_cjk("hello world"));
-    }
-
-    #[test]
-    fn parse_iciba_response() {
-        let v = json!({"status": 1, "content": {"out": "你好世界"}});
-        assert_eq!(parse_iciba(&v).unwrap(), "你好世界");
-        assert!(matches!(
-            parse_iciba(&json!({"status": 1, "content": {"out": "   "}})),
-            Err(TranslateError::Message(_))
-        ));
-        assert!(matches!(
-            parse_iciba(&json!({"status": 0, "message": "forbidden"})),
-            Err(TranslateError::Message(_))
-        ));
     }
 
     #[test]
@@ -1123,12 +786,10 @@ mod tests {
     }
 
     #[test]
-    fn build_new_free_translators_without_key() {
+    fn build_active_free_translators_and_reject_retired() {
         for kind in [
             Kind::BilibiliFree,
             Kind::MicrosoftFree,
-            Kind::TransmartFree,
-            Kind::IcibaFree,
             Kind::YandexFree,
             Kind::VolcengineFree,
             Kind::YoudaoWebFree,
@@ -1138,6 +799,10 @@ mod tests {
                 build_translator(&profile, None).is_some(),
                 "expected {kind:?} to build without API key"
             );
+        }
+        for retired in [Kind::TransmartFree, Kind::IcibaFree, Kind::LocalLlama, Kind::LocalNmt] {
+            let profile = TranslateProfile::new("retired", retired);
+            assert!(build_translator(&profile, None).is_none());
         }
     }
 }

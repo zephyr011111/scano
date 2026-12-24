@@ -3,7 +3,7 @@ use crate::{
     theme,
 };
 use iced::{
-    Alignment, Background, Border, Center, Color, Element, Fill, Padding,
+    Alignment, Center, Element, Fill, Padding,
     widget::{
         button, column, container, mouse_area, row, scrollable, space, stack, text, text_editor,
         tooltip,
@@ -27,32 +27,6 @@ pub struct OcrState {
     pub status: String,
 }
 
-fn editor_style(_: &iced::Theme, _: text_editor::Status) -> text_editor::Style {
-    text_editor::Style {
-        background: Background::Color(Color::TRANSPARENT),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        placeholder: theme::TERTIARY,
-        value: theme::INK,
-        selection: theme::rgba(157, 185, 220, 0.42),
-    }
-}
-
-fn tip_top<'a>(el: Element<'a, Event>, label: &'static str) -> Element<'a, Event> {
-    tooltip(
-        el,
-        container(text(label).size(11).color(theme::FLOAT_TEXT))
-            .padding(Padding::from([3, 7]))
-            .style(theme::tooltip_box),
-        tooltip::Position::Top,
-    )
-    .gap(8)
-    .into()
-}
-
 impl OcrState {
     pub fn new(initial: &str, status: String) -> Self {
         Self {
@@ -63,11 +37,6 @@ impl OcrState {
 
     pub fn view(&self, font_size: u8) -> Element<'_, Event> {
         let body_sz = font_size.clamp(14, 26) as f32;
-
-        let drag_strip = mouse_area(container(text("")).width(Fill).height(Fill))
-            .on_press(Event::DragWindow)
-            .on_double_click(Event::MaximizeWindow)
-            .on_right_press(Event::ShowWindowMenu);
 
         let titlebar = row![
             mouse_area(
@@ -84,7 +53,7 @@ impl OcrState {
             .on_press(Event::DragWindow)
             .on_double_click(Event::MaximizeWindow)
             .on_right_press(Event::ShowWindowMenu),
-            drag_strip,
+            theme::drag_strip(Event::DragWindow, Event::MaximizeWindow, Event::ShowWindowMenu),
             window_controls(
                 Event::MinimizeWindow,
                 Event::MaximizeWindow,
@@ -114,7 +83,7 @@ impl OcrState {
                     .line_height(1.5)
                     .padding(Padding::ZERO)
                     .placeholder("未识别到文字，可在此手动输入…")
-                    .style(editor_style)
+                    .style(theme::editor_style)
                     .on_action(Event::Edit),
                 container(text("")).height(100),
             ]
@@ -136,56 +105,28 @@ impl OcrState {
             });
         let content = column![titlebar, body].width(Fill).height(Fill);
 
+        let circle = |kind: Icon, icon_sz: f32, btn_sz: f32, primary: bool, label: &'static str, ev: Event| {
+            let fg = if primary { theme::PAPER } else { theme::INK };
+            let btn = button(
+                container(icon(kind, icon_sz, fg))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
+            )
+            .width(btn_sz)
+            .height(btn_sz)
+            .padding(0)
+            .style(if primary { theme::btn_ink_circle } else { theme::btn_capsule_circle })
+            .on_press(ev);
+            theme::tip(btn, label, tooltip::Position::Top, 8.0)
+        };
+
         let capsule = container(
             row![
-                tip_top(
-                    button(
-                        container(icon(Icon::ExternalLink, 17.5, theme::INK))
-                            .width(Fill)
-                            .height(Fill)
-                            .center_x(Fill)
-                            .center_y(Fill),
-                    )
-                    .width(44)
-                    .height(44)
-                    .padding(0)
-                    .style(theme::btn_capsule_circle)
-                    .on_press(Event::Translate)
-                    .into(),
-                    "双栏翻译",
-                ),
-                tip_top(
-                    button(
-                        container(icon(Icon::Copy, 18.5, theme::PAPER))
-                            .width(Fill)
-                            .height(Fill)
-                            .center_x(Fill)
-                            .center_y(Fill),
-                    )
-                    .width(52)
-                    .height(52)
-                    .padding(0)
-                    .style(theme::btn_ink_circle)
-                    .on_press(Event::Copy)
-                    .into(),
-                    "复制文本",
-                ),
-                tip_top(
-                    button(
-                        container(icon(Icon::Close, 17.5, theme::INK))
-                            .width(Fill)
-                            .height(Fill)
-                            .center_x(Fill)
-                            .center_y(Fill),
-                    )
-                    .width(44)
-                    .height(44)
-                    .padding(0)
-                    .style(theme::btn_capsule_circle)
-                    .on_press(Event::Close)
-                    .into(),
-                    "关闭",
-                ),
+                circle(Icon::ExternalLink, 17.5, 44.0, false, "双栏翻译", Event::Translate),
+                circle(Icon::Copy, 18.5, 52.0, true, "复制文本", Event::Copy),
+                circle(Icon::Close, 17.5, 44.0, false, "关闭", Event::Close),
             ]
             .spacing(14)
             .align_y(Center),

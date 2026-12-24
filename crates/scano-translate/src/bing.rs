@@ -1,5 +1,5 @@
 use super::*;
-use regex::Regex;
+use futures_util::stream::{self, StreamExt};
 use std::time::Instant;
 use tokio::sync::Mutex;
 
@@ -26,19 +26,65 @@ struct Session {
     counter: u64,
 }
 
-fn capture(html: &str, regex: &str) -> Result<String,TranslateError> {
-    Regex::new(regex).expect("static regex").captures(html)
-        .map(|c| c[1].to_owned()).ok_or(INVALID)
+fn extract_params_array(html: &str) -> Result<&str, TranslateError> {
+    let rest = html
+        .split_once("params_AbusePreventionHelper")
+        .ok_or(INVALID)?
+        .1
+        .trim_start();
+    let rest = rest.strip_prefix('=').ok_or(INVALID)?.trim_start();
+    if !rest.starts_with('[') {
+        return Err(INVALID);
+    }
+    let end = rest.find(']').ok_or(INVALID)?;
+    Ok(&rest[..=end])
 }
 
-fn session(html: &str) -> Result<Session,TranslateError> {
-    let params = capture(html,r"params_AbusePreventionHelper\s*=\s*(\[[^\]]+\])")?;
-    let (key,token,ttl): (u64,String,u64) = serde_json::from_str(&params).map_err(|_|INVALID)?;
+fn extract_ig(html: &str) -> Result<String, TranslateError> {
+    let mut search = html;
+    while let Some((_, after)) = search.split_once("IG") {
+        let trimmed = after.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let after_quote = after_colon.trim_start().strip_prefix('"');
+            if let Some(rest) = after_quote
+                && let Some(end) = rest.find('"')
+            {
+                let val = &rest[..end];
+                if !val.is_empty() && val.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Ok(val.to_owned());
+                }
+            }
+        }
+        search = after;
+    }
+    Err(INVALID)
+}
+
+fn extract_iid(html: &str) -> Result<String, TranslateError> {
+    let mut search = html;
+    while let Some((_, after)) = search.split_once("data-iid=\"translator.") {
+        if let Some(end) = after.find('"') {
+            let digits = &after[..end];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(format!("translator.{digits}"));
+            }
+        }
+        search = after;
+    }
+    Err(INVALID)
+}
+
+fn session(html: &str) -> Result<Session, TranslateError> {
+    let params = extract_params_array(html)?;
+    let (key, token, ttl): (u64, String, u64) = serde_json::from_str(params).map_err(|_| INVALID)?;
     Ok(Session {
-        ig: capture(html,r#"IG\s*:\s*"([a-zA-Z0-9]+)""#)?,
-        iid: capture(html,r#"data-iid="(translator\.\d+)""#)?,
-        key: key.to_string(), token, started: Instant::now(),
-        ttl: Duration::from_millis(ttl), counter: 0,
+        ig: extract_ig(html)?,
+        iid: extract_iid(html)?,
+        key: key.to_string(),
+        token,
+        started: Instant::now(),
+        ttl: Duration::from_millis(ttl),
+        counter: 0,
     })
 }
 
@@ -275,53 +321,25 @@ impl BingFreeTranslator {
 impl Translator for BingFreeTranslator {
     async fn translate(&self, r: &TranslateRequest) -> Response {
         let mut out = response("bing", "Bing");
-        if r.texts.is_empty() { return Ok(out); }
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
         let mut results = r.texts.clone();
-        let mut futs: Vec<_> = r.texts.iter().enumerate()
+        let futs: Vec<_> = r
+            .texts
+            .iter()
+            .enumerate()
             .filter(|(_, s)| !s.trim().is_empty())
             .map(|(i, s)| async move {
                 let (t, l) = self.translate_one(r, s).await?;
                 Ok::<_, TranslateError>((i, t, l))
             })
             .collect();
-        let mut iter = futs.drain(..);
-        while let Some(f1) = iter.next() {
-            match (iter.next(), iter.next(), iter.next(), iter.next()) {
-                (Some(f2), Some(f3), Some(f4), Some(f5)) => {
-                    for (i, t, l) in [
-                        tokio::try_join!(f1, f2, f3, f4, f5).map(|(a,b,c,d,e)| [a,b,c,d,e])?
-                    ].into_iter().flatten() {
-                        results[i] = t;
-                        out.detected_source_lang = out.detected_source_lang.or(l);
-                    }
-                }
-                (Some(f2), Some(f3), Some(f4), None) => {
-                    let (a, b, c, d) = tokio::try_join!(f1, f2, f3, f4)?;
-                    for (i, t, l) in [a, b, c, d] {
-                        results[i] = t;
-                        out.detected_source_lang = out.detected_source_lang.or(l);
-                    }
-                }
-                (Some(f2), Some(f3), None, None) => {
-                    let (a, b, c) = tokio::try_join!(f1, f2, f3)?;
-                    for (i, t, l) in [a, b, c] {
-                        results[i] = t;
-                        out.detected_source_lang = out.detected_source_lang.or(l);
-                    }
-                }
-                (Some(f2), None, None, None) => {
-                    let (a, b) = tokio::try_join!(f1, f2)?;
-                    for (i, t, l) in [a, b] {
-                        results[i] = t;
-                        out.detected_source_lang = out.detected_source_lang.or(l);
-                    }
-                }
-                _ => {
-                    let (i, t, l) = f1.await?;
-                    results[i] = t;
-                    out.detected_source_lang = out.detected_source_lang.or(l);
-                }
-            }
+        let mut pending = stream::iter(futs).buffer_unordered(5);
+        while let Some(item) = pending.next().await {
+            let (i, t, l) = item?;
+            results[i] = t;
+            out.detected_source_lang = out.detected_source_lang.or(l);
         }
         out.translations = results;
         Ok(out)
@@ -333,4 +351,17 @@ fn session_fields() {
     let s = session(r#"IG:"ABC" data-iid="translator.5024" params_AbusePreventionHelper = [123,"test",3600000]"#).unwrap();
     assert_eq!(s.ttl,Duration::from_secs(3600));
     assert_eq!(s.key,"123");
+    assert_eq!(s.ig, "ABC");
+    assert_eq!(s.iid, "translator.5024");
+    assert_eq!(s.token, "test");
+
+    let s2 = session(r#"var x={IG : "XYZ987"}; <div data-iid="translator.5028"></div> var params_AbusePreventionHelper=[9999,"tok-1",120000];"#).unwrap();
+    assert_eq!(s2.ig, "XYZ987");
+    assert_eq!(s2.iid, "translator.5028");
+    assert_eq!(s2.key, "9999");
+    assert_eq!(s2.token, "tok-1");
+    assert_eq!(s2.ttl, Duration::from_secs(120));
+
+    assert!(session(r#"IG:"ABC" data-iid="translator.5024""#).is_err());
+    assert!(session(r#"params_AbusePreventionHelper=[1,"t",10] IG:"!bad""#).is_err());
 }

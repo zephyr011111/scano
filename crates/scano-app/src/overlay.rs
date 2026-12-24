@@ -16,14 +16,14 @@ use iced::{
         widget::{Tree, tree},
     },
     widget::{
-        button, canvas, column, container,
+        button, canvas, container,
         image::{FilterMethod, Handle, Image as WidgetImage},
         pin, responsive, row, rule, stack, text, tooltip,
     },
 };
 use image::RgbaImage;
 use scano_core::{
-    layout::{hit_test, hit_test_nearest, selected_ranges, slice_selected_paragraphs},
+    layout::{hit_test_boxes, hit_test_nearest_by, selected_ranges_by, slice_selected_by},
     model::*,
 };
 use std::{sync::Arc, time::{Duration, Instant}};
@@ -127,76 +127,6 @@ fn build_source_hitboxes(paragraphs: &[ParagraphBlock]) -> Vec<Vec<CharHitBox>> 
         .collect()
 }
 
-fn hit_test_boxes(boxes: &[CharHitBox], x: f32, y: f32) -> Option<usize> {
-    boxes
-        .iter()
-        .position(|h| x >= h.rect.x && x <= h.rect.right() && y >= h.rect.y && y <= h.rect.bottom())
-}
-
-fn hit_test_nearest_boxes(
-    paragraphs: &[ParagraphBlock],
-    boxes_per_para: &[Vec<CharHitBox>],
-    x: f32,
-    y: f32,
-) -> Option<(u32, usize)> {
-    let mut best: Option<(f32, u32, usize)> = None;
-    for (p, boxes) in paragraphs.iter().zip(boxes_per_para.iter()) {
-        for (idx, h) in boxes.iter().enumerate() {
-            let dx = if x < h.rect.x {
-                h.rect.x - x
-            } else if x > h.rect.right() {
-                x - h.rect.right()
-            } else {
-                0.0
-            };
-            let dy = if y < h.rect.y {
-                h.rect.y - y
-            } else if y > h.rect.bottom() {
-                y - h.rect.bottom()
-            } else {
-                0.0
-            };
-            let dist = dx * dx + dy * dy;
-            if best.is_none_or(|(d, _, _)| dist < d) {
-                best = Some((dist, p.id, idx));
-            }
-        }
-    }
-    best.map(|(_, pid, idx)| (pid, idx))
-}
-
-fn selected_ranges_with(
-    paragraphs: &[ParagraphBlock],
-    boxes_per_para: &[Vec<CharHitBox>],
-    sel: &TextSelection,
-) -> Vec<(usize, usize, usize)> {
-    let Some(a_pi) = paragraphs.iter().position(|p| p.id == sel.start_para_id) else {
-        return Vec::new();
-    };
-    let Some(b_pi) = paragraphs.iter().position(|p| p.id == sel.end_para_id) else {
-        return Vec::new();
-    };
-    let ((s_pi, s_ci), (e_pi, e_ci)) =
-        if (a_pi, sel.start_char_idx) <= (b_pi, sel.end_char_idx) {
-            ((a_pi, sel.start_char_idx), (b_pi, sel.end_char_idx))
-        } else {
-            ((b_pi, sel.end_char_idx), (a_pi, sel.start_char_idx))
-        };
-    let mut out = Vec::new();
-    for pi in s_pi..=e_pi {
-        let len = boxes_per_para.get(pi).map_or(0, Vec::len);
-        if len == 0 {
-            continue;
-        }
-        let lo = if pi == s_pi { s_ci.min(len - 1) } else { 0 };
-        let hi = if pi == e_pi { e_ci.min(len - 1) } else { len - 1 };
-        if lo <= hi {
-            out.push((pi, lo, hi));
-        }
-    }
-    out
-}
-
 impl Sheet {
     pub fn new(doc: Box<Document>) -> Self {
         let s = &doc.session;
@@ -226,6 +156,13 @@ impl Sheet {
         self.doc.session.selection = None;
         self.scaled_cache = None;
     }
+    fn boxes_for<'a>(&'a self, pi: usize, p: &'a ParagraphBlock) -> &'a [CharHitBox] {
+        if self.original() {
+            self.source_hitboxes.get(pi).map_or(&[], Vec::as_slice)
+        } else {
+            &p.glyph_hitboxes
+        }
+    }
     pub fn prepare_scaled(&mut self, zoom: f32) {
         if zoom >= 0.999 {
             self.scaled_cache = None;
@@ -254,22 +191,13 @@ impl Sheet {
         let s = &self.doc.session;
         if matches!(action, CopySelection) {
             let selection = s.selection.as_ref()?;
-            if self.original() {
-                let ranges = selected_ranges_with(&s.paragraphs, &self.source_hitboxes, selection);
-                let mut parts = Vec::new();
-                for (pi, lo, hi) in ranges {
-                    let boxes = &self.source_hitboxes[pi];
-                    let start = boxes[lo].byte_range.start;
-                    let end = boxes[hi].byte_range.end;
-                    if let Some(slice) = s.paragraphs[pi].source_text.get(start..end)
-                        && !slice.is_empty()
-                    {
-                        parts.push(slice);
-                    }
-                }
-                return (!parts.is_empty()).then(|| parts.join("\n"));
-            }
-            return slice_selected_paragraphs(&s.paragraphs, selection);
+            let is_orig = self.original();
+            return slice_selected_by(
+                &s.paragraphs,
+                |pi, p| self.boxes_for(pi, p),
+                |p| if is_orig { p.source_text.as_str() } else { p.translated_text.as_str() },
+                selection,
+            );
         }
         Some(s.paragraphs.iter().map(|p|
                             if matches!(action,CopySource) {
@@ -280,34 +208,17 @@ impl Sheet {
     }
     fn select(&mut self, point: Point, start: bool) {
         let is_orig = self.original();
+        let source_hitboxes = &self.source_hitboxes;
         let s = &mut self.doc.session;
-        if is_orig {
-            if start {
-                s.selection = None;
-                for (p, boxes) in s.paragraphs.iter().zip(self.source_hitboxes.iter()) {
-                    if let Some(i) = hit_test_boxes(boxes, point.x, point.y) {
-                        s.selection = Some(TextSelection {
-                            start_para_id: p.id,
-                            start_char_idx: i,
-                            end_para_id: p.id,
-                            end_char_idx: i,
-                        });
-                        break;
-                    }
-                }
-            } else if let Some(sel) = &mut s.selection
-                && let Some((pid, idx)) =
-                    hit_test_nearest_boxes(&s.paragraphs, &self.source_hitboxes, point.x, point.y)
-            {
-                sel.end_para_id = pid;
-                sel.end_char_idx = idx;
-            }
-            return;
-        }
         if start {
             s.selection = None;
-            for p in &s.paragraphs {
-                if let Some(i) = hit_test(p, point.x, point.y) {
+            for (pi, p) in s.paragraphs.iter().enumerate() {
+                let boxes = if is_orig {
+                    source_hitboxes.get(pi).map_or(&[][..], Vec::as_slice)
+                } else {
+                    &p.glyph_hitboxes
+                };
+                if let Some(i) = hit_test_boxes(boxes, point.x, point.y) {
                     s.selection = Some(TextSelection {
                         start_para_id: p.id,
                         start_char_idx: i,
@@ -317,11 +228,23 @@ impl Sheet {
                     break;
                 }
             }
-        } else if let Some(sel) = &mut s.selection
-            && let Some((pid, idx)) = hit_test_nearest(&s.paragraphs, point.x, point.y)
-        {
-            sel.end_para_id = pid;
-            sel.end_char_idx = idx;
+        } else if let Some(sel) = &mut s.selection {
+            let found = hit_test_nearest_by(
+                &s.paragraphs,
+                |pi, p| {
+                    if is_orig {
+                        source_hitboxes.get(pi).map_or(&[][..], Vec::as_slice)
+                    } else {
+                        &p.glyph_hitboxes
+                    }
+                },
+                point.x,
+                point.y,
+            );
+            if let Some((pid, idx)) = found {
+                sel.end_para_id = pid;
+                sel.end_char_idx = idx;
+            }
         }
     }
 }
@@ -412,18 +335,13 @@ impl Pane {
         let Some(sheet) = &self.sheet else { return false };
         let [x, y, _, _] = self.region.unwrap_or_default();
         let (lx, ly) = (p.x - x as f32, p.y - y as f32);
-        if sheet.original() {
-            return sheet
-                .source_hitboxes
-                .iter()
-                .any(|boxes| hit_test_boxes(boxes, lx, ly).is_some());
-        }
         sheet
             .doc
             .session
             .paragraphs
             .iter()
-            .any(|para| hit_test(para, lx, ly).is_some())
+            .enumerate()
+            .any(|(pi, para)| hit_test_boxes(sheet.boxes_for(pi, para), lx, ly).is_some())
     }
     pub fn pointer(&mut self, action: Action) -> bool {
         if self.loading { return false }
@@ -533,7 +451,7 @@ impl Pane {
                 } else {
                     theme::FLOAT_TEXT
                 };
-                let switch_btn = tooltip(
+                let switch_btn = theme::tip(
                     button(
                         row![
                             text(source).size(12).color(sw_fg),
@@ -545,23 +463,19 @@ impl Pane {
                     .padding(Padding::from([5, 9]))
                     .style(theme::btn_icon_capsule(self.engine_menu_open))
                     .on_press(Msg::Do(self.id, switch_action)),
-                    container(text("选择翻译源").size(11).color(theme::FLOAT_TEXT))
-                        .padding(Padding::from([3, 7]))
-                        .style(theme::tooltip_box),
+                    "选择翻译源",
                     tooltip::Position::Top,
-                )
-                .gap(6);
-                let close_btn = tooltip(
+                    6.0,
+                );
+                let close_btn = theme::tip(
                     button(icon(Icon::Close, 13.5, theme::FLOAT_TEXT))
                         .padding(Padding::from([5, 6]))
                         .style(theme::btn_icon_capsule(false))
                         .on_press(Msg::Do(self.id, Close)),
-                    container(text("关闭 (Esc / 右键)").size(11).color(theme::FLOAT_TEXT))
-                        .padding(Padding::from([3, 7]))
-                        .style(theme::tooltip_box),
+                    "关闭 (Esc / 右键)",
                     tooltip::Position::Top,
-                )
-                .gap(6);
+                    6.0,
+                );
                 let compare_label = if sheet.original() {
                     "查看译文"
                 } else {
@@ -629,17 +543,6 @@ impl Pane {
             };
             let mut layers = stack![self.canvas(), pin(bar).x(x).y(y)];
             if self.engine_menu_open && self.sheet.is_some() && engines_menu.len() > 1 {
-                let mut menu_col = column![].spacing(2);
-                for (idx, (label, active)) in engines_menu.iter().enumerate() {
-                    let fg = if *active { theme::INK } else { theme::FLOAT_TEXT };
-                    menu_col = menu_col.push(
-                        button(text(label.clone()).size(12).color(fg))
-                            .width(Fill)
-                            .padding(Padding::from([5, 10]))
-                            .style(theme::btn_icon_capsule(*active))
-                            .on_press(Msg::Do(self.id, SelectEngine(idx))),
-                    );
-                }
                 let menu_h = (engines_menu.len() as f32 * 30.0 + 12.0).min(240.0);
                 let mx = (x + 86.0).clamp(8., (size.width - 168.).max(8.));
                 let my = if y + 42.0 + menu_h < size.height {
@@ -647,10 +550,8 @@ impl Pane {
                 } else {
                     (y - menu_h - 6.0).max(8.)
                 };
-                let menu_box = container(menu_col)
-                    .width(Length::Fixed(156.0))
-                    .padding(5)
-                    .style(theme::floating_bar);
+                let id = self.id;
+                let menu_box = theme::engine_menu(engines_menu, 156.0, move |idx| Msg::Do(id, SelectEngine(idx)));
                 layers = layers.push(pin(menu_box).x(mx).y(my));
             }
             if self.sheet.is_some() && let Some(e) = &self.error {
@@ -1013,12 +914,7 @@ impl canvas::Program<Msg> for Pane {
         if let Some(sheet) = &self.sheet {
             let s = &sheet.doc.session;
             if let Some(sel) = &s.selection {
-                let is_orig = sheet.original();
-                let ranges = if is_orig {
-                    selected_ranges_with(&s.paragraphs, &sheet.source_hitboxes, sel)
-                } else {
-                    selected_ranges(&s.paragraphs, sel)
-                };
+                let ranges = selected_ranges_by(&s.paragraphs, |pi, p| sheet.boxes_for(pi, p), sel);
                 if !ranges.is_empty() {
                     let mut high = canvas::Frame::new(renderer, size);
                     let (sx, sy) = (
@@ -1027,11 +923,7 @@ impl canvas::Program<Msg> for Pane {
                     );
                     let fill = theme::SELECTION_BLUE;
                     for (pi, lo, hi) in ranges {
-                        let boxes = if is_orig {
-                            &sheet.source_hitboxes[pi]
-                        } else {
-                            &s.paragraphs[pi].glyph_hitboxes
-                        };
+                        let boxes = sheet.boxes_for(pi, &s.paragraphs[pi]);
                         for hit in &boxes[lo..=hi] {
                             let t = hit.rect;
                             high.fill_rectangle(

@@ -37,7 +37,6 @@ pub struct TranslationOverlaySession {
 
     pub paragraphs: Vec<ParagraphBlock>,
 
-    pub hovered_para_id: Option<u32>,
     pub selection: Option<TextSelection>,
 }
 
@@ -45,7 +44,6 @@ pub struct TranslationOverlaySession {
 pub enum OverlayViewMode {
     Translated,
     Original,
-    DiffHighlight,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,6 +4,7 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     sync::{OnceLock, RwLock},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -30,12 +31,20 @@ impl Default for RuntimeProxyConfig {
 }
 
 static RUNTIME_PROXY: OnceLock<RwLock<RuntimeProxyConfig>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static DESKTOP_PROXY_CACHE: OnceLock<RwLock<Option<(Instant, Option<String>)>>> = OnceLock::new();
 
 pub fn set_runtime_proxy(mode: ProxyMode, custom_proxy: &str) {
     let lock = RUNTIME_PROXY.get_or_init(|| RwLock::new(RuntimeProxyConfig::default()));
     if let Ok(mut guard) = lock.write() {
         guard.mode = mode;
         guard.custom_proxy = custom_proxy.trim().to_string();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(cache) = DESKTOP_PROXY_CACHE.get()
+        && let Ok(mut g) = cache.write()
+    {
+        *g = None;
     }
 }
 
@@ -49,13 +58,20 @@ pub fn runtime_proxy() -> RuntimeProxyConfig {
 
 /// On Linux desktop sessions (GNOME), desktop-launched apps often lack shell
 /// `HTTP_PROXY` / `HTTPS_PROXY` env vars even when System Proxy is enabled.
-/// Read GNOME gsettings as a fallback when no proxy env var is present.
+/// Read GNOME gsettings as a fallback (cached briefly to avoid repeated subprocess spawns).
 #[cfg(target_os = "linux")]
 pub fn detect_desktop_system_proxy() -> Option<String> {
     for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
         if env::var(key).ok().is_some_and(|v| !v.trim().is_empty()) {
             return None;
         }
+    }
+    let cache = DESKTOP_PROXY_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(g) = cache.read()
+        && let Some((ts, ref cached)) = *g
+        && ts.elapsed() < Duration::from_secs(10)
+    {
+        return cached.clone();
     }
     let gget = |schema: &str, key: &str| -> Option<String> {
         let out = std::process::Command::new("gsettings")
@@ -67,21 +83,27 @@ pub fn detect_desktop_system_proxy() -> Option<String> {
         }
         Some(String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string())
     };
-    if gget("org.gnome.system.proxy", "mode")?.as_str() != "manual" {
-        return None;
-    }
-    for (schema, scheme) in [
-        ("org.gnome.system.proxy.http", "http"),
-        ("org.gnome.system.proxy.https", "http"),
-        ("org.gnome.system.proxy.socks", "socks5"),
-    ] {
-        let host = gget(schema, "host").unwrap_or_default();
-        let port: u16 = gget(schema, "port").and_then(|p| p.parse().ok()).unwrap_or(0);
-        if !host.is_empty() && port > 0 {
-            return Some(format!("{scheme}://{host}:{port}"));
+    let detected = (|| {
+        if gget("org.gnome.system.proxy", "mode")?.as_str() != "manual" {
+            return None;
         }
+        for (schema, scheme) in [
+            ("org.gnome.system.proxy.http", "http"),
+            ("org.gnome.system.proxy.https", "http"),
+            ("org.gnome.system.proxy.socks", "socks5"),
+        ] {
+            let host = gget(schema, "host").unwrap_or_default();
+            let port: u16 = gget(schema, "port").and_then(|p| p.parse().ok()).unwrap_or(0);
+            if !host.is_empty() && port > 0 {
+                return Some(format!("{scheme}://{host}:{port}"));
+            }
+        }
+        None
+    })();
+    if let Ok(mut g) = cache.write() {
+        *g = Some((Instant::now(), detected.clone()));
     }
-    None
+    detected
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -313,5 +335,46 @@ mod tests {
         assert!(dest.is_empty());
         AppConfig::import(&data, &mut dest, false).unwrap();
         assert_eq!(keys, dest);
+    }
+
+    #[test]
+    fn legacy_retired_providers_still_deserialize() {
+        let legacy = r#"
+default_ocr_id = "youdao"
+screenshot_default_id = "volcengine"
+popup_enabled_ids = ["volcengine"]
+
+[[translate_profiles]]
+id = "old-transmart"
+provider = "TransmartFree"
+
+[[translate_profiles]]
+id = "old-iciba"
+provider = "IcibaFree"
+
+[[translate_profiles]]
+id = "old-llama"
+provider = "LocalLlama"
+
+[[translate_profiles]]
+id = "old-nmt"
+provider = "LocalNmt"
+"#;
+        let cfg: AppConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(cfg.translate_profiles.len(), 4);
+        assert_eq!(cfg.translate_profiles[0].provider, TranslateProviderKind::TransmartFree);
+        assert_eq!(cfg.translate_profiles[1].provider, TranslateProviderKind::IcibaFree);
+        assert_eq!(cfg.translate_profiles[2].provider, TranslateProviderKind::LocalLlama);
+        assert_eq!(cfg.translate_profiles[3].provider, TranslateProviderKind::LocalNmt);
+    }
+
+    #[test]
+    fn runtime_proxy_updates_cleanly() {
+        set_runtime_proxy(ProxyMode::Custom, "  http://127.0.0.1:7890  ");
+        let got = runtime_proxy();
+        assert_eq!(got.mode, ProxyMode::Custom);
+        assert_eq!(got.custom_proxy, "http://127.0.0.1:7890");
+        set_runtime_proxy(ProxyMode::System, "");
+        assert_eq!(runtime_proxy().mode, ProxyMode::System);
     }
 }

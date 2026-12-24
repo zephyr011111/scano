@@ -58,7 +58,11 @@ impl HistoryStore {
     }
 
     pub fn search(&self, query: &str) -> Vec<&HistoryEntry> {
-        let query = query.to_lowercase();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.entries.iter().collect();
+        }
+        let query = trimmed.to_lowercase();
         self.entries.iter().filter(|entry| {
             entry.source_text.to_lowercase().contains(&query)
                 || entry.results.iter().any(|r| r.translated_text.to_lowercase().contains(&query))

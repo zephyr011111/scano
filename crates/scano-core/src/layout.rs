@@ -2,7 +2,6 @@
 use crate::model::*;
 use cosmic_text::{FontSystem, SwashCache};
 use image::RgbaImage;
-use regex::Regex;
 use std::sync::{Arc, LazyLock};
 
 mod paint;
@@ -10,9 +9,25 @@ mod render;
 pub use paint::{analyze_and_inpaint, contrast_ratio, ensure_wcag_contrast};
 pub use render::layout_and_rasterize;
 
-static LIST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(\d+[.)）、]|[•·\-*▪▸◆●○■□]|\[[ xX]\]|【)").unwrap()
-});
+/// Matches leading list markers: `1.`, `2)`, `3）`, `4、`, bullet glyphs, `[x]`/`[ ]`, or `【`.
+fn is_list_prefix(text: &str) -> bool {
+    let s = text.trim_start();
+    let Some(first) = s.chars().next() else {
+        return false;
+    };
+    if matches!(first, '•' | '·' | '-' | '*' | '▪' | '▸' | '◆' | '●' | '○' | '■' | '□' | '【') {
+        return true;
+    }
+    if first == '[' {
+        let mut chars = s.chars().skip(1);
+        return matches!(chars.next(), Some(' ' | 'x' | 'X')) && chars.next() == Some(']');
+    }
+    if first.is_ascii_digit() {
+        let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        return rest.starts_with(['.', ')', '）', '、']);
+    }
+    false
+}
 
 fn overlap(a: RectF, b: RectF) -> f32 {
     a.right().min(b.right()) - a.x.max(b.x)
@@ -243,11 +258,21 @@ fn find_column_gutters(bands: &[Vec<OcrLine>], median_h: f32) -> Vec<(f32, f32)>
     gutters
 }
 
-fn build_logical_lines(mut lines: Vec<OcrLine>) -> Vec<LogicalLine> {
-    if lines.is_empty() {
-        return Vec::new();
-    }
-    let median_h = median_value(lines.iter().map(|l| l.bbox.h).collect()).max(4.0);
+fn sanitize_lines(lines: &mut Vec<OcrLine>, img: &RgbaImage) {
+    lines.retain_mut(|line| {
+        let r = &mut line.bbox;
+        if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        r.w = r.right().min(img.width() as f32) - r.x.max(0.);
+        r.h = r.bottom().min(img.height() as f32) - r.y.max(0.);
+        r.x = r.x.max(0.);
+        r.y = r.y.max(0.);
+        r.w >= 1. && r.h >= 1. && !line.text.trim().is_empty()
+    });
+}
+
+fn group_into_bands(mut lines: Vec<OcrLine>) -> Vec<Vec<OcrLine>> {
     lines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
     let mut bands: Vec<Vec<OcrLine>> = Vec::new();
     for line in lines {
@@ -269,6 +294,15 @@ fn build_logical_lines(mut lines: Vec<OcrLine>) -> Vec<LogicalLine> {
             bands.push(vec![line]);
         }
     }
+    bands
+}
+
+fn build_logical_lines(lines: Vec<OcrLine>) -> Vec<LogicalLine> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let median_h = median_value(lines.iter().map(|l| l.bbox.h).collect()).max(4.0);
+    let bands = group_into_bands(lines);
     let gutters = find_column_gutters(&bands, median_h);
     let mut out = Vec::with_capacity(bands.len());
     for mut band in bands {
@@ -508,21 +542,13 @@ fn detect_alignment(lines: &[OcrLine], line_h: f32) -> TextAlign {
 }
 
 pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Vec<ParagraphBlock> {
-    lines.retain_mut(|line| {
-        let r = &mut line.bbox;
-        if ![r.x,r.y,r.w,r.h].iter().all(|v| v.is_finite()) { return false; }
-        r.w = r.right().min(img.width() as f32)-r.x.max(0.);
-        r.h = r.bottom().min(img.height() as f32)-r.y.max(0.);
-        r.x = r.x.max(0.);
-        r.y = r.y.max(0.);
-        r.w>=1. && r.h>=1. && !line.text.trim().is_empty()
-    });
+    sanitize_lines(&mut lines, img);
     let mut logical = build_logical_lines(lines);
     logical.sort_by(|a, b| a.line.bbox.y.total_cmp(&b.line.bbox.y).then(a.line.bbox.x.total_cmp(&b.line.bbox.x)));
     let col_model = estimate_column_model(&logical);
     let mut groups: Vec<Vec<LogicalLine>> = vec![];
     for line in logical {
-        if !LIST.is_match(&line.line.text) {
+        if !is_list_prefix(&line.line.text) {
             let best = groups.iter().enumerate().filter_map(|(i, lines)| {
                 candidate(lines, &line, &col_model, img).map(|cost| (cost, i))
             }).min_by(|a, b| a.0.total_cmp(&b.0));
@@ -550,28 +576,7 @@ pub fn has_internal_column_gutter(lines: &[OcrLine]) -> bool {
         return false;
     }
     let median_h = median_value(lines.iter().map(|l| l.bbox.h).collect()).max(4.0);
-    let mut sorted = lines.to_vec();
-    sorted.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
-    let mut bands: Vec<Vec<OcrLine>> = Vec::new();
-    for line in sorted {
-        let mut placed = false;
-        for band in &mut bands {
-            let ref_cy = median_value(band.iter().map(|l| l.bbox.center_y()).collect());
-            let ref_h = median_value(band.iter().map(|l| l.bbox.h).collect()).max(1.0);
-            let min_h = ref_h.min(line.bbox.h).max(1.0);
-            let ov_y = ((ref_cy + ref_h * 0.5).min(line.bbox.bottom())
-                - (ref_cy - ref_h * 0.5).max(line.bbox.y))
-            .max(0.0);
-            if ov_y >= 0.55 * min_h && (ref_h - line.bbox.h).abs() <= 0.35 * min_h {
-                band.push(line.clone());
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
-            bands.push(vec![line]);
-        }
-    }
+    let bands = group_into_bands(lines.to_vec());
     !find_column_gutters(&bands, median_h).is_empty()
 }
 
@@ -580,17 +585,7 @@ pub fn paragraph_from_region_with_line_height(
     line_height: Option<f32>,
     img: &RgbaImage,
 ) -> Option<ParagraphBlock> {
-    lines.retain_mut(|line| {
-        let r = &mut line.bbox;
-        if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) {
-            return false;
-        }
-        r.w = r.right().min(img.width() as f32) - r.x.max(0.);
-        r.h = r.bottom().min(img.height() as f32) - r.y.max(0.);
-        r.x = r.x.max(0.);
-        r.y = r.y.max(0.);
-        r.w >= 1. && r.h >= 1. && !line.text.trim().is_empty()
-    });
+    sanitize_lines(&mut lines, img);
     if lines.is_empty() {
         return None;
     }
@@ -678,7 +673,7 @@ fn make_paragraph_with_hint(
         source_line_pitch = (bbox.h / est_rows).clamp(lh, lh * 1.85);
     }
     let first = &lines[0];
-    let keep_top = LIST.is_match(&first.text)
+    let keep_top = is_list_prefix(&first.text)
         || first.bbox.x - bbox.x > 0.45 * median_h
         || has_left_bullet(img, first.bbox, median_h);
     // DBNet ink-tight boxes (e.g. h=17px on 24px CSS line-height) are ~25% shorter than
@@ -745,7 +740,7 @@ fn hanging_indent(p: &ParagraphBlock) -> Option<f32> {
 // Reserve the same gutter during inpainting, wrapping and hit testing.
 // If the translation supplies its own marker, erase and redraw it once.
 fn preserved_gutter(p: &ParagraphBlock) -> Option<f32> {
-    if !p.style.keep_top || LIST.is_match(&p.translated_text) { return None; }
+    if !p.style.keep_top || is_list_prefix(&p.translated_text) { return None; }
     hanging_indent(p)
 }
 
@@ -756,23 +751,6 @@ pub fn has_preserved_hanging_bullet(p: &ParagraphBlock) -> bool {
     p.style.keep_top && hanging_indent(p).is_some()
 }
 
-pub fn paragraphs_from_regions(
-    regions: &[(RectF, Vec<OcrLine>)],
-    img: &RgbaImage,
-) -> Vec<ParagraphBlock> {
-    let mut out = Vec::new();
-    for (_, lines) in regions {
-        if lines.is_empty() {
-            continue;
-        }
-        for mut p in cluster_lines_to_paragraphs(lines.clone(), img) {
-            p.id = out.len() as u32;
-            out.push(p);
-        }
-    }
-    out
-}
-
 pub fn render_session(original: Arc<RgbaImage>, mut paragraphs: Vec<ParagraphBlock>,
     fonts: &mut FontSystem, cache: &mut SwashCache) -> TranslationOverlaySession {
     // Preserve the original pixels when a translation provider returns no text.
@@ -781,31 +759,38 @@ pub fn render_session(original: Arc<RgbaImage>, mut paragraphs: Vec<ParagraphBlo
     TranslationOverlaySession {
         image_width:original.width(), image_height:original.height(), dpi_scale:1.,
         original_image:original, inpainted_image:Arc::new(base), rendered_image:Arc::new(rendered),
-        paragraphs, view_mode:OverlayViewMode::Translated, hovered_para_id:None, selection:None,
+        paragraphs, view_mode:OverlayViewMode::Translated, selection:None,
     }
 }
 
-pub fn hit_test(p: &ParagraphBlock, x:f32, y:f32) -> Option<usize> {
-    p.glyph_hitboxes.iter().position(|h| h.rect.contains(x,y))
+pub fn hit_test_boxes(boxes: &[CharHitBox], x: f32, y: f32) -> Option<usize> {
+    boxes.iter().position(|h| h.rect.contains(x, y))
+}
+
+pub fn hit_test(p: &ParagraphBlock, x: f32, y: f32) -> Option<usize> {
+    hit_test_boxes(&p.glyph_hitboxes, x, y)
 }
 
 /// Finds the glyph hitbox under `(x, y)`, or the nearest glyph across all paragraphs
-/// when dragging across inter-paragraph whitespace so multi-paragraph selection stays fluid.
-pub fn hit_test_nearest(paragraphs: &[ParagraphBlock], x: f32, y: f32) -> Option<(u32, usize)> {
-    for p in paragraphs {
-        if let Some(i) = hit_test(p, x, y) {
+/// using caller-provided per-paragraph hitboxes (works for both translated & original text).
+pub fn hit_test_nearest_by<'a>(
+    paragraphs: &'a [ParagraphBlock],
+    boxes_for: impl Fn(usize, &'a ParagraphBlock) -> &'a [CharHitBox],
+    x: f32,
+    y: f32,
+) -> Option<(u32, usize)> {
+    for (pi, p) in paragraphs.iter().enumerate() {
+        if let Some(i) = hit_test_boxes(boxes_for(pi, p), x, y) {
             return Some((p.id, i));
         }
     }
     let mut best: Option<(u32, usize, f32)> = None;
-    for p in paragraphs {
-        for (i, h) in p.glyph_hitboxes.iter().enumerate() {
+    for (pi, p) in paragraphs.iter().enumerate() {
+        for (i, h) in boxes_for(pi, p).iter().enumerate() {
             let cx = h.rect.x + h.rect.w * 0.5;
             let cy = h.rect.y + h.rect.h * 0.5;
             let dx = x - cx;
             let dy = y - cy;
-            // Weight vertical distance slightly higher so dragging horizontally on a line
-            // prefers glyphs on the same line over adjacent lines.
             let d2 = dx * dx + (dy * 1.6) * (dy * 1.6);
             if best.is_none_or(|(_, _, b)| d2 < b) {
                 best = Some((p.id, i, d2));
@@ -815,10 +800,15 @@ pub fn hit_test_nearest(paragraphs: &[ParagraphBlock], x: f32, y: f32) -> Option
     best.map(|(pid, idx, _)| (pid, idx))
 }
 
+pub fn hit_test_nearest(paragraphs: &[ParagraphBlock], x: f32, y: f32) -> Option<(u32, usize)> {
+    hit_test_nearest_by(paragraphs, |_, p| &p.glyph_hitboxes, x, y)
+}
+
 /// Returns inclusive `(paragraph_vec_index, start_char_idx, end_char_idx)` spans in reading order
 /// for a single- or multi-paragraph selection (supports forward and reverse dragging).
-pub fn selected_ranges(
-    paragraphs: &[ParagraphBlock],
+pub fn selected_ranges_by<'a>(
+    paragraphs: &'a [ParagraphBlock],
+    boxes_for: impl Fn(usize, &'a ParagraphBlock) -> &'a [CharHitBox],
     s: &TextSelection,
 ) -> Vec<(usize, usize, usize)> {
     let Some(sp) = paragraphs.iter().position(|p| p.id == s.start_para_id) else {
@@ -834,7 +824,7 @@ pub fn selected_ranges(
     };
     let mut out = Vec::with_capacity(p1 - p0 + 1);
     for pi in p0..=p1 {
-        let len = paragraphs[pi].glyph_hitboxes.len();
+        let len = boxes_for(pi, &paragraphs[pi]).len();
         if len == 0 {
             continue;
         }
@@ -845,6 +835,36 @@ pub fn selected_ranges(
         }
     }
     out
+}
+
+pub fn selected_ranges(
+    paragraphs: &[ParagraphBlock],
+    s: &TextSelection,
+) -> Vec<(usize, usize, usize)> {
+    selected_ranges_by(paragraphs, |_, p| &p.glyph_hitboxes, s)
+}
+
+/// Slices selected text across one or more paragraphs using custom hitboxes & text accessor.
+pub fn slice_selected_by<'a>(
+    paragraphs: &'a [ParagraphBlock],
+    boxes_for: impl Fn(usize, &'a ParagraphBlock) -> &'a [CharHitBox],
+    text_for: impl Fn(&'a ParagraphBlock) -> &'a str,
+    s: &TextSelection,
+) -> Option<String> {
+    let ranges = selected_ranges_by(paragraphs, &boxes_for, s);
+    let mut parts = Vec::with_capacity(ranges.len());
+    for (pi, lo, hi) in ranges {
+        let p = &paragraphs[pi];
+        let boxes = boxes_for(pi, p);
+        let start = boxes.get(lo)?.byte_range.start;
+        let end = boxes.get(hi)?.byte_range.end;
+        if let Some(chunk) = text_for(p).get(start..end)
+            && !chunk.is_empty()
+        {
+            parts.push(chunk);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 /// Both endpoints are inclusive indices in logical reading order (single-paragraph helper).
@@ -864,17 +884,7 @@ pub fn slice_selected_paragraphs(
     paragraphs: &[ParagraphBlock],
     s: &TextSelection,
 ) -> Option<String> {
-    let ranges = selected_ranges(paragraphs, s);
-    let mut parts = Vec::with_capacity(ranges.len());
-    for (pi, lo, hi) in ranges {
-        let p = &paragraphs[pi];
-        let start = p.glyph_hitboxes.get(lo)?.byte_range.start;
-        let end = p.glyph_hitboxes.get(hi)?.byte_range.end;
-        if let Some(chunk) = p.translated_text.get(start..end) {
-            parts.push(chunk);
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    slice_selected_by(paragraphs, |_, p| &p.glyph_hitboxes, |p| &p.translated_text, s)
 }
 
 #[cfg(test)]

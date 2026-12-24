@@ -5,7 +5,7 @@ version.workspace = true
 
 [dependencies]
 scano-core = { path = "../scano-core" }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "process", "io-util", "fs", "net", "macros"] }
 thiserror = "2"
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 arboard = "3.5"
@@ -17,6 +17,7 @@ tempfile = "3"
 arboard = { version = "3.5", features = ["wayland-data-control"] }
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
 x11rb = "0.13"
 ksni = "0.3"
 url = "2"

@@ -7,6 +7,7 @@ mod overlay;
 mod pin;
 mod popup;
 mod ocr_popup;
+#[cfg(not(windows))]
 mod selector;
 use popup::PopupState;
 
@@ -55,6 +56,7 @@ fn parse(args: &[String]) -> Result<Option<IpcCommand>, &'static str> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(windows))]
     if args.first().map(String::as_str) == Some("_select") {
         let [_, path, w, h] = args.as_slice() else {
             std::process::exit(2);
@@ -72,79 +74,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let cmd = parse(&args)?;
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
     #[cfg(any(target_os = "linux", windows))]
     let path = default_socket_path();
     #[cfg(not(any(target_os = "linux", windows)))]
     let path = std::path::PathBuf::from("scano.sock");
-    if let Some(c) = cmd {
-        match rt.block_on(send_command(&path, &c)) {
-            Ok(()) => return Ok(()),
-            Err(PlatformError::Io(e)) if
-                matches!(c,CaptureTranslate|CaptureOcr|ToggleTextPopup|OpenSettings) &&
-                    matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::ConnectionRefused)
-                => (),
-            Err(e) => return Err(e.into()),
+
+    // Use a temporary single-threaded runtime only for pre-GUI IPC forwarding and
+    // single-instance bind, then drop it before iced starts its own Tokio runtime.
+    let server = {
+        let boot_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        if let Some(c) = cmd {
+            match boot_rt.block_on(send_command(&path, &c)) {
+                Ok(()) => return Ok(()),
+                Err(PlatformError::Io(e))
+                    if matches!(c, CaptureTranslate | CaptureOcr | ToggleTextPopup | OpenSettings)
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-    }
-    let server =
-        match rt.block_on(IpcServer::bind(&path)) {
+        match boot_rt.block_on(IpcServer::bind(&path)) {
             Ok(s) => s,
             Err(PlatformError::AlreadyRunning) => {
-                if let Some(c) = cmd { rt.block_on(send_command(path, &c))? }
+                if let Some(c) = cmd {
+                    boot_rt.block_on(send_command(path, &c))?;
+                }
                 eprintln!("Scano 已在运行");
-                return Ok(())
+                return Ok(());
             }
             Err(e) => return Err(e.into()),
-        };
-    let (tx, rx) = mpsc::unbounded_channel();
-    if let Some(c) = cmd { tx.send(c)? }
-    let ipc = tx.clone();
-    let cmd_tx = tx.clone();
-    rt.spawn(async move
-            {
-            if let Err(e) = server.accept_loop(ipc).await {
-                eprintln!("IPC: {e}")
-            }
-        });
-    let (tray_tx, mut tray_actions) = mpsc::unbounded_channel();
-    rt.spawn(async move {
-        while let Some(a) = tray_actions.recv().await {
-            let cmd = match a {
-                TrayAction::CaptureTranslate => CaptureTranslate,
-                TrayAction::CaptureOcr => CaptureOcr,
-                TrayAction::ToggleTextPopup => ToggleTextPopup,
-                TrayAction::OpenSettings => OpenSettings,
-                TrayAction::Quit => Quit,
-            };
-            if tx.send(cmd).is_err() {
-                break;
-            }
         }
-    });
-    #[cfg(not(windows))]
-    {
-        let tray_tx = tray_tx.clone();
-        rt.spawn(async move {
-            let _handle = match scano_platform::tray::spawn_tray(tray_tx).await {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("警告：托盘不可用 {e}");
-                    return;
-                }
-            };
-            std::future::pending::<()>().await;
-        });
+    };
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    if let Some(c) = cmd {
+        tx.send(c)?;
     }
-    rt.spawn(async {
-        pipeline::warmup_network().await;
-    });
+    let server_slot = Arc::new(std::sync::Mutex::new(Some(server)));
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     iced::daemon(
-        move || boot(rx.clone(), tray_tx.clone(), cmd_tx.clone()),
+        move || boot(rx.clone(), tx.clone(), server_slot.clone()),
         App::update,
         App::view,
     )
@@ -355,14 +328,11 @@ async fn launch_win_overlay(ocr: bool, pin_hotkey: String) -> Result<WinOverlayS
 }
 
 #[cfg(not(windows))]
-type SelectorHold = tokio::process::ChildStdin;
-#[cfg(windows)]
-type SelectorHold = scano_win::selector::SelectorHold;
-
-static SELECTOR_HOLD: std::sync::Mutex<Option<SelectorHold>> =
+static SELECTOR_HOLD: std::sync::Mutex<Option<tokio::process::ChildStdin>> =
     std::sync::Mutex::new(None);
 
 fn release_selector() {
+    #[cfg(not(windows))]
     if let Ok(mut guard) = SELECTOR_HOLD.lock() {
         guard.take();
     }
@@ -423,30 +393,6 @@ fn schedule_release_anim(_delay_ms: u64) -> Task<Msg> {
 
 #[cfg(not(windows))]
 async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32; 4]>)>, String> {
-    #[cfg(windows)]
-    {
-        return tokio::task::spawn_blocking(|| {
-            let frame = scano_win::capture::capture_primary_bgra()?;
-            let scale = frame.scale_factor.max(0.5);
-            let (region, hold) =
-                scano_win::selector::select_region(frame.bgra.clone(), frame.bounds)?;
-            let Some(region) = region else {
-                drop(hold);
-                return Ok(None);
-            };
-            let rgba = scano_win::color::bgra_to_rgba(&frame.bgra);
-            let image = RgbaImage::from_raw(frame.bounds.width, frame.bounds.height, rgba)
-                .ok_or_else(|| "captured RGBA buffer size mismatch".to_string())?;
-            if let Ok(mut guard) = SELECTOR_HOLD.lock() {
-                *guard = Some(hold);
-            }
-            Ok(Some((Arc::new(image), scale, Some(region))))
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(windows))]
-    {
     let screen = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
         capture_screen(),
@@ -518,7 +464,6 @@ async fn capture_and_select() -> Result<Option<(Arc<RgbaImage>, f32, Option<[u32
         drop(stdin);
         let _ = child.kill().await;
         Ok(None)
-    }
     }
 }
 
@@ -601,19 +546,7 @@ struct App {
     win_overlay: Option<WinOverlaySession>,
 }
 
-fn boot(
-    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>,
-    #[allow(unused_variables)] tray_tx: mpsc::UnboundedSender<TrayAction>,
-    #[allow(unused_variables)] cmd_tx: mpsc::UnboundedSender<IpcCommand>,
-) -> (App, Task<Msg>) {
-    let mut cfg =
-        AppConfig::default_path().and_then(AppConfig::load).unwrap_or_else(|e|
-                {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!("配置读取失败 {e}")
-                    }
-                    AppConfig::default()
-                });
+fn sanitize_boot_config(cfg: &mut AppConfig) {
     // Remove retired TransmartFree / IcibaFree profiles from existing user configs.
     cfg.translate_profiles.retain(|p| {
         !matches!(
@@ -646,8 +579,83 @@ fn boot(
             *id = "volcengine".into();
         }
     }
+}
+
+fn boot(
+    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<IpcCommand>>>,
+    cmd_tx: mpsc::UnboundedSender<IpcCommand>,
+    server_slot: Arc<std::sync::Mutex<Option<IpcServer>>>,
+) -> (App, Task<Msg>) {
+    let mut cfg =
+        AppConfig::default_path().and_then(AppConfig::load).unwrap_or_else(|e|
+                {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("配置读取失败 {e}")
+                    }
+                    AppConfig::default()
+                });
+    sanitize_boot_config(&mut cfg);
     scano_core::config::set_runtime_proxy(cfg.general.proxy_mode, &cfg.general.custom_proxy);
     std::thread::spawn(pipeline::warmup);
+
+    let (tray_tx, mut tray_actions) = mpsc::unbounded_channel();
+    let bridge_tx = cmd_tx.clone();
+    let tray_bridge = Task::future(async move {
+        while let Some(a) = tray_actions.recv().await {
+            let cmd = match a {
+                TrayAction::CaptureTranslate => CaptureTranslate,
+                TrayAction::CaptureOcr => CaptureOcr,
+                TrayAction::ToggleTextPopup => ToggleTextPopup,
+                TrayAction::OpenSettings => OpenSettings,
+                TrayAction::Quit => Quit,
+            };
+            if bridge_tx.send(cmd).is_err() {
+                break;
+            }
+        }
+    })
+    .discard();
+
+    let ipc_task = if let Some(server) = server_slot.lock().ok().and_then(|mut g| g.take()) {
+        let ipc_tx = cmd_tx.clone();
+        Task::future(async move {
+            if let Err(e) = server.accept_loop(ipc_tx).await {
+                eprintln!("IPC: {e}");
+            }
+        })
+        .discard()
+    } else {
+        Task::none()
+    };
+
+    #[cfg(not(windows))]
+    let tray_spawn = {
+        let tray_tx = tray_tx.clone();
+        Task::future(async move {
+            let _handle = match scano_platform::tray::spawn_tray(tray_tx).await {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("警告：托盘不可用 {e}");
+                    return;
+                }
+            };
+            std::future::pending::<()>().await;
+        })
+        .discard()
+    };
+    #[cfg(windows)]
+    let tray_spawn = Task::none();
+
+    #[cfg(target_os = "linux")]
+    let portal_hotkeys = {
+        let hotkey_tx = cmd_tx.clone();
+        Task::future(scano_platform::hotkeys::run_portal_shortcuts(hotkey_tx)).discard()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let portal_hotkeys = Task::none();
+
+    let warmup_task = Task::future(pipeline::warmup_network()).discard();
+
     let commands =
         iced::futures::stream::unfold(rx,
             |rx|
@@ -693,7 +701,14 @@ fn boot(
             hotkeys,
             #[cfg(windows)]
             win_overlay: None,
-        }, Task::run(commands, Msg::Command))
+        }, Task::batch([
+            Task::run(commands, Msg::Command),
+            ipc_task,
+            tray_bridge,
+            tray_spawn,
+            portal_hotkeys,
+            warmup_task,
+        ]))
 }
 
 fn resizable_frame<'a>(id: window::Id, content: Element<'a, Msg>) -> Element<'a, Msg> {
@@ -868,8 +883,115 @@ impl App {
         self.cfg = Arc::new(next);
     }
 
-    fn close_window(&mut self, id: window::Id) -> Task<Msg> {
-        let removed = self.windows.remove(&id);
+    fn start_stream_task(
+        &self,
+        screen: Arc<RgbaImage>,
+        region: [u32; 4],
+        ocr: bool,
+        index: usize,
+        map_event: impl Fn(pipeline::StreamEvent) -> Msg + Send + 'static,
+    ) -> Task<Msg> {
+        let rx = pipeline::process_stream(screen, region, ocr, self.cfg.clone(), index, true);
+        let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
+            let ev = rx.recv().await?;
+            Some((ev, rx))
+        });
+        Task::run(stream, map_event)
+    }
+
+    fn apply_pane_doc(&mut self, id: window::Id, doc: Box<pipeline::Document>) {
+        if let Some(WindowKind::Pane(p)) = self.windows.get_mut(&id) {
+            if let Some(actual_idx) = self
+                .cfg
+                .translate_profiles
+                .iter()
+                .position(|prof| prof.id == doc.actual_source)
+            {
+                p.index = actual_idx;
+            }
+            p.sheet = Some(Sheet::new(doc));
+            if p.screen.is_none() {
+                p.refresh_scaled();
+            }
+        }
+    }
+
+    fn open_ocr_popup(&mut self, text: &str, close_prev: Task<Msg>) -> Task<Msg> {
+        let status = if text.is_empty() {
+            "未识别到文字".into()
+        } else {
+            match self
+                .clipboard
+                .as_mut()
+                .ok_or_else(|| "剪贴板不可用".to_string())
+                .and_then(|c| c.set_text(text.to_owned()).map_err(|e| e.to_string()))
+            {
+                Ok(()) => "已自动复制到剪贴板，可直接编辑".into(),
+                Err(e) => format!("自动复制失败：{e}"),
+            }
+        };
+        let (ocr_id, open) = window::open(window::Settings {
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "scano".into(),
+                ..Default::default()
+            },
+            size: self.ocr_size.unwrap_or(iced::Size::new(560., 400.)),
+            min_size: Some(iced::Size::new(380., 260.)),
+            position: window::Position::Centered,
+            decorations: false,
+            transparent: theme::uses_custom_window_chrome(),
+            level: window::Level::AlwaysOnTop,
+            icon: app_window_icon(),
+            ..Default::default()
+        });
+        self.windows.insert(ocr_id, WindowKind::Ocr(ocr_popup::OcrState::new(text, status)));
+        Task::batch([
+            close_prev,
+            open.discard().chain(iced::widget::operation::focus("ocr-output")),
+        ])
+    }
+
+    #[cfg(windows)]
+    fn apply_win_overlay_doc(&mut self, doc: Box<pipeline::Document>, sync_index: bool) {
+        use scano_win::overlay_host::OverlayCommand;
+        if let Some(sess) = &mut self.win_overlay {
+            let rendered = doc.session.rendered_image.clone();
+            let bgra = scano_win::color::rgba_to_bgra(rendered.as_raw());
+            let engine_label = crate::popup::source_short_label(&doc.actual_source).to_string();
+            if sync_index
+                && let Some(actual_idx) = self
+                    .cfg
+                    .translate_profiles
+                    .iter()
+                    .position(|p| p.id == doc.actual_source)
+            {
+                sess.index = actual_idx;
+            }
+            let engines = self
+                .cfg
+                .translate_profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (
+                        crate::popup::source_short_label(&p.id).to_string(),
+                        i == sess.index,
+                    )
+                })
+                .collect();
+            sess.sheet = Some(Sheet::new(doc));
+            sess.host.send(OverlayCommand::SetRendered {
+                bgra,
+                width: rendered.width(),
+                height: rendered.height(),
+                engine_label,
+                engines,
+            });
+        }
+    }
+
+    fn on_window_removed(&mut self, removed: Option<WindowKind>) -> Task<Msg> {
         let was_overlay = matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
         let was_popup = matches!(removed, Some(WindowKind::Popup(_)));
         if matches!(
@@ -886,7 +1008,9 @@ impl App {
                 let _ = hm.reload(&self.cfg.hotkeys);
             }
         }
-        release_selector();
+        if was_overlay {
+            release_selector();
+        }
         let release = if was_overlay && !self.capturing && !self.has_overlay() {
             // Let Mutter finish processing the destroy/unmap before re-enabling animations
             // (matches Netflate/LumineCapture's close roundtrip ordering).
@@ -895,11 +1019,18 @@ impl App {
             Task::none()
         };
         let stop_tts = if was_popup {
+            self.popup_focused = false;
             Task::future(scano_platform::tts::stop()).discard()
         } else {
             Task::none()
         };
-        Task::batch([window::close(id), release, stop_tts])
+        Task::batch([release, stop_tts])
+    }
+
+    fn close_window(&mut self, id: window::Id) -> Task<Msg> {
+        let removed = self.windows.remove(&id);
+        let cleanup = self.on_window_removed(removed);
+        Task::batch([window::close(id), cleanup])
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -994,10 +1125,7 @@ impl App {
             }
             Msg::Command(OpenSettings) => {
                 if let Some((&id,_)) = self.windows.iter().find(|(_,w)| matches!(w, WindowKind::Settings(_))) {
-                    return window::minimize(id, false)
-                        .chain(window::set_level(id, window::Level::AlwaysOnTop))
-                        .chain(window::gain_focus(id))
-                        .chain(window::set_level(id, window::Level::Normal));
+                    return restore_window(id, false);
                 }
                 let (id,open) = window::open(window::Settings {
                     #[cfg(target_os="linux")]
@@ -1138,33 +1266,18 @@ impl App {
                         return schedule_release_anim(90);
                     }
                     Ok(Some((img, scale, region))) => {
-                        let (id, open) =
-                            window::open(window::Settings {
-                                    #[cfg(target_os="linux")]
-                                    platform_specific: window::settings::PlatformSpecific {
-                                        application_id: "scano".into(),
-                                        ..Default::default()
-                                    },
-                                    // Avoid winit Fullscreen::Borderless on Windows so DWM does
-                                    // not trigger MarkFullscreenWindow / DirectFlip transitions.
-                                    #[cfg(windows)]
-                                    fullscreen: false,
-                                    #[cfg(windows)]
-                                    resizable: false,
-                                    #[cfg(windows)]
-                                    size: iced::Size::new(
-                                        (img.width() as f32 / scale).ceil(),
-                                        (img.height() as f32 / scale).ceil(),
-                                    ),
-                                    #[cfg(windows)]
-                                    position: window::Position::Specific(Point::ORIGIN),
-                                    #[cfg(not(windows))]
-                                    fullscreen: true,
-                                    decorations: false,
-                                    transparent: false,
-                                    level: window::Level::AlwaysOnTop,
-                                    ..Default::default()
-                                });
+                        let (id, open) = window::open(window::Settings {
+                            #[cfg(target_os = "linux")]
+                            platform_specific: window::settings::PlatformSpecific {
+                                application_id: "scano".into(),
+                                ..Default::default()
+                            },
+                            fullscreen: true,
+                            decorations: false,
+                            transparent: false,
+                            level: window::Level::AlwaysOnTop,
+                            ..Default::default()
+                        });
                         let index =
                             self.cfg.translate_profiles.iter().position(|p|
                                         p.id == self.cfg.screenshot_default_id).unwrap_or(0);
@@ -1173,19 +1286,7 @@ impl App {
                         let task = if let Some(region) = region {
                             pane.region = Some(region);
                             pane.loading = true;
-                            let rx = pipeline::process_stream(
-                                img,
-                                region,
-                                ocr,
-                                self.cfg.clone(),
-                                index,
-                                true,
-                            );
-                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
-                                let ev = rx.recv().await?;
-                                Some((ev, rx))
-                            });
-                            Task::run(stream, move |ev| match ev {
+                            self.start_stream_task(img, region, ocr, index, move |ev| match ev {
                                 pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
                                 pipeline::StreamEvent::Done(r) => Msg::Done(id, r),
                             })
@@ -1194,12 +1295,6 @@ impl App {
                         };
                         self.windows.insert(id, WindowKind::Pane(pane));
                         let open = open.then(|id| {
-                            #[cfg(windows)]
-                            let ready = Task::perform(
-                                tokio::time::sleep(std::time::Duration::from_millis(32)),
-                                |()| Msg::OverlayReady,
-                            );
-                            #[cfg(not(windows))]
                             let ready = Task::perform(
                                 tokio::time::sleep(std::time::Duration::from_millis(120)),
                                 |()| Msg::OverlayReady,
@@ -1245,28 +1340,7 @@ impl App {
             },
             Msg::Closed(id) => {
                 let removed = self.windows.remove(&id);
-                if matches!(
-                    removed,
-                    Some(WindowKind::Popup(_) | WindowKind::Settings(_) | WindowKind::Ocr(_))
-                ) {
-                    self.persist_window_sizes();
-                }
-                let was_overlay =
-                    matches!(removed, Some(WindowKind::Pane(ref p)) if p.screen.is_some());
-                if let Some(WindowKind::Settings(s)) = removed
-                    && s.is_recording_hotkey()
-                {
-                    #[cfg(windows)]
-                    if let Some(hm) = &mut self.hotkeys {
-                        let _ = hm.reload(&self.cfg.hotkeys);
-                    }
-                }
-                if was_overlay {
-                    release_selector();
-                }
-                if was_overlay && !self.capturing && !self.has_overlay() {
-                    return schedule_release_anim(90);
-                }
+                return self.on_window_removed(removed);
             }
             #[cfg(windows)]
             Msg::WinOverlayStarted(ocr, result) => {
@@ -1313,24 +1387,11 @@ impl App {
                         self.win_overlay = None;
                     }
                     OverlayEvent::Selected { region } => {
-                        if let Some(sess) = &mut self.win_overlay {
+                        if let Some((img, ocr, idx)) = self.win_overlay.as_mut().map(|sess| {
                             sess.region = Some(region);
-                            let img = sess.image.clone();
-                            let ocr = sess.ocr;
-                            let idx = sess.index;
-                            let rx = pipeline::process_stream(
-                                img,
-                                region,
-                                ocr,
-                                self.cfg.clone(),
-                                idx,
-                                true,
-                            );
-                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
-                                let ev = rx.recv().await?;
-                                Some((ev, rx))
-                            });
-                            return Task::run(stream, |ev| match ev {
+                            (sess.image.clone(), sess.ocr, sess.index)
+                        }) {
+                            return self.start_stream_task(img, region, ocr, idx, |ev| match ev {
                                 pipeline::StreamEvent::Partial(doc) => Msg::WinOverlayPartial(doc),
                                 pipeline::StreamEvent::Done(r) => Msg::WinOverlayDone(r),
                             });
@@ -1502,68 +1563,9 @@ impl App {
                 match result {
                     Ok(Output::Text(text)) => {
                         self.win_overlay = None;
-                        let status = if text.is_empty() {
-                            "未识别到文字".to_string()
-                        } else if let Some(c) = &mut self.clipboard {
-                            match c.set_text(text.clone()) {
-                                Ok(()) => "已自动复制到剪贴板".to_string(),
-                                Err(e) => format!("复制失败：{e}"),
-                            }
-                        } else {
-                            "识别完成".to_string()
-                        };
-                        let (ocr_id, open) = window::open(window::Settings {
-                            size: self.ocr_size.unwrap_or(iced::Size::new(560., 420.)),
-                            min_size: Some(iced::Size::new(380., 280.)),
-                            position: window::Position::Centered,
-                            decorations: false,
-                            transparent: false,
-                            level: window::Level::AlwaysOnTop,
-                            icon: app_window_icon(),
-                            ..Default::default()
-                        });
-                        self.windows.insert(
-                            ocr_id,
-                            WindowKind::Ocr(ocr_popup::OcrState::new(&text, status)),
-                        );
-                        return open.discard();
+                        return self.open_ocr_popup(&text, Task::none());
                     }
-                    Ok(Output::Image(doc)) => {
-                        if let Some(sess) = &mut self.win_overlay {
-                            let rendered = doc.session.rendered_image.clone();
-                            let bgra = scano_win::color::rgba_to_bgra(rendered.as_raw());
-                            let engine_label =
-                                crate::popup::source_short_label(&doc.actual_source).to_string();
-                            if let Some(actual_idx) = self
-                                .cfg
-                                .translate_profiles
-                                .iter()
-                                .position(|p| p.id == doc.actual_source)
-                            {
-                                sess.index = actual_idx;
-                            }
-                            let engines = self
-                                .cfg
-                                .translate_profiles
-                                .iter()
-                                .enumerate()
-                                .map(|(i, p)| {
-                                    (
-                                        crate::popup::source_short_label(&p.id).to_string(),
-                                        i == sess.index,
-                                    )
-                                })
-                                .collect();
-                            sess.sheet = Some(Sheet::new(doc));
-                            sess.host.send(OverlayCommand::SetRendered {
-                                bgra,
-                                width: rendered.width(),
-                                height: rendered.height(),
-                                engine_label,
-                                engines,
-                            });
-                        }
-                    }
+                    Ok(Output::Image(doc)) => self.apply_win_overlay_doc(doc, true),
                     Err(e) => {
                         if let Some(sess) = &self.win_overlay {
                             sess.host.send(OverlayCommand::SetError(e));
@@ -1572,35 +1574,7 @@ impl App {
                 }
             }
             #[cfg(windows)]
-            Msg::WinOverlayPartial(doc) => {
-                use scano_win::overlay_host::OverlayCommand;
-                if let Some(sess) = &mut self.win_overlay {
-                    let rendered = doc.session.rendered_image.clone();
-                    let bgra = scano_win::color::rgba_to_bgra(rendered.as_raw());
-                    let engine_label =
-                        crate::popup::source_short_label(&doc.actual_source).to_string();
-                    let engines = self
-                        .cfg
-                        .translate_profiles
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            (
-                                crate::popup::source_short_label(&p.id).to_string(),
-                                i == sess.index,
-                            )
-                        })
-                        .collect();
-                    sess.sheet = Some(Sheet::new(doc));
-                    sess.host.send(OverlayCommand::SetRendered {
-                        bgra,
-                        width: rendered.width(),
-                        height: rendered.height(),
-                        engine_label,
-                        engines,
-                    });
-                }
-            }
+            Msg::WinOverlayPartial(doc) => self.apply_win_overlay_doc(doc, false),
             #[cfg(windows)]
             Msg::WinOverlaySaved(res) => {
                 if let Some(sess) = &self.win_overlay {
@@ -1653,83 +1627,20 @@ impl App {
                     ocr_popup::Event::MinimizeWindow => return window::minimize(id, true),
                     ocr_popup::Event::MaximizeWindow => return window::toggle_maximize(id),
                     ocr_popup::Event::ShowWindowMenu => return window::show_system_menu(id),
-                    ocr_popup::Event::Close => {
-                        self.windows.remove(&id);
-                        return window::close(id);
-                    }
+                    ocr_popup::Event::Close => return self.close_window(id),
                 }
             }
-            Msg::Partial(id, doc) => {
-                if let Some(WindowKind::Pane(p)) = self.windows.get_mut(&id) {
-                    if let Some(actual_idx) = self
-                        .cfg
-                        .translate_profiles
-                        .iter()
-                        .position(|prof| prof.id == doc.actual_source)
-                    {
-                        p.index = actual_idx;
-                    }
-                    p.sheet = Some(Sheet::new(doc));
-                    if p.screen.is_none() {
-                        p.refresh_scaled();
-                    }
-                }
-            }
+            Msg::Partial(id, doc) => self.apply_pane_doc(id, doc),
             Msg::Done(id, result) => {
                 let Some(WindowKind::Pane(p)) =
                     self.windows.get_mut(&id) else { return Task::none() };
                 p.loading = false;
                 match result {
                     Ok(Output::Text(t)) => {
-                        let status = match self
-                            .clipboard
-                            .as_mut()
-                            .ok_or("剪贴板不可用".to_string())
-                            .and_then(|c| c.set_text(t.clone()).map_err(|e| e.to_string()))
-                        {
-                            Ok(()) => "已自动复制到剪贴板，可直接编辑".into(),
-                            Err(e) => format!("自动复制失败：{e}"),
-                        };
                         let close_old = self.close_window(id);
-                        let (ocr_id, open) = window::open(window::Settings {
-                            #[cfg(target_os = "linux")]
-                            platform_specific: window::settings::PlatformSpecific {
-                                application_id: "scano".into(),
-                                ..Default::default()
-                            },
-                            size: self.ocr_size.unwrap_or(iced::Size::new(560., 400.)),
-                            min_size: Some(iced::Size::new(380., 260.)),
-                            position: window::Position::Centered,
-                            decorations: false,
-                            transparent: theme::uses_custom_window_chrome(),
-                            level: window::Level::AlwaysOnTop,
-                            icon: app_window_icon(),
-                            ..Default::default()
-                        });
-                        self.windows.insert(
-                            ocr_id,
-                            WindowKind::Ocr(ocr_popup::OcrState::new(&t, status)),
-                        );
-                        return Task::batch([
-                            close_old,
-                            open.discard()
-                                .chain(iced::widget::operation::focus("ocr-output")),
-                        ]);
+                        return self.open_ocr_popup(&t, close_old);
                     }
-                    Ok(Output::Image(doc)) => {
-                        if let Some(actual_idx) = self
-                            .cfg
-                            .translate_profiles
-                            .iter()
-                            .position(|p| p.id == doc.actual_source)
-                        {
-                            p.index = actual_idx;
-                        }
-                        p.sheet = Some(Sheet::new(doc));
-                        if p.screen.is_none() {
-                            p.refresh_scaled();
-                        }
-                    }
+                    Ok(Output::Image(doc)) => self.apply_pane_doc(id, doc),
                     Err(e) => { eprintln!("{e}"); p.error = Some(e) }
                 }
             }
@@ -1758,19 +1669,8 @@ impl App {
                             p.region = Some(region);
                             p.error = None;
                             p.loading = true;
-                            let rx = pipeline::process_stream(
-                                screen.clone(),
-                                region,
-                                p.ocr,
-                                self.cfg.clone(),
-                                p.index,
-                                true,
-                            );
-                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
-                                let ev = rx.recv().await?;
-                                Some((ev, rx))
-                            });
-                            return Task::run(stream, move |ev| match ev {
+                            let (screen, ocr, index) = (screen.clone(), p.ocr, p.index);
+                            return self.start_stream_task(screen, region, ocr, index, move |ev| match ev {
                                 pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
                                 pipeline::StreamEvent::Done(r) => Msg::Done(id, r),
                             });
@@ -1780,19 +1680,8 @@ impl App {
                         if p.pointer(a) && let Some((screen, _)) = &p.screen &&
                                 let Some(region) = p.region {
                             p.loading = true;
-                            let rx = pipeline::process_stream(
-                                screen.clone(),
-                                region,
-                                p.ocr,
-                                self.cfg.clone(),
-                                p.index,
-                                true,
-                            );
-                            let stream = iced::futures::stream::unfold(rx, |mut rx| async move {
-                                let ev = rx.recv().await?;
-                                Some((ev, rx))
-                            });
-                            return Task::run(stream, move |ev| match ev {
+                            let (screen, ocr, index) = (screen.clone(), p.ocr, p.index);
+                            return self.start_stream_task(screen, region, ocr, index, move |ev| match ev {
                                 pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
                                 pipeline::StreamEvent::Done(r) => Msg::Done(id, r),
                             });
@@ -1923,5 +1812,38 @@ mod tests {
     fn invalid() {
         assert!(parse(&["bad".into()]).is_err());
         assert!(parse(&["capture".into(),"quit".into()]).is_err())
+    }
+
+    #[test]
+    fn pin_hotkey_matching() {
+        use keyboard::{Key, Modifiers, key::Named};
+        assert!(matches_pin_hotkey("Ctrl+W", &Key::Character("w".into()), Modifiers::CTRL));
+        assert!(matches_pin_hotkey("Ctrl+W", &Key::Character("W".into()), Modifiers::CTRL));
+        assert!(!matches_pin_hotkey("Ctrl+W", &Key::Character("w".into()), Modifiers::empty()));
+        assert!(matches_pin_hotkey("P", &Key::Character("p".into()), Modifiers::empty()));
+        assert!(matches_pin_hotkey("Ctrl+Enter", &Key::Named(Named::Enter), Modifiers::CTRL));
+        assert!(matches_pin_hotkey("F4", &Key::Named(Named::F4), Modifiers::empty()));
+        assert!(!matches_pin_hotkey("", &Key::Character("w".into()), Modifiers::empty()));
+    }
+
+    #[test]
+    fn boot_config_migration_removes_retired_and_ensures_builtins() {
+        use scano_core::config::{Profile, TranslateProviderKind as K};
+        let mut cfg = AppConfig {
+            translate_profiles: vec![
+                Profile::new("transmart", K::TransmartFree),
+                Profile::new("iciba", K::IcibaFree),
+                Profile::new("bilibili", K::BilibiliFree),
+            ],
+            screenshot_default_id: "transmart".into(),
+            popup_enabled_ids: vec!["iciba".into(), "bilibili".into()],
+            ..Default::default()
+        };
+        sanitize_boot_config(&mut cfg);
+        assert!(!cfg.translate_profiles.iter().any(|p| matches!(p.provider, K::TransmartFree | K::IcibaFree)));
+        assert!(cfg.translate_profiles.iter().any(|p| p.provider == K::VolcengineFree));
+        assert!(cfg.translate_profiles.iter().any(|p| p.provider == K::YoudaoWebFree));
+        assert_eq!(cfg.screenshot_default_id, "bilibili");
+        assert_eq!(cfg.popup_enabled_ids, vec!["volcengine"]);
     }
 }

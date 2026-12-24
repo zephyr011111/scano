@@ -11,8 +11,6 @@ pub mod geometry;
 pub mod capture;
 #[cfg(windows)]
 pub mod overlay_host;
-#[cfg(windows)]
-pub mod selector;
 
 /// Returns `true` on Windows 11 (OS build >= 22000), `false` on Windows 10 and earlier.
 ///

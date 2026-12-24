@@ -1,10 +1,14 @@
-use cosmic_text::{FontSystem, SwashCache};
+use scano_core::{
+    config::*,
+    cosmic_text::{FontSystem, SwashCache},
+    layout::*,
+    model::*,
+};
 use image::{
     ColorType, ImageEncoder, RgbImage, RgbaImage,
     codecs::jpeg::JpegEncoder,
     imageops,
 };
-use scano_core::{config::*, layout::*, model::*};
 use scano_ocr::{OcrEngine, OcrRouter, YoudaoFreeOcrClient};
 use scano_platform::secrets::SystemSecretStore;
 use scano_translate::*;
@@ -39,16 +43,19 @@ pub enum StreamEvent {
     Done(Result<Output, String>),
 }
 
+pub(crate) fn prefer_local_ocr(cfg: &AppConfig) -> bool {
+    cfg.default_ocr_id == "local-oar"
+        || cfg
+            .ocr_profiles
+            .iter()
+            .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar)
+}
+
 /// Fires background pre-warming of the local OCR engine when the user starts
 /// dragging a screenshot selection rectangle, hiding cold-start latency (~500ms)
 /// behind selection time without waking the discrete GPU during idle UI usage.
 pub fn prewarm_local_ocr_async(cfg: Arc<AppConfig>) {
-    let prefer_local = cfg.default_ocr_id == "local-oar"
-        || cfg
-            .ocr_profiles
-            .iter()
-            .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar);
-    if !prefer_local {
+    if !prefer_local_ocr(&cfg) {
         return;
     }
     tokio::spawn(async {
@@ -113,22 +120,18 @@ pub async fn warmup_network() {
     // On Windows, pre-warming DirectML does not wake an isolated Linux dGPU;
     // on Linux, keep dGPU asleep until the user actually invokes local OCR.
     #[cfg(not(target_os = "linux"))]
-    if let Ok(cfg) = AppConfig::default_path().and_then(AppConfig::load) {
-        let prefer_local = cfg.default_ocr_id == "local-oar"
-            || cfg
-                .ocr_profiles
-                .iter()
-                .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar);
-        if prefer_local {
-            local_ocr_engine().warmup().await;
-        }
+    if let Ok(cfg) = AppConfig::default_path().and_then(AppConfig::load)
+        && prefer_local_ocr(&cfg)
+    {
+        local_ocr_engine().warmup().await;
     }
 }
 
 fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
-    let mut rgb = Vec::with_capacity((img.width() as usize) * (img.height() as usize) * 3);
-    for p in img.pixels() {
-        rgb.extend_from_slice(&[p[0], p[1], p[2]]);
+    let raw = img.as_raw();
+    let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
+    for px in raw.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
     }
     RgbImage::from_raw(img.width(), img.height(), rgb).expect("rgb buffer size matches")
 }
@@ -294,7 +297,6 @@ fn build_document_from_ocr(
             rendered_image: base,
             view_mode: OverlayViewMode::Translated,
             paragraphs,
-            hovered_para_id: None,
             selection: None,
         },
         integrated,
@@ -317,13 +319,7 @@ pub fn process_stream(
 ) -> tokio::sync::mpsc::UnboundedReceiver<StreamEvent> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let prefer_local = !ocr_only
-            && (cfg.default_ocr_id == "local-oar"
-                || cfg
-                    .ocr_profiles
-                    .iter()
-                    .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar));
-        if !prefer_local {
+        if ocr_only || !prefer_local_ocr(&cfg) {
             let res = process_with_race(screen, region, ocr_only, cfg, index, allow_race)
                 .await
                 .map_err(|e| e.to_string());
@@ -466,13 +462,6 @@ pub fn process_stream(
     rx
 }
 
-#[allow(dead_code)]
-pub async fn process(screen: Arc<RgbaImage>, region: [u32; 4],
-    ocr_only: bool, cfg: Arc<AppConfig>, index: usize)
-    -> Result<Output, Error> {
-    process_with_race(screen, region, ocr_only, cfg, index, true).await
-}
-
 pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     ocr_only: bool, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
     -> Result<Output, Error> {
@@ -485,11 +474,7 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     let ocr_start = Instant::now();
     // Only prefer local CPU OCR when explicitly selected as default; otherwise use fast online
     // integrated OCR first and silently fall back to local OCR when offline/failing.
-    let prefer_local = cfg.default_ocr_id == "local-oar"
-        || cfg
-            .ocr_profiles
-            .iter()
-            .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar);
+    let prefer_local = prefer_local_ocr(&cfg);
 
     let mut local_out = None;
     if prefer_local {
@@ -643,78 +628,60 @@ pub fn unload_local_ocr() {
     local_ocr_engine().unload();
 }
 
-fn youdao_slot() -> &'static Mutex<Option<Arc<YoudaoFreeOcrClient>>> {
-    static CLIENT: OnceLock<Mutex<Option<Arc<YoudaoFreeOcrClient>>>> = OnceLock::new();
-    CLIENT.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct HttpClientCache {
+    youdao_ocr: Option<Arc<YoudaoFreeOcrClient>>,
+    google: Option<Arc<GoogleFreeTranslator>>,
+    bing: Option<Arc<BingFreeTranslator>>,
+    volc: Option<Arc<dyn Translator>>,
 }
 
-fn google_slot() -> &'static Mutex<Option<Arc<GoogleFreeTranslator>>> {
-    static CLIENT: OnceLock<Mutex<Option<Arc<GoogleFreeTranslator>>>> = OnceLock::new();
-    CLIENT.get_or_init(|| Mutex::new(None))
-}
-
-fn bing_slot() -> &'static Mutex<Option<Arc<BingFreeTranslator>>> {
-    static CLIENT: OnceLock<Mutex<Option<Arc<BingFreeTranslator>>>> = OnceLock::new();
-    CLIENT.get_or_init(|| Mutex::new(None))
-}
-
-fn volc_slot() -> &'static Mutex<Option<Arc<dyn Translator>>> {
-    static CLIENT: OnceLock<Mutex<Option<Arc<dyn Translator>>>> = OnceLock::new();
-    CLIENT.get_or_init(|| Mutex::new(None))
+fn http_cache() -> &'static Mutex<HttpClientCache> {
+    static CACHE: OnceLock<Mutex<HttpClientCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HttpClientCache::default()))
 }
 
 pub fn reset_http_clients() {
-    if let Ok(mut g) = youdao_slot().lock() {
-        *g = None;
+    if let Ok(mut g) = http_cache().lock() {
+        *g = HttpClientCache::default();
     }
-    if let Ok(mut g) = google_slot().lock() {
-        *g = None;
+}
+
+fn get_or_init_client<T: Clone>(
+    project: impl Fn(&mut HttpClientCache) -> &mut Option<T>,
+    build: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    if let Ok(mut g) = http_cache().lock()
+        && let Some(existing) = project(&mut g)
+    {
+        return Ok(existing.clone());
     }
-    if let Ok(mut g) = bing_slot().lock() {
-        *g = None;
+    let created = build()?;
+    if let Ok(mut g) = http_cache().lock() {
+        *project(&mut g) = Some(created.clone());
     }
-    if let Ok(mut g) = volc_slot().lock() {
-        *g = None;
-    }
+    Ok(created)
 }
 
 fn cached_youdao_ocr() -> Result<Arc<dyn OcrEngine>, Error> {
-    if let Ok(g) = youdao_slot().lock()
-        && let Some(c) = g.as_ref()
-    {
-        return Ok(c.clone());
-    }
-    let c = Arc::new(YoudaoFreeOcrClient::new(IMAGE_TRANSLATE_SECRET.into())?);
-    if let Ok(mut g) = youdao_slot().lock() {
-        *g = Some(c.clone());
-    }
-    Ok(c)
+    Ok(get_or_init_client(
+        |c| &mut c.youdao_ocr,
+        || Ok(Arc::new(YoudaoFreeOcrClient::new(IMAGE_TRANSLATE_SECRET.into())?)),
+    )?)
 }
 
 fn cached_google() -> Result<Arc<dyn Translator>, Error> {
-    if let Ok(g) = google_slot().lock()
-        && let Some(c) = g.as_ref()
-    {
-        return Ok(c.clone());
-    }
-    let c = Arc::new(GoogleFreeTranslator::new()?);
-    if let Ok(mut g) = google_slot().lock() {
-        *g = Some(c.clone());
-    }
-    Ok(c)
+    Ok(get_or_init_client(
+        |c| &mut c.google,
+        || Ok(Arc::new(GoogleFreeTranslator::new()?)),
+    )?)
 }
 
 pub(crate) fn cached_bing_raw() -> Result<Arc<BingFreeTranslator>, Error> {
-    if let Ok(g) = bing_slot().lock()
-        && let Some(c) = g.as_ref()
-    {
-        return Ok(c.clone());
-    }
-    let c = Arc::new(BingFreeTranslator::new()?);
-    if let Ok(mut g) = bing_slot().lock() {
-        *g = Some(c.clone());
-    }
-    Ok(c)
+    get_or_init_client(
+        |c| &mut c.bing,
+        || Ok(Arc::new(BingFreeTranslator::new()?)),
+    )
 }
 
 fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
@@ -722,17 +689,10 @@ fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
 }
 
 fn cached_volc(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error> {
-    if let Ok(g) = volc_slot().lock()
-        && let Some(c) = g.as_ref()
-    {
-        return Ok(c.clone());
-    }
-    let c = scano_translate::build_translator(p, None)
-        .ok_or("火山翻译初始化失败")?;
-    if let Ok(mut g) = volc_slot().lock() {
-        *g = Some(c.clone());
-    }
-    Ok(c)
+    get_or_init_client(
+        |c| &mut c.volc,
+        || scano_translate::build_translator(p, None).ok_or_else(|| "火山翻译初始化失败".into()),
+    )
 }
 
 pub fn warmup() {
@@ -819,19 +779,46 @@ pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error>
         _ => {}
     }
     let secret = secret(p)?;
-    let (profile,prompt) = crate::settings::split_prompt(p);
-    let engine = scano_translate::build_translator(&profile,secret.as_deref())
-        .ok_or("翻译源不可用，请检查类型、地址、模型和凭据")?;
-    // The shared factory currently hard-codes an empty system prompt.
+    let (profile, prompt) = crate::settings::split_prompt(p);
     if profile.provider == TranslateProviderKind::OpenAiCompat && !prompt.is_empty() {
-        return Ok(Arc::new(OpenAiCompatTranslator::new(profile.endpoint.as_deref().ok_or("缺少地址")?,
-            secret.unwrap_or_default(),profile.model.ok_or("缺少模型")?,prompt)?))
+        return Ok(Arc::new(OpenAiCompatTranslator::new(
+            profile.endpoint.as_deref().ok_or("缺少地址")?,
+            secret.unwrap_or_default(),
+            profile.model.ok_or("缺少模型")?,
+            prompt,
+        )?));
     }
-    Ok(engine)
+    scano_translate::build_translator(&profile, secret.as_deref())
+        .ok_or_else(|| "翻译源不可用，请检查类型、地址、模型和凭据".into())
 }
 
 fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+}
+
+fn normalize_bracket_pair(chars: &mut [char], half_open: char, half_close: char, full_open: char, full_close: char) {
+    let len = chars.len();
+    let mut i = 0;
+    while i < len {
+        if chars[i] == half_open || chars[i] == full_open {
+            if let Some(rel_end) = chars[i + 1..]
+                .iter()
+                .position(|&c| c == half_close || c == full_close || c == half_open || c == full_open)
+            {
+                let end = i + 1 + rel_end;
+                if chars[end] == half_close || chars[end] == full_close {
+                    let has_cjk = chars[i + 1..end].iter().any(|&c| is_cjk(c));
+                    if has_cjk || chars[i] == full_open || chars[end] == full_close {
+                        chars[i] = full_open;
+                        chars[end] = full_close;
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Normalizes mixed/half-width brackets and punctuation in Chinese translations
@@ -842,52 +829,10 @@ pub(crate) fn normalize_cjk_punctuation(input: &str) -> String {
         return input.to_string();
     }
     let mut chars: Vec<char> = input.chars().collect();
+    normalize_bracket_pair(&mut chars, '[', ']', '【', '】');
+    normalize_bracket_pair(&mut chars, '(', ')', '（', '）');
+
     let len = chars.len();
-
-    let mut i = 0;
-    while i < len {
-        if matches!(chars[i], '[' | '【') {
-            if let Some(rel_end) = chars[i + 1..]
-                .iter()
-                .position(|&c| matches!(c, ']' | '】' | '[' | '【'))
-            {
-                let end = i + 1 + rel_end;
-                if matches!(chars[end], ']' | '】') {
-                    let has_cjk = chars[i + 1..end].iter().any(|&c| is_cjk(c));
-                    if has_cjk || chars[i] == '【' || chars[end] == '】' {
-                        chars[i] = '【';
-                        chars[end] = '】';
-                    }
-                    i = end + 1;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let mut i = 0;
-    while i < len {
-        if matches!(chars[i], '(' | '（') {
-            if let Some(rel_end) = chars[i + 1..]
-                .iter()
-                .position(|&c| matches!(c, ')' | '）' | '(' | '（'))
-            {
-                let end = i + 1 + rel_end;
-                if matches!(chars[end], ')' | '）') {
-                    let has_cjk = chars[i + 1..end].iter().any(|&c| is_cjk(c));
-                    if has_cjk || chars[i] == '（' || chars[end] == '）' {
-                        chars[i] = '（';
-                        chars[end] = '）';
-                    }
-                    i = end + 1;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-
     for idx in 0..len {
         let prev_is_cjk = idx > 0
             && (is_cjk(chars[idx - 1])

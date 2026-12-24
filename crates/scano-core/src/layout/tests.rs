@@ -517,3 +517,79 @@ fn fractional_baselines_round_without_drift_and_clip_at_bottom() {
         }
     }
 }
+
+#[test]
+fn list_prefix_and_column_gutter_detection() {
+    let img = white();
+    for sample in [
+        "1. First item",
+        "  23) Second",
+        "4）中文编号",
+        "5、顿号编号",
+        "• bullet",
+        "- dash",
+        "[x] done",
+        "[ ] todo",
+        "【标签】内容",
+    ] {
+        let ps = cluster_lines_to_paragraphs(
+            vec![line(10., 10., 180., "Regular intro line"), line(10., 34., 180., sample)],
+            &img,
+        );
+        assert_eq!(ps.len(), 2, "expected list break for {sample:?}");
+        assert!(ps[1].style.keep_top, "expected keep_top for {sample:?}");
+    }
+    for non_list in ["123 apples", "[ab] bracket", "Normal text"] {
+        let ps = cluster_lines_to_paragraphs(
+            vec![line(10., 10., 180., non_list)],
+            &img,
+        );
+        assert!(!ps[0].style.keep_top, "unexpected keep_top for {non_list:?}");
+    }
+
+    let two_col = vec![
+        line(10., 10., 90., "Left 1"),
+        line(160., 10., 90., "Right 1"),
+        line(10., 34., 90., "Left 2"),
+        line(160., 34., 90., "Right 2"),
+    ];
+    assert!(has_internal_column_gutter(&two_col));
+    let single_col = vec![
+        line(10., 10., 220., "Full width line one"),
+        line(10., 34., 220., "Full width line two"),
+        line(10., 58., 220., "Full width line three"),
+        line(10., 82., 220., "Full width line four"),
+    ];
+    assert!(!has_internal_column_gutter(&single_col));
+}
+
+#[test]
+fn multi_paragraph_selection_forward_and_reverse() {
+    let mk = |id: u32, y: f32, text: &str| {
+        let mut boxes = Vec::new();
+        for (i, (off, ch)) in text.char_indices().enumerate() {
+            boxes.push(CharHitBox {
+                byte_range: off..off + ch.len_utf8(),
+                rect: RectF { x: 10. + i as f32 * 10., y, w: 10., h: 16. },
+                line_index: 0,
+            });
+        }
+        ParagraphBlock {
+            id,
+            source_bbox: RectF { x: 10., y, w: 60., h: 16. },
+            render_bbox: RectF { x: 10., y, w: 60., h: 16. },
+            source_lines: vec![],
+            source_text: text.into(),
+            translated_text: text.into(),
+            style: ParagraphStyle::default(),
+            glyph_hitboxes: boxes,
+        }
+    };
+    let ps = vec![mk(0, 10., "你好世界"), mk(1, 40., "测试文本")];
+    let fwd = TextSelection { start_para_id: 0, start_char_idx: 2, end_para_id: 1, end_char_idx: 1 };
+    let rev = TextSelection { start_para_id: 1, start_char_idx: 1, end_para_id: 0, end_char_idx: 2 };
+    assert_eq!(slice_selected_paragraphs(&ps, &fwd).as_deref(), Some("世界\n测试"));
+    assert_eq!(slice_selected_paragraphs(&ps, &rev).as_deref(), Some("世界\n测试"));
+    assert_eq!(hit_test_nearest(&ps, 25., 15.), Some((0, 1)));
+    assert_eq!(hit_test_nearest(&ps, 15., 38.), Some((1, 0)));
+}

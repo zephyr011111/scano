@@ -1,20 +1,18 @@
-//! Unified design tokens and widget styles strictly following `DESIGN.md` (**Ivory Tide**).
+//! Unified design tokens, widget styles, and shared UI primitives (**Ivory Tide**).
 //!
-//! Warm ivory paper (`#FAF8F3`), transitional serif content (`Noto Serif CJK SC` / `Georgia`),
-//! soft vertical state tide rising from the bottom edge (powder blue / terracotta blush / sand),
-//! and a single translucent-white floating capsule holding one solid ink (`#1F1E1B`) circle.
-
-#![allow(dead_code)]
+//! Warm ivory paper (`#FAF8F3`), unified system sans-serif typography,
+//! soft state slivers (powder blue / terracotta blush / sand), and translucent-white
+//! floating capsules holding one solid ink (`#1F1E1B`) circle.
 
 use iced::{
-    Background, Border, Color, Element, Fill, Font, Gradient, Radians, Shadow, Theme, Vector,
-    border, font, gradient,
+    Background, Border, Center, Color, Element, Fill, Font, Gradient, Length, Padding, Radians,
+    Shadow, Theme, Vector, font, gradient,
     overlay::menu,
     theme::Palette,
     widget::{
-        button, checkbox as cb, container, pick_list as pl, rule,
+        button, checkbox as cb, column, container, mouse_area, pick_list as pl, row, rule,
         scrollable::{self as sc, Direction, Rail, Scrollbar, Scroller},
-        text_input,
+        text, text_editor, text_input, tooltip,
     },
 };
 use std::sync::OnceLock;
@@ -39,9 +37,6 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
 
 // ── Ivory Tide Canvas & Paper (Light) ───────────────────────────────────────
 pub const PAPER: Color = rgb(0xFA, 0xF8, 0xF3); // The only background
-pub const CANVAS: Color = PAPER;
-pub const SIDEBAR: Color = PAPER;
-pub const SURFACE: Color = PAPER;
 pub const SURFACE_MUTED: Color = rgb(0xF4, 0xF1, 0xEA); // Subtle recessed warm paper for code/paths
 pub const BORDER: Color = rgb(0xE9, 0xE5, 0xDC); // Hairline
 pub const BORDER_STRONG: Color = rgb(0xD6, 0xD0, 0xC4);
@@ -246,8 +241,8 @@ impl Tide {
     }
 }
 
-/// Whether frameless app windows should draw their own rounded border (and shadow on Win10)
-/// inside a transparent surface instead of relying on Windows 11 DWM rounded frames.
+/// Whether frameless app windows draw their own rounded border + software drop shadow
+/// inside a transparent surface (Windows 10 and Linux Wayland; Win11 uses native DWM).
 pub fn uses_custom_window_chrome() -> bool {
     #[cfg(windows)]
     {
@@ -256,47 +251,6 @@ pub fn uses_custom_window_chrome() -> bool {
     #[cfg(not(windows))]
     {
         true
-    }
-}
-
-/// Whether the current OS needs outer transparent padding for a software drop shadow
-/// (Windows 10 and Linux Wayland where frameless CSD windows have no compositor shadow).
-pub fn uses_win10_shadow_pad() -> bool {
-    uses_custom_window_chrome()
-}
-
-/// Soft vertical gradient rising from the bottom edge into transparent ivory paper,
-/// matching the frameless window's bottom rounded corners.
-pub fn tide_layer(tide: Tide) -> impl Fn(&Theme) -> container::Style {
-    let (crest, deep) = tide.pair();
-    let mid = Color { a: 0.72, ..crest };
-    let soft = Color { a: 0.28, ..crest };
-    let bottom_r = if uses_win10_shadow_pad() {
-        11.0
-    } else if uses_custom_window_chrome() {
-        13.0
-    } else {
-        0.0
-    };
-    move |_| container::Style {
-        background: Some(Background::Gradient(Gradient::Linear(
-            gradient::Linear::new(Radians(0.0))
-                .add_stop(0.0, deep)
-                .add_stop(0.32, mid)
-                .add_stop(0.66, soft)
-                .add_stop(1.0, Color::TRANSPARENT),
-        ))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_right: bottom_r,
-                bottom_left: bottom_r,
-            },
-        },
-        ..Default::default()
     }
 }
 
@@ -320,29 +274,18 @@ pub fn tide_sliver(tide: Tide) -> impl Fn(&Theme) -> container::Style {
 
 // ── Container Styles ────────────────────────────────────────────────────────
 /// Frameless rounded ivory window shell with a crisp 1px warm hairline border
-/// (and a soft drop shadow on Windows 10 where DWM does not draw rounded shadows).
+/// and soft drop shadow when using custom window chrome (Win10 / Linux Wayland).
 pub fn window_frame(_: &Theme) -> container::Style {
     let custom = uses_custom_window_chrome();
-    let win10 = uses_win10_shadow_pad();
     container::Style {
         text_color: Some(INK),
         background: Some(Background::Color(PAPER)),
         border: Border {
-            color: if custom {
-                BORDER_STRONG
-            } else {
-                Color::TRANSPARENT
-            },
+            color: if custom { BORDER_STRONG } else { Color::TRANSPARENT },
             width: if custom { 1.0 } else { 0.0 },
-            radius: if win10 {
-                12.0.into()
-            } else if custom {
-                14.0.into()
-            } else {
-                0.0.into()
-            },
+            radius: if custom { 12.0.into() } else { 0.0.into() },
         },
-        shadow: if win10 {
+        shadow: if custom {
             Shadow {
                 color: rgba(18, 16, 14, 0.30),
                 offset: Vector::new(0.0, 2.0),
@@ -359,24 +302,17 @@ pub fn window_frame(_: &Theme) -> container::Style {
 /// - Win11: flush opaque frame (DWM provides native rounded corners, border & shadow).
 /// - Win10 / Linux Wayland: 16px transparent outer gutter + rounded ivory card with 1px border & soft shadow.
 pub fn wrap_window_frame<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    let custom = uses_custom_window_chrome();
     let inner = container(content)
         .width(Fill)
         .height(Fill)
-        .padding(if uses_custom_window_chrome() { 1 } else { 0 })
+        .padding(if custom { 1 } else { 0 })
         .style(window_frame);
 
-    if uses_win10_shadow_pad() {
+    if custom {
         container(inner).width(Fill).height(Fill).padding(16).into()
     } else {
         inner.into()
-    }
-}
-
-pub fn canvas(_: &Theme) -> container::Style {
-    container::Style {
-        text_color: Some(INK),
-        background: Some(Background::Color(PAPER)),
-        ..Default::default()
     }
 }
 
@@ -422,20 +358,6 @@ pub fn capsule_shell(_: &Theme) -> container::Style {
         background: Some(Background::Color(CAPSULE_SHELL_BG)),
         border: Border {
             color: CAPSULE_SHELL_STROKE,
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        shadow: SHADOW_CAPSULE,
-        snap: true,
-    }
-}
-
-pub fn compact_pill(_: &Theme) -> container::Style {
-    container::Style {
-        text_color: Some(INK),
-        background: Some(Background::Color(CAPSULE_BTN)),
-        border: Border {
-            color: rgba(255, 255, 255, 0.9),
             width: 1.0,
             radius: 999.0.into(),
         },
@@ -664,26 +586,6 @@ pub fn btn_secondary(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn btn_soft_accent(_: &Theme, status: button::Status) -> button::Style {
-    let (bg, text_color) = match status {
-        button::Status::Active => (ACCENT_SOFT, INK),
-        button::Status::Hovered => (rgb(0xE6, 0xE1, 0xD6), INK),
-        button::Status::Pressed => (rgb(0xDC, 0xD6, 0xC8), INK),
-        button::Status::Disabled => (SURFACE_MUTED, TERTIARY),
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color,
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 999.0.into(),
-        },
-        shadow: SHADOW_NONE,
-        snap: true,
-    }
-}
-
 /// Subtle rectangular-rounded row button (8px radius) for multi-line list rows.
 pub fn btn_row(_: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
@@ -812,15 +714,21 @@ pub fn btn_icon_capsule(active: bool) -> impl Fn(&Theme, button::Status) -> butt
     }
 }
 
-pub fn btn_toolbar(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    btn_icon_capsule(active)
-}
-
-pub fn btn_toolbar_accent(_: &Theme, status: button::Status) -> button::Style {
-    btn_primary(&app_theme(), status)
-}
-
 // ── Input / PickList / Checkbox / Scrollable Styles ─────────────────────────
+pub fn editor_style(_: &Theme, _: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        placeholder: TERTIARY,
+        value: INK,
+        selection: rgba(157, 185, 220, 0.42),
+    }
+}
+
 pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
     let (bg, border_color, border_width) = match status {
         text_input::Status::Active => (PAPER, BORDER_STRONG, 1.0),
@@ -877,25 +785,6 @@ pub fn menu(_: &Theme) -> menu::Style {
     }
 }
 
-/// Borderless plain-word pick list for Ivory Tide's top bar.
-pub fn pick_list_plain(_: &Theme, status: pl::Status) -> pl::Style {
-    let text_color = match status {
-        pl::Status::Active => SECONDARY,
-        pl::Status::Hovered | pl::Status::Opened { .. } => INK,
-    };
-    pl::Style {
-        text_color,
-        placeholder_color: TERTIARY,
-        handle_color: GLYPH,
-        background: Background::Color(Color::TRANSPARENT),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 6.0.into(),
-        },
-    }
-}
-
 pub fn checkbox(_: &Theme, status: cb::Status) -> cb::Style {
     let (bg, border_color, icon_color, text_color) = match status {
         cb::Status::Active { is_checked } => {
@@ -935,11 +824,6 @@ pub fn checkbox(_: &Theme, status: cb::Status) -> cb::Style {
 /// Slim 4px overlay-feel vertical scrollbar direction (no chunky gray track).
 pub fn slim_scrollbar_dir() -> Direction {
     Direction::Vertical(Scrollbar::new().width(6).scroller_width(4).margin(2))
-}
-
-/// Slim 4px overlay-feel horizontal scrollbar direction for multi-column overflow.
-pub fn slim_h_scrollbar_dir() -> Direction {
-    Direction::Horizontal(Scrollbar::new().width(6).scroller_width(4).margin(2))
 }
 
 /// Invisible-track slim scrollbar matching Ivory Tide's warm hairline aesthetic.
@@ -998,4 +882,117 @@ pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
             icon: INK,
         },
     }
+}
+
+// ── Shared UI Primitives ────────────────────────────────────────────────────
+
+pub fn tip<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    label: impl Into<String>,
+    position: tooltip::Position,
+    gap: f32,
+) -> Element<'a, M> {
+    tooltip(
+        content,
+        container(text(label.into()).size(11).color(FLOAT_TEXT))
+            .padding(Padding::from([3, 7]))
+            .style(tooltip_box),
+        position,
+    )
+    .gap(gap)
+    .into()
+}
+
+pub fn drag_strip<'a, M: Clone + 'a>(
+    on_drag: M,
+    on_max: M,
+    on_menu: M,
+) -> Element<'a, M> {
+    mouse_area(container(text("")).width(Fill).height(Fill))
+        .on_press(on_drag)
+        .on_double_click(on_max)
+        .on_right_press(on_menu)
+        .into()
+}
+
+/// Shared floating engine dropdown menu used by both fullscreen overlay and pinned windows.
+pub fn engine_menu<'a, M: Clone + 'a>(
+    engines: impl IntoIterator<Item = (String, bool)>,
+    width: f32,
+    on_select: impl Fn(usize) -> M,
+) -> Element<'a, M> {
+    let mut menu_col = column![].spacing(2);
+    for (idx, (label, active)) in engines.into_iter().enumerate() {
+        let fg = if active { INK } else { FLOAT_TEXT };
+        menu_col = menu_col.push(
+            button(text(label).size(12).color(fg))
+                .width(Fill)
+                .padding(Padding::from([5, 10]))
+                .style(btn_icon_capsule(active))
+                .on_press(on_select(idx)),
+        );
+    }
+    container(menu_col)
+        .width(Length::Fixed(width))
+        .padding(5)
+        .style(floating_bar)
+        .into()
+}
+
+fn collapse_and_clip(input: &str, max_chars: usize) -> String {
+    let flat: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max_chars {
+        format!("{}…", flat.chars().take(max_chars).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+/// Shared Ivory Tide history entry list used by both Popup history view and Settings history tab.
+pub fn history_list<'a, M: Clone + 'a>(
+    entries: &[&scano_core::history::HistoryEntry],
+    max_src: usize,
+    max_dst: usize,
+    on_click: Option<impl Fn(String) -> M>,
+) -> Element<'a, M> {
+    let slivers = [Tide::Listening, Tide::Speaking, Tide::Idle];
+    let mut list = column![].width(Fill);
+    for (i, h) in entries.iter().enumerate() {
+        let sliver = container(text(""))
+            .width(3)
+            .height(34)
+            .style(tide_sliver(slivers[i % 3]));
+        let mut text_col = column![
+            text(collapse_and_clip(&h.source_text, max_src))
+                .size(HISTORY_ITEM_SIZE)
+                .color(INK),
+        ]
+        .spacing(4)
+        .width(Fill);
+        if let Some(r) = h.results.first() {
+            text_col = text_col.push(
+                text(format!("{} · {}", r.provider_name, collapse_and_clip(&r.translated_text, max_dst)))
+                    .size(13)
+                    .color(SECONDARY),
+            );
+        }
+        let inner = row![sliver, text_col].spacing(14).align_y(Center).width(Fill);
+        let item: Element<'a, M> = if let Some(ref handler) = on_click {
+            button(inner)
+                .width(Fill)
+                .padding(Padding::from([14, 10]))
+                .style(btn_row)
+                .on_press(handler(h.source_text.clone()))
+                .into()
+        } else {
+            container(inner)
+                .width(Fill)
+                .padding(Padding::from([14, 2]))
+                .into()
+        };
+        list = list
+            .push(item)
+            .push(container(text("")).width(Fill).height(1).style(divider));
+    }
+    list.into()
 }

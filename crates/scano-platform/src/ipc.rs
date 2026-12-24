@@ -92,7 +92,7 @@ mod linux {
     }
 
     pub struct IpcServer {
-        listener: UnixListener,
+        listener: Option<std::os::unix::net::UnixListener>,
         path: PathBuf,
         identity: (u64, u64),
         _lock: fs::File,
@@ -124,7 +124,7 @@ mod linux {
                 }
                 result => result?,
             };
-            let listener = match UnixListener::bind(&path) {
+            let listener = match std::os::unix::net::UnixListener::bind(&path) {
                 Ok(listener) => listener,
                 Err(e) if e.kind() == ErrorKind::AddrInUse => {
                     let original = identity(&path)?;
@@ -137,20 +137,24 @@ mod linux {
                         return Err(PlatformError::AlreadyRunning);
                     }
                     fs::remove_file(&path)?;
-                    UnixListener::bind(&path)?
+                    std::os::unix::net::UnixListener::bind(&path)?
                 }
                 Err(e) => return Err(e.into()),
             };
-            let server = Self { identity: identity(&path)?, path, listener, _lock: lock };
+            listener.set_nonblocking(true)?;
+            let server = Self { identity: identity(&path)?, path, listener: Some(listener), _lock: lock };
             fs::set_permissions(&server.path, fs::Permissions::from_mode(0o600))?;
             Ok(server)
         }
 
-        pub async fn accept_loop(self, tx: UnboundedSender<IpcCommand>) -> Result<(), PlatformError> {
+        pub async fn accept_loop(mut self, tx: UnboundedSender<IpcCommand>) -> Result<(), PlatformError> {
+            let listener = UnixListener::from_std(
+                self.listener.take().ok_or_else(|| std::io::Error::from(ErrorKind::NotConnected))?,
+            )?;
             loop {
                 let (stream, _) = tokio::select! {
                     _ = tx.closed() => return Ok(()),
-                    result = self.listener.accept() => match result {
+                    result = listener.accept() => match result {
                         Ok(connection) => connection,
                         // A transient accept failure must not release the
                         // instance lock while the tray is still running.
@@ -266,7 +270,7 @@ mod windows {
     }
 
     pub struct IpcServer {
-        listener: TcpListener,
+        listener: Option<std::net::TcpListener>,
         path: PathBuf,
         token: String,
         record: String,
@@ -294,7 +298,8 @@ mod windows {
                 }
                 result => result?,
             };
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            listener.set_nonblocking(true)?;
             let port = listener.local_addr()?.port();
             let token = generate_token();
             let record = format!("{port}:{token}");
@@ -302,14 +307,17 @@ mod windows {
             let mut temp = tempfile::NamedTempFile::new_in(parent)?;
             temp.write_all(record.as_bytes())?;
             temp.persist(&path).map_err(|e| e.error)?;
-            Ok(Self { listener, path, token, record, _lock: lock })
+            Ok(Self { listener: Some(listener), path, token, record, _lock: lock })
         }
 
-        pub async fn accept_loop(self, tx: UnboundedSender<IpcCommand>) -> Result<(), PlatformError> {
+        pub async fn accept_loop(mut self, tx: UnboundedSender<IpcCommand>) -> Result<(), PlatformError> {
+            let listener = TcpListener::from_std(
+                self.listener.take().ok_or_else(|| std::io::Error::from(ErrorKind::NotConnected))?,
+            )?;
             loop {
                 let (stream, _) = tokio::select! {
                     _ = tx.closed() => return Ok(()),
-                    result = self.listener.accept() => match result {
+                    result = listener.accept() => match result {
                         Ok(connection) => connection,
                         // A transient accept failure must not release the
                         // instance lock while the tray is still running.

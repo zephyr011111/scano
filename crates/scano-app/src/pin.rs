@@ -7,7 +7,7 @@ use crate::{
     theme,
 };
 use iced::{
-    Background, Border, Center, Color, Element, Fill, Length, Padding, Point, Shadow, Size, Task,
+    Background, Border, Center, Color, Element, Fill, Padding, Point, Shadow, Size, Task,
     Vector, mouse,
     widget::{button, column, container, mouse_area, row, stack, text, tooltip},
     window,
@@ -18,7 +18,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const BORDER_W: f32 = 0.;
 /// Transparent outer shadow gutter wide enough that a 10px blur shadow never
 /// clips sharply against the transparent Wayland/Win32 window bounds.
 const SHADOW_PAD: f32 = 16.;
@@ -63,18 +62,6 @@ fn image_frame_style(
     }
 }
 
-fn tip<'a>(content: impl Into<Element<'a, Msg>>, label: &'static str) -> Element<'a, Msg> {
-    tooltip(
-        content,
-        container(text(label).size(11).color(theme::FLOAT_TEXT))
-            .padding(Padding::from([3, 7]))
-            .style(theme::tooltip_box),
-        tooltip::Position::Top,
-    )
-    .gap(6)
-    .into()
-}
-
 fn pin_icon_btn<'a>(
     id: window::Id,
     kind: Icon,
@@ -87,7 +74,7 @@ fn pin_icon_btn<'a>(
         .padding(Padding::from([5, 6]))
         .style(theme::btn_icon_capsule(active))
         .on_press(Msg::Do(id, action));
-    tip(btn, label)
+    theme::tip(btn, label, tooltip::Position::Top, 6.0)
 }
 
 fn capsule_sep<'a>() -> Element<'a, Msg> {
@@ -126,10 +113,6 @@ impl Pane {
         Size::new(w_px / sf, h_px / sf)
     }
 
-    fn show_bar_slot(&self) -> bool {
-        true
-    }
-
     /// Computes exact physical-pixel window dimensions and integer physical `(left, top)`
     /// origin for the screenshot frame so fractional DPIs (125%/150%/175%) stay strictly 1:1.
     fn window_metrics_phys(&self) -> (f32, f32, f32, f32) {
@@ -139,11 +122,7 @@ impl Pane {
         let min_bar_px = (MIN_BAR_W * sf).ceil();
         let bar_slot_px = (BAR_SLOT * sf).ceil();
         let win_w_px = (img_w_px + pad_px * 2.0).max(min_bar_px + pad_px * 2.0);
-        let win_h_px = if self.show_bar_slot() {
-            img_h_px + pad_px + bar_slot_px
-        } else {
-            img_h_px + pad_px * 2.0
-        };
+        let win_h_px = img_h_px + pad_px + bar_slot_px;
         let left_px = ((win_w_px - img_w_px) * 0.5).floor();
         let top_px = pad_px;
         (win_w_px, win_h_px, left_px, top_px)
@@ -269,8 +248,8 @@ impl Pane {
                 .width(size.width)
                 .height(size.height),
         )
-            .width(size.width + BORDER_W)
-            .height(size.height + BORDER_W)
+            .width(size.width)
+            .height(size.height)
             .padding(0)
             .style(image_frame_style(self.focused, shadow_rgb, radius));
         let framed_row = container(framed).width(Fill).padding(Padding {
@@ -310,7 +289,7 @@ impl Pane {
             } else {
                 theme::FLOAT_TEXT
             };
-            let switch_btn = tip(
+            let switch_btn = theme::tip(
                 button(
                     row![
                         text(engine_label).size(11.5).color(sw_fg),
@@ -323,6 +302,8 @@ impl Pane {
                 .style(theme::btn_icon_capsule(self.engine_menu_open))
                 .on_press(Msg::Do(self.id, switch_action)),
                 "切换翻译源",
+                tooltip::Position::Top,
+                6.0,
             );
 
             let mut items = row![
@@ -383,7 +364,7 @@ impl Pane {
         } else {
             container(text(""))
                 .width(Fill)
-                .height(if self.show_bar_slot() { BAR_SLOT } else { 0.0 })
+                .height(BAR_SLOT)
                 .into()
         };
 
@@ -392,21 +373,8 @@ impl Pane {
             .height(Fill);
 
         let content: Element<'_, Msg> = if self.engine_menu_open && engines.len() > 1 {
-            let mut menu_col = column![].spacing(2);
-            for (idx, (label, active)) in engines.into_iter().enumerate() {
-                let fg = if active { theme::INK } else { theme::FLOAT_TEXT };
-                menu_col = menu_col.push(
-                    button(text(label).size(12).color(fg))
-                        .width(Fill)
-                        .padding(Padding::from([5, 10]))
-                        .style(theme::btn_icon_capsule(active))
-                        .on_press(Msg::Do(self.id, SelectEngine(idx))),
-                );
-            }
-            let menu_box = container(menu_col)
-                .width(Length::Fixed(148.0))
-                .padding(5)
-                .style(theme::floating_bar);
+            let id = self.id;
+            let menu_box = theme::engine_menu(engines, 148.0, move |idx| Msg::Do(id, SelectEngine(idx)));
             let menu_overlay = container(menu_box)
                 .width(Fill)
                 .height(Fill)
@@ -561,7 +529,6 @@ mod tests {
             dpi_scale: 1.,
             paragraphs,
             selection: None,
-            hovered_para_id: None,
             view_mode: OverlayViewMode::Translated,
         };
         pane.sheet = Some(crate::overlay::Sheet::new(Box::new(

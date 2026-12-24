@@ -13,10 +13,10 @@ scano-platform = { path = "../scano-platform" }
 scano-ocr = { path = "../scano-ocr" }
 scano-translate = { path = "../scano-translate" }
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "web-colors", "tokio", "image", "canvas", "advanced", "wayland", "x11"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "io-util", "fs", "macros"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-cosmic-text = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "system-proxy", "socks"] }
+
+[target.'cfg(not(windows))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }
 

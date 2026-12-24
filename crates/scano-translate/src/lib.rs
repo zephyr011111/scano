@@ -57,28 +57,75 @@ pub trait Translator: Send + Sync {
     async fn translate(&self, request: &TranslateRequest) -> Response;
 }
 
-pub fn apply_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    let cfg = scano_core::config::runtime_proxy();
-    match cfg.mode {
-        scano_core::config::ProxyMode::Direct => builder.no_proxy(),
-        scano_core::config::ProxyMode::Custom => {
-            if !cfg.custom_proxy.is_empty()
-                && let Ok(proxy) = reqwest::Proxy::all(&cfg.custom_proxy)
-            {
-                builder.no_proxy().proxy(proxy)
-            } else {
-                builder.no_proxy()
-            }
+pub use scano_cloud_auth::apply_proxy;
+
+pub fn validate_proxy_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty() || reqwest::Proxy::all(trimmed).is_ok()
+}
+
+/// Downloads short dictionary pronunciation audio bytes (bounded to 2 MiB) using the active proxy.
+pub async fn fetch_audio_bytes(url: &str) -> Option<Vec<u8>> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let client = apply_proxy(Client::builder().timeout(Duration::from_secs(6)))
+        .build()
+        .ok()?;
+    let mut resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    if resp.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len() + chunk.len() > MAX_BYTES {
+            return None;
         }
-        scano_core::config::ProxyMode::System => {
-            if let Some(url) = scano_core::config::detect_desktop_system_proxy()
-                && let Ok(proxy) = reqwest::Proxy::all(&url)
-            {
-                return builder.proxy(proxy);
-            }
-            builder
+        buf.extend_from_slice(&chunk);
+    }
+    (!buf.is_empty()).then_some(buf)
+}
+
+pub(crate) fn url_encode(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
         }
     }
+    out
+}
+
+/// Runs per-paragraph translation concurrently for all non-empty items, preserving
+/// original indices and whitespace-only entries verbatim.
+pub(crate) async fn translate_concurrent<F, Fut>(
+    texts: &[String],
+    mut f: F,
+) -> Result<(Vec<String>, Option<String>), TranslateError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Option<String>), TranslateError>> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    for (i, s) in texts.iter().enumerate() {
+        if s.trim().is_empty() {
+            continue;
+        }
+        let fut = f(s.clone());
+        set.spawn(async move {
+            let (translated, lang) = fut.await?;
+            Ok::<_, TranslateError>((i, translated, lang))
+        });
+    }
+    let mut results = texts.to_vec();
+    let mut detected = None;
+    while let Some(res) = set.join_next().await {
+        let (i, translated, lang) = res??;
+        results[i] = translated;
+        detected = detected.or(lang);
+    }
+    Ok((results, detected))
 }
 
 fn client() -> reqwest::ClientBuilder {
@@ -180,16 +227,21 @@ impl GoogleFreeTranslator {
 #[async_trait]
 impl Translator for GoogleFreeTranslator {
     async fn translate(&self, r: &TranslateRequest) -> Response {
-        let mut out = response("google","Google");
-        if r.texts.is_empty() { return Ok(out); }
-        let mut set = tokio::task::JoinSet::new();
-        for (i, s) in r.texts.iter().enumerate() {
-            if s.trim().is_empty() { continue; }
+        let mut out = response("google", "Google");
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
+        let from = if r.from.trim().is_empty() {
+            "auto"
+        } else {
+            google_lang(r.from.trim())
+        };
+        let to = google_lang(r.to.trim());
+        let (results, detected) = translate_concurrent(&r.texts, |text| {
             let http = self.0.clone();
-            let from = if r.from.trim().is_empty() { "auto" } else { google_lang(r.from.trim()) }.to_owned();
-            let to = google_lang(r.to.trim()).to_owned();
-            let text = s.clone();
-            set.spawn(async move {
+            let from = from.to_owned();
+            let to = to.to_owned();
+            async move {
                 let inner = json!([[text, from, to, true], [Value::Null]]).to_string();
                 let freq = json!([[[GOOGLE_RPC_ID, inner, Value::Null, "generic"]]]).to_string();
                 let resp = http
@@ -199,20 +251,17 @@ impl Translator for GoogleFreeTranslator {
                     .send()
                     .await?;
                 if resp.status().as_u16() == 429 {
-                    return Err(TranslateError::Message("Google 翻译请求被限流（HTTP 429），请稍后再试".into()));
+                    return Err(TranslateError::Message(
+                        "Google 翻译请求被限流（HTTP 429），请稍后再试".into(),
+                    ));
                 }
                 let raw = resp.error_for_status()?.text().await?;
-                let (translated, lang) = google_rpc_result(&raw, &to)?;
-                Ok::<_, TranslateError>((i, translated, lang))
-            });
-        }
-        let mut results = r.texts.clone();
-        while let Some(res) = set.join_next().await {
-            let (i, translated, lang) = res??;
-            results[i] = translated;
-            out.detected_source_lang = out.detected_source_lang.or(lang);
-        }
+                google_rpc_result(&raw, &to)
+            }
+        })
+        .await?;
         out.translations = results;
+        out.detected_source_lang = detected;
         Ok(out)
     }
 }

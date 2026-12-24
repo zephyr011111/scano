@@ -12,17 +12,31 @@ pub enum TrayAction {
 
 const APP_ICON_ICO: &[u8] = include_bytes!("../../../assets/scano.ico");
 
-/// Decodes the canonical application icon (`assets/scano.ico`) into RGBA pixels
-/// at the requested square size so exe, taskbar preview, and tray icons stay identical.
+/// Decodes and caches the canonical application icon (`assets/scano.ico`) into RGBA pixels
+/// at the requested square size so exe, taskbar preview, and tray icons stay identical
+/// without repeating ICO decoding + Lanczos3 resizing on every window open.
 pub fn app_icon_rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, (Vec<u8>, u32, u32)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&size)
+    {
+        return Some(hit.clone());
+    }
     let img = image::load_from_memory_with_format(APP_ICON_ICO, image::ImageFormat::Ico).ok()?;
     let resized = if img.width() == size && img.height() == size {
         img.to_rgba8()
     } else {
         image::imageops::resize(&img.to_rgba8(), size, size, image::imageops::FilterType::Lanczos3)
     };
-    let (w, h) = (resized.width(), resized.height());
-    Some((resized.into_raw(), w, h))
+    let entry = (resized.width(), resized.height());
+    let value = (resized.into_raw(), entry.0, entry.1);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(size, value.clone());
+    }
+    Some(value)
 }
 
 #[cfg(target_os = "linux")]
@@ -75,7 +89,13 @@ impl ksni::Tray for ScanoTray {
 #[cfg(target_os = "linux")]
 pub async fn spawn_tray(tx: UnboundedSender<TrayAction>) -> Result<ksni::Handle<ScanoTray>, PlatformError> {
     use ksni::TrayMethods;
-    ScanoTray { tx }.spawn().await.map_err(|e| PlatformError::Tray(e.to_string()))
+    // Stay subscribed to StatusNotifierWatcher even when started during screen lock
+    // or before GNOME finishes enabling AppIndicator on login.
+    ScanoTray { tx }
+        .assume_sni_available(true)
+        .spawn()
+        .await
+        .map_err(|e| PlatformError::Tray(e.to_string()))
 }
 
 #[cfg(windows)]

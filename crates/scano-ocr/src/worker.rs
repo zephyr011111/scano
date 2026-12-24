@@ -24,6 +24,29 @@ struct WorkerReply {
     elapsed_ms: u64,
 }
 
+impl WorkerReply {
+    fn ok(lines: Vec<OcrLine>, regions: Vec<OcrRegionResult>, is_partial: bool, ep: String, elapsed_ms: u64) -> Self {
+        Self { ok: true, is_partial, lines, regions, error: None, ep, elapsed_ms }
+    }
+
+    fn err(error: impl Into<String>, ep: impl Into<String>, elapsed_ms: u64) -> Self {
+        Self {
+            ok: false,
+            is_partial: false,
+            lines: Vec::new(),
+            regions: Vec::new(),
+            error: Some(error.into()),
+            ep: ep.into(),
+            elapsed_ms,
+        }
+    }
+}
+
+fn send_reply(w: &mut impl Write, reply: &WorkerReply) -> io::Result<()> {
+    let bytes = serde_json::to_vec(reply).unwrap_or_default();
+    write_frame(w, &bytes)
+}
+
 fn write_frame(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
@@ -74,33 +97,13 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
                         engine = Some(loaded);
                     }
                     Err(e) => {
-                        let reply = WorkerReply {
-                            ok: false,
-                            is_partial: false,
-                            lines: Vec::new(),
-                            regions: Vec::new(),
-                            error: Some(e.to_string()),
-                            ep: "none".into(),
-                            elapsed_ms: t0.elapsed().as_millis() as u64,
-                        };
-                        let bytes = serde_json::to_vec(&reply).unwrap_or_default();
-                        write_frame(&mut w, &bytes)?;
+                        send_reply(&mut w, &WorkerReply::err(e.to_string(), "none", t0.elapsed().as_millis() as u64))?;
                         continue;
                     }
                 }
             }
             let ep = engine.as_ref().map_or_else(|| "none".into(), |(_, e)| e.clone());
-            let reply = WorkerReply {
-                ok: true,
-                is_partial: false,
-                lines: Vec::new(),
-                regions: Vec::new(),
-                error: None,
-                ep,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            };
-            let bytes = serde_json::to_vec(&reply).unwrap_or_default();
-            write_frame(&mut w, &bytes)?;
+            send_reply(&mut w, &WorkerReply::ok(Vec::new(), Vec::new(), false, ep, t0.elapsed().as_millis() as u64))?;
             continue;
         }
         let streaming = (width & STREAM_FLAG) != 0;
@@ -113,17 +116,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
             .and_then(|n| n.checked_mul(3))
             .unwrap_or(usize::MAX);
         if len != expected {
-            let reply = WorkerReply {
-                ok: false,
-                is_partial: false,
-                lines: Vec::new(),
-                regions: Vec::new(),
-                error: Some("invalid RGB frame size".into()),
-                ep: String::new(),
-                elapsed_ms: 0,
-            };
-            let bytes = serde_json::to_vec(&reply).unwrap_or_default();
-            write_frame(&mut w, &bytes)?;
+            send_reply(&mut w, &WorkerReply::err("invalid RGB frame size", "", 0))?;
             break;
         }
         let mut buf = vec![0u8; len];
@@ -134,17 +127,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
             match local::load_with_ep(models_dir) {
                 Ok(loaded) => engine = Some(loaded),
                 Err(e) => {
-                    let reply = WorkerReply {
-                        ok: false,
-                        is_partial: false,
-                        lines: Vec::new(),
-                        regions: Vec::new(),
-                        error: Some(e.to_string()),
-                        ep: "none".into(),
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                    };
-                    let bytes = serde_json::to_vec(&reply).unwrap_or_default();
-                    write_frame(&mut w, &bytes)?;
+                    send_reply(&mut w, &WorkerReply::err(e.to_string(), "none", t0.elapsed().as_millis() as u64))?;
                     continue;
                 }
             }
@@ -155,55 +138,27 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
                 let res = if streaming {
                     let ep_partial = ep.clone();
                     let mut emit = |partial: OcrOutput| {
-                        let p_reply = WorkerReply {
-                            ok: true,
-                            is_partial: true,
-                            lines: partial.lines,
-                            regions: partial.regions,
-                            error: None,
-                            ep: ep_partial.clone(),
-                            elapsed_ms: t0.elapsed().as_millis() as u64,
-                        };
-                        let bytes = serde_json::to_vec(&p_reply).unwrap_or_default();
-                        let _ = write_frame(&mut w, &bytes);
+                        let p_reply = WorkerReply::ok(
+                            partial.lines,
+                            partial.regions,
+                            true,
+                            ep_partial.clone(),
+                            t0.elapsed().as_millis() as u64,
+                        );
+                        let _ = send_reply(&mut w, &p_reply);
                     };
                     local::predict_rgb_streaming_inner(ocr, rgb, Some(&mut emit))
                 } else {
                     local::predict_rgb_inner(ocr, rgb)
                 };
                 match res {
-                    Ok(out) => WorkerReply {
-                        ok: true,
-                        is_partial: false,
-                        lines: out.lines,
-                        regions: out.regions,
-                        error: None,
-                        ep: ep.clone(),
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                    },
-                    Err(e) => WorkerReply {
-                        ok: false,
-                        is_partial: false,
-                        lines: Vec::new(),
-                        regions: Vec::new(),
-                        error: Some(e.to_string()),
-                        ep: ep.clone(),
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                    },
+                    Ok(out) => WorkerReply::ok(out.lines, out.regions, false, ep.clone(), t0.elapsed().as_millis() as u64),
+                    Err(e) => WorkerReply::err(e.to_string(), ep.clone(), t0.elapsed().as_millis() as u64),
                 }
             }
-            None => WorkerReply {
-                ok: false,
-                is_partial: false,
-                lines: Vec::new(),
-                regions: Vec::new(),
-                error: Some("RGB buffer mismatch".into()),
-                ep: ep.clone(),
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            },
+            None => WorkerReply::err("RGB buffer mismatch", ep.clone(), t0.elapsed().as_millis() as u64),
         };
-        let bytes = serde_json::to_vec(&reply).unwrap_or_default();
-        write_frame(&mut w, &bytes)?;
+        send_reply(&mut w, &reply)?;
     }
     Ok(())
 }
@@ -237,6 +192,23 @@ pub struct WorkerOcrClient {
     models_dir: PathBuf,
     idle_timeout: Duration,
     state: Arc<Mutex<WorkerState>>,
+}
+
+fn schedule_idle_shutdown(state: &Arc<Mutex<WorkerState>>, generation: u64, timeout: Duration) {
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(st) = weak.upgrade()
+                && let Ok(mut g) = st.lock()
+                && g.generation == generation
+                && let Some(p) = g.proc.take()
+            {
+                p.shutdown();
+            }
+        })
+        .await;
+    });
 }
 
 impl WorkerOcrClient {
@@ -285,21 +257,7 @@ impl WorkerOcrClient {
                 eprintln!("[scano-ocr] prewarmed worker ep={} in {}ms", reply.ep, reply.elapsed_ms);
                 guard.proc = Some(proc);
                 guard.generation = guard.generation.wrapping_add(1);
-                let generation = guard.generation;
-                let weak = Arc::downgrade(&state);
-                tokio::spawn(async move {
-                    tokio::time::sleep(timeout).await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Some(st) = weak.upgrade()
-                            && let Ok(mut g) = st.lock()
-                            && g.generation == generation
-                            && let Some(p) = g.proc.take()
-                        {
-                            p.shutdown();
-                        }
-                    })
-                    .await;
-                });
+                schedule_idle_shutdown(&state, guard.generation, timeout);
             } else {
                 proc.shutdown();
             }
@@ -448,23 +406,7 @@ impl WorkerOcrClient {
                 }
             };
             guard.generation = guard.generation.wrapping_add(1);
-            let generation = guard.generation;
-            let weak = Arc::downgrade(&state);
-            tokio::spawn(async move {
-                tokio::time::sleep(timeout).await;
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(st) = weak.upgrade() {
-                        if let Ok(mut g) = st.lock() {
-                            if g.generation == generation {
-                                if let Some(p) = g.proc.take() {
-                                    p.shutdown();
-                                }
-                            }
-                        }
-                    }
-                })
-                .await;
-            });
+            schedule_idle_shutdown(&state, guard.generation, timeout);
             if !reply.ok {
                 return Err(OcrError::Provider(
                     reply.error.unwrap_or_else(|| "OCR worker failed".into()),
