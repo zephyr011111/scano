@@ -560,8 +560,16 @@ pub(crate) fn app_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(rgba, w, h).ok()
 }
 
-fn restore_window(id: window::Id) -> Task<Msg> {
-    window::minimize(id, false).chain(window::gain_focus(id))
+fn restore_window(id: window::Id, pinned: bool) -> Task<Msg> {
+    let target_level = if pinned {
+        window::Level::AlwaysOnTop
+    } else {
+        window::Level::Normal
+    };
+    window::minimize(id, false)
+        .chain(window::set_level(id, window::Level::AlwaysOnTop))
+        .chain(window::gain_focus(id))
+        .chain(window::set_level(id, target_level))
 }
 
 struct App {
@@ -793,14 +801,14 @@ impl App {
                 return window::close(id);
             }
             Some(id) => {
-                let mut level_task = Task::none();
-                if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id)
-                    && pin_on_open
-                {
-                    state.pinned = true;
-                    level_task = window::set_level(id, window::Level::AlwaysOnTop);
+                let mut pinned = pin_on_open;
+                if let Some(WindowKind::Popup(state)) = self.windows.get_mut(&id) {
+                    if pin_on_open {
+                        state.pinned = true;
+                    }
+                    pinned = state.pinned;
                 }
-                (id, restore_window(id).chain(level_task))
+                (id, restore_window(id, pinned))
             }
             None => {
                 let (id, task) = window::open(self.geometry.settings());
@@ -808,12 +816,7 @@ impl App {
                 state.pinned = pin_on_open;
                 self.windows.insert(id, WindowKind::Popup(state));
                 self.popup_focused = true;
-                let level_task = if pin_on_open {
-                    window::set_level(id, window::Level::AlwaysOnTop)
-                } else {
-                    Task::none()
-                };
-                (id, task.discard().chain(level_task))
+                (id, task.discard().chain(restore_window(id, pin_on_open)))
             }
         };
         let query = source.map_or_else(Task::none, |s|
@@ -1420,9 +1423,10 @@ impl App {
                                 && let Some(sheet) = &sess.sheet
                             {
                                 let image = sheet.image();
+                                let save_dir = self.cfg.general.pin_save_dir.clone();
                                 return Task::perform(
                                     async move {
-                                        tokio::task::spawn_blocking(move || pin::save(&image))
+                                        tokio::task::spawn_blocking(move || pin::save(&image, &save_dir))
                                             .await
                                             .map_err(|e| e.to_string())?
                                             .map(|p| p.display().to_string())
@@ -1706,8 +1710,11 @@ impl App {
                                     sheet.prepare_scaled(p.zoom);
                                 }
                             }
-                            ToPopup if !pinned => {
+                            ToPopup => {
                                 let source = sheet.copy(CopySource);
+                                if pinned {
+                                    return self.popup(source);
+                                }
                                 return Task::batch([self.close_window(id), self.popup(source)])
                             }
                             Pin if !pinned => {
@@ -1745,10 +1752,11 @@ impl App {
                             }
                             Save => {
                                 let image = sheet.image();
+                                let save_dir = self.cfg.general.pin_save_dir.clone();
                                 return Task::future(async move
                                                 {
                                                 match tokio::task::spawn_blocking(move ||
-                                                                pin::save(&image)).await {
+                                                                pin::save(&image, &save_dir)).await {
                                                     Ok(Ok(path)) => eprintln!("已保存 {}",path.display()),
                                                     result => eprintln!("保存失败 {result:?}"),
                                                 }

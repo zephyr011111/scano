@@ -574,7 +574,7 @@ impl HostState {
                     ("复制译文".into(), OverlayAction::CopyText, false, 68.0),
                     ("复制原文".into(), OverlayAction::CopySource, false, 68.0),
                     ("保存图片".into(), OverlayAction::Save, false, 68.0),
-                    ("钉屏".into(), OverlayAction::Pin, false, 48.0),
+                    ("贴图".into(), OverlayAction::Pin, false, 48.0),
                     ("窗口".into(), OverlayAction::ToPopup, false, 48.0),
                     ("×".into(), OverlayAction::Close, false, 34.0),
                 ];

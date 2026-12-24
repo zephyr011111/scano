@@ -433,6 +433,84 @@ pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error>
     Ok(engine)
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+}
+
+/// Normalizes mixed/half-width brackets and punctuation in Chinese translations
+/// (e.g. `[智能定时]` / `[智能定时】` -> `【智能定时】`, `(中文）` -> `（中文）`,
+/// `中文,中文?` -> `中文，中文？`) while leaving pure ASCII/code/URL/numeric tokens untouched.
+pub(crate) fn normalize_cjk_punctuation(input: &str) -> String {
+    if !input.chars().any(is_cjk) {
+        return input.to_string();
+    }
+    let mut chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+
+    let mut i = 0;
+    while i < len {
+        if matches!(chars[i], '[' | '【') {
+            if let Some(rel_end) = chars[i + 1..]
+                .iter()
+                .position(|&c| matches!(c, ']' | '】' | '[' | '【'))
+            {
+                let end = i + 1 + rel_end;
+                if matches!(chars[end], ']' | '】') {
+                    let has_cjk = chars[i + 1..end].iter().any(|&c| is_cjk(c));
+                    if has_cjk || chars[i] == '【' || chars[end] == '】' {
+                        chars[i] = '【';
+                        chars[end] = '】';
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut i = 0;
+    while i < len {
+        if matches!(chars[i], '(' | '（') {
+            if let Some(rel_end) = chars[i + 1..]
+                .iter()
+                .position(|&c| matches!(c, ')' | '）' | '(' | '（'))
+            {
+                let end = i + 1 + rel_end;
+                if matches!(chars[end], ')' | '）') {
+                    let has_cjk = chars[i + 1..end].iter().any(|&c| is_cjk(c));
+                    if has_cjk || chars[i] == '（' || chars[end] == '）' {
+                        chars[i] = '（';
+                        chars[end] = '）';
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    for idx in 0..len {
+        let prev_is_cjk = idx > 0
+            && (is_cjk(chars[idx - 1])
+                || matches!(chars[idx - 1], '】' | '）' | '”' | '》' | '」'));
+        if !prev_is_cjk {
+            continue;
+        }
+        let next_is_digit = idx + 1 < len && chars[idx + 1].is_ascii_digit();
+        chars[idx] = match chars[idx] {
+            ',' if !next_is_digit => '，',
+            ';' => '；',
+            '?' => '？',
+            '!' => '！',
+            other => other,
+        };
+    }
+
+    chars.into_iter().collect()
+}
+
 pub async fn translate(doc: Document, cfg: Arc<AppConfig>, index: usize)
     -> Result<Output, Error> {
     let (output, _, _, _) = translate_timed(doc, cfg, index, false).await?;
@@ -546,6 +624,9 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
         for (i, t) in pending.into_iter().zip(result.translations) {
             s.paragraphs[i].translated_text = t
         }
+    }
+    for p in &mut s.paragraphs {
+        p.translated_text = normalize_cjk_punctuation(&p.translated_text);
     }
     let translate_ms = tr_start.elapsed().as_millis();
     let tr_id = doc.actual_source.clone();

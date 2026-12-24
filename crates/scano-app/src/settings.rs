@@ -86,6 +86,8 @@ pub enum Event {
     PinCornerInput(String),
     SavePinCorner,
     PinCornerStep(i8),
+    PinSaveDirInput(String),
+    SavePinSaveDir,
     ToggleSystemProxy(bool),
     CustomProxyInput(String),
     SaveCustomProxy,
@@ -146,6 +148,7 @@ pub struct SettingsState {
     limit: String,
     pin_shadow_input: String,
     pin_corner_input: String,
+    pin_save_dir_input: String,
     custom_proxy_input: String,
     auto: bool,
     form: Form,
@@ -491,6 +494,7 @@ impl SettingsState {
             limit: cfg.general.history_limit.to_string(),
             pin_shadow_input: cfg.general.pin_shadow_color.clone(),
             pin_corner_input: cfg.general.pin_corner_radius.to_string(),
+            pin_save_dir_input: cfg.general.pin_save_dir.clone(),
             custom_proxy_input: cfg.general.custom_proxy.clone(),
             auto: cfg.general.autostart,
             form: Form::default(),
@@ -622,6 +626,21 @@ impl SettingsState {
                 save = true;
                 self.status = format!("贴图圆角已设为 {next}px");
             }
+            PinSaveDirInput(s) => self.pin_save_dir_input = s,
+            SavePinSaveDir => {
+                let trimmed = self.pin_save_dir_input.trim().to_string();
+                if !trimmed.is_empty() {
+                    fs::create_dir_all(&trimmed).map_err(|e| format!("无法创建目录：{e}"))?;
+                }
+                c.general.pin_save_dir = trimmed.clone();
+                self.pin_save_dir_input = trimmed.clone();
+                save = true;
+                self.status = if trimmed.is_empty() {
+                    "贴图保存位置已恢复为默认图片目录".into()
+                } else {
+                    format!("贴图保存位置已设为 {trimmed}")
+                };
+            }
             ToggleSystemProxy(on) => {
                 c.general.use_system_proxy = on;
                 save = true;
@@ -677,6 +696,7 @@ impl SettingsState {
                 self.limit = c.general.history_limit.to_string();
                 self.pin_shadow_input = c.general.pin_shadow_color.clone();
                 self.pin_corner_input = c.general.pin_corner_radius.to_string();
+                self.pin_save_dir_input = c.general.pin_save_dir.clone();
                 self.custom_proxy_input = c.general.custom_proxy.clone();
                 self.recording_hotkey = None;
                 self.hotkeys_changed = true;
@@ -1280,6 +1300,39 @@ impl SettingsState {
                                 .padding(Padding::from([6, 12]))
                                 .style(theme::btn_secondary)
                                 .on_press(SavePinCorner),
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
+                        h_divider(),
+                        row![
+                            column![
+                                text("贴图保存位置").size(14).color(theme::TEXT_PRIMARY),
+                                text("留空则保存到系统图片目录")
+                                    .size(12)
+                                    .color(theme::TEXT_MUTED),
+                            ]
+                            .spacing(2)
+                            .width(Fill),
+                            text_input(
+                                &crate::pin::default_save_dir().display().to_string(),
+                                &self.pin_save_dir_input,
+                            )
+                            .style(theme::input)
+                            .padding(Padding::from([6, 10]))
+                            .on_input(PinSaveDirInput)
+                            .width(210),
+                            button(text("打开").size(12.5))
+                                .padding(Padding::from([6, 10]))
+                                .style(theme::btn_ghost)
+                                .on_press(Open(if c.general.pin_save_dir.trim().is_empty() {
+                                    crate::pin::default_save_dir()
+                                } else {
+                                    PathBuf::from(c.general.pin_save_dir.trim())
+                                })),
+                            button(text("应用").size(12.5))
+                                .padding(Padding::from([6, 12]))
+                                .style(theme::btn_secondary)
+                                .on_press(SavePinSaveDir),
                         ]
                         .spacing(6)
                         .align_y(Center),

@@ -79,14 +79,133 @@ pub struct Sheet {
     original: Handle,
     rendered: Handle,
     scaled_cache: Option<(bool, u32, u32, Handle)>,
+    source_hitboxes: Vec<Vec<CharHitBox>>,
 }
+
+fn build_source_hitboxes(paragraphs: &[ParagraphBlock]) -> Vec<Vec<CharHitBox>> {
+    paragraphs
+        .iter()
+        .map(|p| {
+            let mut hits = Vec::new();
+            let mut search_from = 0usize;
+            for (line_index, line) in p.source_lines.iter().enumerate() {
+                let text = line.text.as_str();
+                if text.is_empty() || line.bbox.w <= 0.0 || line.bbox.h <= 0.0 {
+                    continue;
+                }
+                let line_start = p
+                    .source_text
+                    .get(search_from..)
+                    .and_then(|tail| tail.find(text))
+                    .map(|off| search_from + off)
+                    .unwrap_or(search_from.min(p.source_text.len()));
+                search_from = (line_start + text.len()).min(p.source_text.len());
+                let count = text.chars().count();
+                if count == 0 {
+                    continue;
+                }
+                let cw = line.bbox.w / count as f32;
+                for (ci, (byte_off, ch)) in text.char_indices().enumerate() {
+                    let start = line_start + byte_off;
+                    let end = (start + ch.len_utf8()).min(p.source_text.len());
+                    if start < end {
+                        hits.push(CharHitBox {
+                            byte_range: start..end,
+                            rect: RectF {
+                                x: line.bbox.x + ci as f32 * cw,
+                                y: line.bbox.y,
+                                w: cw,
+                                h: line.bbox.h,
+                            },
+                            line_index,
+                        });
+                    }
+                }
+            }
+            hits
+        })
+        .collect()
+}
+
+fn hit_test_boxes(boxes: &[CharHitBox], x: f32, y: f32) -> Option<usize> {
+    boxes
+        .iter()
+        .position(|h| x >= h.rect.x && x <= h.rect.right() && y >= h.rect.y && y <= h.rect.bottom())
+}
+
+fn hit_test_nearest_boxes(
+    paragraphs: &[ParagraphBlock],
+    boxes_per_para: &[Vec<CharHitBox>],
+    x: f32,
+    y: f32,
+) -> Option<(u32, usize)> {
+    let mut best: Option<(f32, u32, usize)> = None;
+    for (p, boxes) in paragraphs.iter().zip(boxes_per_para.iter()) {
+        for (idx, h) in boxes.iter().enumerate() {
+            let dx = if x < h.rect.x {
+                h.rect.x - x
+            } else if x > h.rect.right() {
+                x - h.rect.right()
+            } else {
+                0.0
+            };
+            let dy = if y < h.rect.y {
+                h.rect.y - y
+            } else if y > h.rect.bottom() {
+                y - h.rect.bottom()
+            } else {
+                0.0
+            };
+            let dist = dx * dx + dy * dy;
+            if best.is_none_or(|(d, _, _)| dist < d) {
+                best = Some((dist, p.id, idx));
+            }
+        }
+    }
+    best.map(|(_, pid, idx)| (pid, idx))
+}
+
+fn selected_ranges_with(
+    paragraphs: &[ParagraphBlock],
+    boxes_per_para: &[Vec<CharHitBox>],
+    sel: &TextSelection,
+) -> Vec<(usize, usize, usize)> {
+    let Some(a_pi) = paragraphs.iter().position(|p| p.id == sel.start_para_id) else {
+        return Vec::new();
+    };
+    let Some(b_pi) = paragraphs.iter().position(|p| p.id == sel.end_para_id) else {
+        return Vec::new();
+    };
+    let ((s_pi, s_ci), (e_pi, e_ci)) =
+        if (a_pi, sel.start_char_idx) <= (b_pi, sel.end_char_idx) {
+            ((a_pi, sel.start_char_idx), (b_pi, sel.end_char_idx))
+        } else {
+            ((b_pi, sel.end_char_idx), (a_pi, sel.start_char_idx))
+        };
+    let mut out = Vec::new();
+    for pi in s_pi..=e_pi {
+        let len = boxes_per_para.get(pi).map_or(0, Vec::len);
+        if len == 0 {
+            continue;
+        }
+        let lo = if pi == s_pi { s_ci.min(len - 1) } else { 0 };
+        let hi = if pi == e_pi { e_ci.min(len - 1) } else { len - 1 };
+        if lo <= hi {
+            out.push((pi, lo, hi));
+        }
+    }
+    out
+}
+
 impl Sheet {
     pub fn new(doc: Box<Document>) -> Self {
         let s = &doc.session;
+        let source_hitboxes = build_source_hitboxes(&s.paragraphs);
         Self {
             original: handle(&s.original_image),
             rendered: handle(&s.rendered_image),
             scaled_cache: None,
+            source_hitboxes,
             doc,
         }
     }
@@ -104,6 +223,7 @@ impl Sheet {
             if self.original() {
                 OverlayViewMode::Translated
             } else { OverlayViewMode::Original };
+        self.doc.session.selection = None;
         self.scaled_cache = None;
     }
     pub fn prepare_scaled(&mut self, zoom: f32) {
@@ -132,8 +252,23 @@ impl Sheet {
     }
     pub fn copy(&self, action: Action) -> Option<String> {
         let s = &self.doc.session;
-        if matches!(action,CopySelection) {
+        if matches!(action, CopySelection) {
             let selection = s.selection.as_ref()?;
+            if self.original() {
+                let ranges = selected_ranges_with(&s.paragraphs, &self.source_hitboxes, selection);
+                let mut parts = Vec::new();
+                for (pi, lo, hi) in ranges {
+                    let boxes = &self.source_hitboxes[pi];
+                    let start = boxes[lo].byte_range.start;
+                    let end = boxes[hi].byte_range.end;
+                    if let Some(slice) = s.paragraphs[pi].source_text.get(start..end)
+                        && !slice.is_empty()
+                    {
+                        parts.push(slice);
+                    }
+                }
+                return (!parts.is_empty()).then(|| parts.join("\n"));
+            }
             return slice_selected_paragraphs(&s.paragraphs, selection);
         }
         Some(s.paragraphs.iter().map(|p|
@@ -144,8 +279,31 @@ impl Sheet {
                             }).collect::<Vec<_>>().join("\n"))
     }
     fn select(&mut self, point: Point, start: bool) {
-        if self.original() { return }
+        let is_orig = self.original();
         let s = &mut self.doc.session;
+        if is_orig {
+            if start {
+                s.selection = None;
+                for (p, boxes) in s.paragraphs.iter().zip(self.source_hitboxes.iter()) {
+                    if let Some(i) = hit_test_boxes(boxes, point.x, point.y) {
+                        s.selection = Some(TextSelection {
+                            start_para_id: p.id,
+                            start_char_idx: i,
+                            end_para_id: p.id,
+                            end_char_idx: i,
+                        });
+                        break;
+                    }
+                }
+            } else if let Some(sel) = &mut s.selection
+                && let Some((pid, idx)) =
+                    hit_test_nearest_boxes(&s.paragraphs, &self.source_hitboxes, point.x, point.y)
+            {
+                sel.end_para_id = pid;
+                sel.end_char_idx = idx;
+            }
+            return;
+        }
         if start {
             s.selection = None;
             for p in &s.paragraphs {
@@ -252,11 +410,14 @@ impl Pane {
     }
     pub fn hits_text(&self, p: Point) -> bool {
         let Some(sheet) = &self.sheet else { return false };
-        if sheet.original() {
-            return false;
-        }
         let [x, y, _, _] = self.region.unwrap_or_default();
         let (lx, ly) = (p.x - x as f32, p.y - y as f32);
+        if sheet.original() {
+            return sheet
+                .source_hitboxes
+                .iter()
+                .any(|boxes| hit_test_boxes(boxes, lx, ly).is_some());
+        }
         sheet
             .doc
             .session
@@ -407,7 +568,7 @@ impl Pane {
                     tb(Icon::FileText, "复制原文", CopySource, false),
                     tb(Icon::Save, "保存图片", Save, false),
                     toolbar_sep(),
-                    tb(Icon::Pin, "钉屏", Pin, false),
+                    tb(Icon::Pin, "贴图", Pin, false),
                     tb(Icon::ExternalLink, "窗口", ToPopup, false),
                     toolbar_sep(),
                     close_btn,
@@ -827,8 +988,13 @@ impl canvas::Program<Msg> for Pane {
         }
         if let Some(sheet) = &self.sheet {
             let s = &sheet.doc.session;
-            if !sheet.original() && let Some(sel) = &s.selection {
-                let ranges = selected_ranges(&s.paragraphs, sel);
+            if let Some(sel) = &s.selection {
+                let is_orig = sheet.original();
+                let ranges = if is_orig {
+                    selected_ranges_with(&s.paragraphs, &sheet.source_hitboxes, sel)
+                } else {
+                    selected_ranges(&s.paragraphs, sel)
+                };
                 if !ranges.is_empty() {
                     let mut high = canvas::Frame::new(renderer, size);
                     let (sx, sy) = (
@@ -837,7 +1003,12 @@ impl canvas::Program<Msg> for Pane {
                     );
                     let fill = theme::SELECTION_BLUE;
                     for (pi, lo, hi) in ranges {
-                        for hit in &s.paragraphs[pi].glyph_hitboxes[lo..=hi] {
+                        let boxes = if is_orig {
+                            &sheet.source_hitboxes[pi]
+                        } else {
+                            &s.paragraphs[pi].glyph_hitboxes
+                        };
+                        for hit in &boxes[lo..=hi] {
                             let t = hit.rect;
                             high.fill_rectangle(
                                 Point::new(r.x + t.x * sx, r.y + t.y * sy),

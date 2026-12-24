@@ -24,11 +24,11 @@ const SHADOW_PAD: f32 = 12.;
 const BAR_GAP: f32 = 8.;
 const BAR_H: f32 = 34.;
 const BAR_SLOT: f32 = BAR_GAP + BAR_H;
-const MIN_BAR_W: f32 = 320.;
+const MIN_BAR_W: f32 = 348.;
 
 /// PixPin-style borderless pin frame:
-/// - Focused: configurable glow shadow (default blue `#3B82F6`) evenly framing the pin.
-/// - Unfocused: neutral gray elevation shadow.
+/// - Focused: rich configurable colored glow shadow + subtle matching hairline border.
+/// - Unfocused: neutral pure-black elevation shadow (no color tint).
 /// - Optional rounded corners applied to both the frame shadow and the clipped image.
 fn image_frame_style(
     focused: bool,
@@ -40,21 +40,25 @@ fn image_frame_style(
         text_color: None,
         background: Some(Background::Color(Color::TRANSPARENT)),
         border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
+            color: if focused {
+                theme::rgba(r, g, b, 0.55)
+            } else {
+                theme::rgba(0, 0, 0, 0.16)
+            },
+            width: 1.0,
             radius: corner_radius.into(),
         },
         shadow: if focused {
             Shadow {
-                color: theme::rgba(r, g, b, 0.52),
+                color: theme::rgba(r, g, b, 0.82),
                 offset: Vector::new(0.0, 0.0),
                 blur_radius: 12.0,
             }
         } else {
             Shadow {
-                color: theme::rgba(72, 76, 84, 0.36),
+                color: theme::rgba(0, 0, 0, 0.58),
                 offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
+                blur_radius: 11.0,
             }
         },
         snap: true,
@@ -329,9 +333,16 @@ impl Pane {
                 ),
                 switch_btn,
                 capsule_sep(),
-                pin_icon_btn(self.id, Icon::Copy, "复制译文", CopyText, false),
+                pin_icon_btn(
+                    self.id,
+                    Icon::Copy,
+                    if is_original { "复制原文" } else { "复制译文" },
+                    if is_original { CopySource } else { CopyText },
+                    false,
+                ),
                 pin_icon_btn(self.id, Icon::Image, "复制图片", CopyImage, false),
                 pin_icon_btn(self.id, Icon::Save, "另存为 PNG", Save, false),
+                pin_icon_btn(self.id, Icon::ExternalLink, "打开主窗口", ToPopup, false),
             ]
             .spacing(2)
             .align_y(Center);
@@ -416,13 +427,28 @@ impl Pane {
     }
 }
 
-pub fn save(image: &RgbaImage) -> Result<PathBuf, String> {
+pub fn default_save_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .ok_or("缺少用户主目录环境变量")?;
+        .unwrap_or_default();
     let pictures = home.join("Pictures");
-    let dir = if pictures.is_dir() { pictures } else { home };
+    if pictures.is_dir() { pictures } else { home }
+}
+
+pub fn save(image: &RgbaImage, custom_dir: &str) -> Result<PathBuf, String> {
+    let trimmed = custom_dir.trim();
+    let dir = if !trimmed.is_empty() {
+        let custom = PathBuf::from(trimmed);
+        std::fs::create_dir_all(&custom).map_err(|e| format!("无法创建保存目录：{e}"))?;
+        custom
+    } else {
+        let d = default_save_dir();
+        if d.as_os_str().is_empty() {
+            return Err("缺少用户主目录环境变量".into());
+        }
+        d
+    };
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -549,6 +575,14 @@ mod tests {
         sheet.toggle();
         assert!(sheet.original());
         assert_eq!(sheet.copy(CopySource).as_deref(), Some("abc"));
+        // Original mode also supports character-level selection and copy.
+        pane.pointer(Down(Point::new(2., 3.)));
+        pane.pointer(Up(Point::new(15., 3.)));
+        assert_eq!(pane.sheet.as_ref().unwrap().copy(CopySelection).as_deref(), Some("ab"));
+        assert_eq!(
+            crate::pipeline::normalize_cjk_punctuation("[轻柔夜灯】开启(测试),好用? [1]"),
+            "【轻柔夜灯】开启（测试），好用？ [1]"
+        );
     }
 
     #[test]
