@@ -287,7 +287,7 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
         let layout = load_layout_predictor(dir, physical);
         return Ok((LoadedLocalOcr { ocr, layout }, "CPU".into()));
     }
-    let batch = if uses_gpu { 16 } else { 8 };
+    let batch = if uses_gpu { 24 } else { 8 };
     match build_with_ort_cfg(dir, gpu_cfg, batch) {
         Ok(ocr) => {
             let layout = load_layout_predictor(dir, physical);
@@ -396,8 +396,7 @@ impl LocalOarOcrEngine {
             if state.engine.is_none() {
                 match load(&dir) {
                     Ok(ocr) => {
-                        let dummy = image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]));
-                        let _ = predict_rgb(&ocr, dummy);
+                        warmup_loaded(&ocr);
                         state.engine = Some(Arc::new(ocr));
                         state.generation = state.generation.wrapping_add(1);
                         schedule_unload(&inner, state.generation, timeout);
@@ -441,41 +440,136 @@ fn overlap_ratio(line: RectF, region: RectF) -> f32 {
     inter / area
 }
 
+pub(crate) fn warmup_loaded(loaded: &LoadedLocalOcr) {
+    // Draw dark text-like strokes on white so BOTH det and rec GPU shaders compile.
+    let mut img = image::RgbImage::from_pixel(160, 48, image::Rgb([255, 255, 255]));
+    for y in 14..32 {
+        for x in (16..140).step_by(6) {
+            for dx in 0..3 {
+                img.put_pixel(x + dx, y, image::Rgb([20, 20, 20]));
+            }
+        }
+    }
+    let _ = predict_rgb(loaded, img);
+}
+
+#[derive(Clone, Debug)]
+struct LayoutCandidate {
+    bbox: RectF,
+    kind: String,
+    score: f32,
+}
+
+fn is_leaf_text_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text"
+            | "abstract"
+            | "doc_title"
+            | "paragraph_title"
+            | "figure_title"
+            | "table_title"
+            | "chart_title"
+            | "header"
+            | "footer"
+            | "footnote"
+            | "aside_text"
+            | "reference"
+            | "number"
+    )
+}
+
+fn sort_regions_reading_order(regions: &mut [OcrRegionResult]) {
+    if regions.len() <= 1 {
+        return;
+    }
+    // Check if regions split cleanly into 2 non-overlapping horizontal columns
+    // (e.g. two-column document): read left column top-to-bottom, then right column.
+    let mut xs: Vec<f32> = regions.iter().map(|r| r.bbox.x + r.bbox.w * 0.5).collect();
+    xs.sort_by(f32::total_cmp);
+    let mid = xs[xs.len() / 2];
+    let left_cnt = regions.iter().filter(|r| r.bbox.right() <= mid).count();
+    let right_cnt = regions.iter().filter(|r| r.bbox.x >= mid).count();
+    let crossing = regions
+        .iter()
+        .filter(|r| r.bbox.x < mid && r.bbox.right() > mid)
+        .count();
+    if left_cnt >= 2 && right_cnt >= 2 && crossing == 0 {
+        regions.sort_by(|a, b| {
+            let col_a = usize::from(a.bbox.x >= mid);
+            let col_b = usize::from(b.bbox.x >= mid);
+            col_a
+                .cmp(&col_b)
+                .then_with(|| a.bbox.y.total_cmp(&b.bbox.y))
+                .then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
+        });
+    } else {
+        regions.sort_by(|a, b| {
+            a.bbox
+                .y
+                .total_cmp(&b.bbox.y)
+                .then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
+        });
+    }
+}
+
 fn build_layout_regions(
     lines: &[OcrLine],
-    layout_boxes: &[RectF],
+    candidates: &[LayoutCandidate],
 ) -> Vec<OcrRegionResult> {
-    if lines.is_empty() || layout_boxes.is_empty() {
+    if lines.is_empty() || candidates.is_empty() {
         return Vec::new();
     }
-    let mut buckets: Vec<(RectF, Vec<OcrLine>)> = layout_boxes
+    let mut buckets: Vec<(&LayoutCandidate, Vec<OcrLine>)> = candidates
         .iter()
-        .copied()
-        .map(|b| (b, Vec::new()))
+        .map(|c| (c, Vec::new()))
         .collect();
     let mut assigned = 0usize;
     let mut unassigned = Vec::new();
     for line in lines {
-        let best = buckets
-            .iter()
-            .enumerate()
-            .map(|(i, (rb, _))| (i, overlap_ratio(line.bbox, *rb)))
-            .filter(|&(_, ratio)| ratio >= 0.45)
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((idx, _)) = best {
+        // Prefer compact leaf text boxes over enclosing container boxes (e.g. `table`).
+        let pick = |leaf_only: bool| {
+            buckets
+                .iter()
+                .enumerate()
+                .filter(|(_, (c, _))| !leaf_only || is_leaf_text_kind(&c.kind))
+                .map(|(i, (c, _))| (i, overlap_ratio(line.bbox, c.bbox), (c.bbox.w * c.bbox.h).max(1.0), c.score))
+                .filter(|&(_, ratio, _, _)| ratio >= 0.45)
+                .max_by(|a, b| {
+                    // Within 0.08 coverage, prefer tighter (smaller area) box, then higher score.
+                    if (a.1 - b.1).abs() <= 0.08 {
+                        b.2.total_cmp(&a.2).then_with(|| a.3.total_cmp(&b.3))
+                    } else {
+                        a.1.total_cmp(&b.1)
+                    }
+                })
+                .map(|(i, _, _, _)| i)
+        };
+        if let Some(idx) = pick(true).or_else(|| pick(false)) {
             buckets[idx].1.push(line.clone());
             assigned += 1;
         } else {
             unassigned.push(line.clone());
         }
     }
+    let leaf_cnt = candidates.iter().filter(|c| is_leaf_text_kind(&c.kind)).count();
+    let container_cnt = candidates.len() - leaf_cnt;
+    eprintln!(
+        "[scano-ocr] layout=ok elements={} (leaf={} container={}) assigned={}/{} unassigned={}",
+        candidates.len(),
+        leaf_cnt,
+        container_cnt,
+        assigned,
+        lines.len(),
+        unassigned.len()
+    );
     // Require layout regions to cover at least 70% of detected lines; otherwise fall back
     // to geometric clustering so screenshots of non-document UI are never fragmented.
     if assigned * 10 < lines.len() * 7 {
         return Vec::new();
     }
     let mut regions: Vec<OcrRegionResult> = Vec::new();
-    for (bbox, mut rlines) in buckets {
+    for (cand, mut rlines) in buckets {
         if rlines.is_empty() {
             continue;
         }
@@ -486,33 +580,61 @@ fn build_layout_regions(
             .collect::<Vec<_>>()
             .join(" ");
         regions.push(OcrRegionResult {
-            bbox,
+            bbox: cand.bbox,
             source_text,
             translated_text: None,
             lines: rlines,
             line_height: None,
+            layout_kind: Some(cand.kind.clone()),
+            layout_score: Some(cand.score),
         });
     }
-    for line in unassigned {
+    // Group all uncovered lines into a single "unassigned" bucket so the caller
+    // clusters continuous uncovered lines together instead of shattering them.
+    if !unassigned.is_empty() {
+        unassigned.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+        let bbox = unassigned
+            .iter()
+            .map(|l| l.bbox)
+            .reduce(|a, b| {
+                let x = a.x.min(b.x);
+                let y = a.y.min(b.y);
+                RectF {
+                    x,
+                    y,
+                    w: a.right().max(b.right()) - x,
+                    h: a.bottom().max(b.bottom()) - y,
+                }
+            })
+            .unwrap_or_default();
+        let source_text = unassigned
+            .iter()
+            .map(|l| l.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
         regions.push(OcrRegionResult {
-            bbox: line.bbox,
-            source_text: line.text.trim().to_string(),
+            bbox,
+            source_text,
             translated_text: None,
-            lines: vec![line],
+            lines: unassigned,
             line_height: None,
+            layout_kind: Some("unassigned".into()),
+            layout_score: None,
         });
     }
-    regions.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    sort_regions_reading_order(&mut regions);
     regions
 }
 
 fn predict_rgb(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutput, OcrError> {
     let mut out = OcrOutput {provider_id: "local-oar".into(), ..Default::default()};
-    let (ocr_res, layout_boxes) = if let Some(layout_pred) = &loaded.layout {
+    let t0 = std::time::Instant::now();
+    let (ocr_res, ocr_ms, layout_candidates, layout_ms) = if let Some(layout_pred) = &loaded.layout {
         let rgb_for_layout = rgb.clone();
         std::thread::scope(|s| {
             let layout_handle = s.spawn(move || {
-                layout_pred.predict(&[rgb_for_layout]).ok().map(|res| {
+                let tl = std::time::Instant::now();
+                let cands = layout_pred.predict(&[rgb_for_layout]).ok().map(|res| {
                     res.elements
                         .into_iter()
                         .next()
@@ -524,16 +646,25 @@ fn predict_rgb(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutpu
                                 "image" | "figure" | "seal" | "chart"
                             )
                         })
-                        .map(|el| rect(&el.bbox))
+                        .map(|el| LayoutCandidate {
+                            bbox: rect(&el.bbox),
+                            kind: el.element_type,
+                            score: el.score,
+                        })
                         .collect::<Vec<_>>()
-                })
+                });
+                (cands.unwrap_or_default(), tl.elapsed().as_millis())
             });
+            let to = std::time::Instant::now();
             let ocr_res = loaded.ocr.predict(&[rgb]);
-            let boxes = layout_handle.join().ok().flatten().unwrap_or_default();
-            (ocr_res, boxes)
+            let ocr_ms = to.elapsed().as_millis();
+            let (cands, layout_ms) = layout_handle.join().unwrap_or_default();
+            (ocr_res, ocr_ms, cands, layout_ms)
         })
     } else {
-        (loaded.ocr.predict(&[rgb]), Vec::new())
+        let to = std::time::Instant::now();
+        let ocr_res = loaded.ocr.predict(&[rgb]);
+        (ocr_res, to.elapsed().as_millis(), Vec::new(), 0)
     };
     for page in ocr_res.map_err(provider)? {
         for region in page.text_regions {
@@ -545,9 +676,15 @@ fn predict_rgb(loaded: &LoadedLocalOcr, rgb: image::RgbImage) -> Result<OcrOutpu
             out.lines.push(line);
         }
     }
-    if !layout_boxes.is_empty() {
-        out.regions = build_layout_regions(&out.lines, &layout_boxes);
+    if !layout_candidates.is_empty() {
+        out.regions = build_layout_regions(&out.lines, &layout_candidates);
     }
+    eprintln!(
+        "[scano-ocr] stages: ocr={ocr_ms}ms layout={layout_ms}ms total={}ms lines={} regions={}",
+        t0.elapsed().as_millis(),
+        out.lines.len(),
+        out.regions.len()
+    );
     Ok(out)
 }
 

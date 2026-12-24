@@ -539,6 +539,39 @@ pub fn paragraph_from_region(lines: Vec<OcrLine>, img: &RgbaImage) -> Option<Par
     paragraph_from_region_with_line_height(lines, None, img)
 }
 
+/// Returns true if `lines` clearly span a multi-row vertical column gutter,
+/// signaling that an enclosing layout box (e.g. a `table` or wide text box)
+/// should be subdivided by geometric clustering rather than treated as 1 paragraph.
+pub fn has_internal_column_gutter(lines: &[OcrLine]) -> bool {
+    if lines.len() < 4 {
+        return false;
+    }
+    let median_h = median_value(lines.iter().map(|l| l.bbox.h).collect()).max(4.0);
+    let mut sorted = lines.to_vec();
+    sorted.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    let mut bands: Vec<Vec<OcrLine>> = Vec::new();
+    for line in sorted {
+        let mut placed = false;
+        for band in &mut bands {
+            let ref_cy = median_value(band.iter().map(|l| l.bbox.center_y()).collect());
+            let ref_h = median_value(band.iter().map(|l| l.bbox.h).collect()).max(1.0);
+            let min_h = ref_h.min(line.bbox.h).max(1.0);
+            let ov_y = ((ref_cy + ref_h * 0.5).min(line.bbox.bottom())
+                - (ref_cy - ref_h * 0.5).max(line.bbox.y))
+            .max(0.0);
+            if ov_y >= 0.55 * min_h && (ref_h - line.bbox.h).abs() <= 0.35 * min_h {
+                band.push(line.clone());
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            bands.push(vec![line]);
+        }
+    }
+    !find_column_gutters(&bands, median_h).is_empty()
+}
+
 pub fn paragraph_from_region_with_line_height(
     mut lines: Vec<OcrLine>,
     line_height: Option<f32>,
@@ -558,7 +591,15 @@ pub fn paragraph_from_region_with_line_height(
     if lines.is_empty() {
         return None;
     }
-    lines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    lines.sort_by(|a, b| {
+        let ov_y = (a.bbox.bottom().min(b.bbox.bottom()) - a.bbox.y.max(b.bbox.y)).max(0.0);
+        let min_h = a.bbox.h.min(b.bbox.h).max(1.0);
+        if ov_y >= 0.55 * min_h {
+            a.bbox.x.total_cmp(&b.bbox.x)
+        } else {
+            a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x))
+        }
+    });
     Some(make_paragraph_with_hint(0, lines, line_height, img))
 }
 
@@ -623,6 +664,12 @@ fn make_paragraph_with_hint(
     };
     let orig_font_size = effective_h * 0.68;
     let align = detect_alignment(&lines, median_h);
+    let source_first_clean = first
+        .text
+        .trim_start()
+        .trim_start_matches(|c: char| matches!(c, '•' | '·' | '●' | '○' | '▪' | '▸' | '◆' | '■' | '□' | '-' | '*'))
+        .trim_start();
+    let bold_prefix = has_heading_prefix(source_first_clean);
     let mut block = ParagraphBlock {
         id,
         source_bbox: bbox,
@@ -640,6 +687,8 @@ fn make_paragraph_with_hint(
             orig_font_size,
             source_line_pitch,
             keep_top,
+            is_heading: false,
+            bold_prefix,
             ..Default::default()
         },
     };

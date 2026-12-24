@@ -1,11 +1,27 @@
 use super::*;
-use cosmic_text::{Attrs, Buffer, Color, Metrics, Shaping, SwashContent, Wrap};
+use cosmic_text::{Attrs, Buffer, Color, Metrics, Shaping, SwashContent, Weight, Wrap};
 use image::{Pixel, Rgba};
 use unicode_segmentation::UnicodeSegmentation;
 
 static MASK_ALPHA: LazyLock<[u8; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| ((i as f32 / 255.).powf(0.90) * 255.).round() as u8)
 });
+
+/// Finds the byte end of a translated inline heading prefix (e.g. `"即时止痒："` or `"双倍价值包（2x20g）："`)
+/// so only the prefix is rendered in bold while the body stays normal weight.
+fn translated_bold_prefix_end(text: &str) -> Option<usize> {
+    let (idx, ch) = text.char_indices().find(|&(_, c)| c == '：' || c == ':')?;
+    let prefix = text[..idx].trim();
+    let end = idx + ch.len_utf8();
+    let body = text[end..].trim();
+    if prefix.is_empty() || body.is_empty() || prefix.chars().count() > 24 {
+        return None;
+    }
+    if prefix.chars().any(|c| matches!(c, '。' | '！' | '？' | '.' | '!' | '?' | '\n')) {
+        return None;
+    }
+    Some(end)
+}
 
 fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,f32) {
     let ratio = (size/p.style.orig_font_size-0.62)/0.13;
@@ -19,7 +35,24 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
     let mut buf = Buffer::new(fonts,Metrics::new(size,height));
     buf.set_size(fonts,Some(p.render_bbox.w),None);
     buf.set_wrap(fonts,Wrap::WordOrGlyph);
-    buf.set_text(fonts,&p.translated_text,Attrs::new(),Shaping::Advanced);
+    if p.style.is_heading {
+        buf.set_text(
+            fonts,
+            &p.translated_text,
+            Attrs::new().weight(Weight::SEMIBOLD),
+            Shaping::Advanced,
+        );
+    } else if p.style.bold_prefix
+        && let Some(end) = translated_bold_prefix_end(&p.translated_text)
+    {
+        let spans = [
+            (&p.translated_text[..end], Attrs::new().weight(Weight::BOLD)),
+            (&p.translated_text[end..], Attrs::new()),
+        ];
+        buf.set_rich_text(fonts, spans, Attrs::new(), Shaping::Advanced);
+    } else {
+        buf.set_text(fonts,&p.translated_text,Attrs::new(),Shaping::Advanced);
+    }
     buf.shape_until_scroll(fonts,false);
     if follow_pitch {
         // At a fixed width and font size, line spacing does not affect wrapping.

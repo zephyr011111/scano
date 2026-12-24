@@ -954,6 +954,8 @@ impl App {
             }
             Msg::Command(c @ (CaptureTranslate | CaptureOcr)) => {
                 let ocr = c == CaptureOcr;
+                // Pre-warm local OCR worker during drag-selection to hide cold-start latency.
+                pipeline::prewarm_local_ocr_async(self.cfg.clone());
                 #[cfg(windows)]
                 {
                     if !self.capturing && self.win_overlay.is_none() {

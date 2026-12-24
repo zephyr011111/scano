@@ -33,6 +33,73 @@ impl Document {
 #[derive(Clone,Debug)]
 pub enum Output { Text(String), Image(Box<Document>), }
 
+/// Fires background pre-warming of the local OCR engine when the user starts
+/// dragging a screenshot selection rectangle, hiding cold-start latency (~500ms)
+/// behind selection time without waking the discrete GPU during idle UI usage.
+pub fn prewarm_local_ocr_async(cfg: Arc<AppConfig>) {
+    let prefer_local = cfg.default_ocr_id == "local-oar"
+        || cfg
+            .ocr_profiles
+            .iter()
+            .any(|p| p.id == cfg.default_ocr_id && p.provider == OcrProviderKind::LocalOar);
+    if !prefer_local {
+        return;
+    }
+    tokio::spawn(async {
+        #[cfg(target_os = "linux")]
+        {
+            local_ocr_worker().prewarm().await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            local_ocr_engine().warmup().await;
+        }
+    });
+}
+
+fn is_trusted_doclayout_region(region: &scano_ocr::OcrRegionResult) -> bool {
+    let kind = region.layout_kind.as_deref().unwrap_or("");
+    let score = region.layout_score.unwrap_or(0.0);
+    let is_leaf = matches!(
+        kind,
+        "text"
+            | "abstract"
+            | "doc_title"
+            | "paragraph_title"
+            | "figure_title"
+            | "table_title"
+            | "chart_title"
+            | "header"
+            | "footer"
+            | "footnote"
+            | "aside_text"
+            | "reference"
+    );
+    is_leaf && score >= 0.55 && !scano_core::layout::has_internal_column_gutter(&region.lines)
+}
+
+fn translation_cache() -> &'static Mutex<std::collections::HashMap<(String, String), String>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<(String, String), String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cache_get(provider: &str, text: &str) -> Option<String> {
+    translation_cache()
+        .lock()
+        .ok()?
+        .get(&(provider.to_string(), text.to_string()))
+        .cloned()
+}
+
+fn cache_put(provider: &str, text: &str, translated: &str) {
+    if let Ok(mut map) = translation_cache().lock() {
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert((provider.to_string(), text.to_string()), translated.to_string());
+    }
+}
+
 pub async fn warmup_network() {
     if let Ok(bing) = cached_bing_raw() {
         bing.warmup().await;
@@ -217,12 +284,19 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned);
-                if region_tr.is_some() || out.provider_id == "local-oar" {
+                let trusted_local = out.provider_id == "local-oar" && is_trusted_doclayout_region(region);
+                if region_tr.is_some() || trusted_local {
                     if let Some(mut p) = scano_core::layout::paragraph_from_region_with_line_height(
                         region.lines.clone(),
                         region.line_height,
                         &original,
                     ) {
+                        if matches!(
+                            region.layout_kind.as_deref(),
+                            Some("doc_title" | "paragraph_title")
+                        ) {
+                            p.style.is_heading = true;
+                        }
                         p.id = paragraphs.len() as u32;
                         paragraphs.push(p);
                         integrated.push(region_tr);
@@ -336,6 +410,11 @@ fn bing_slot() -> &'static Mutex<Option<Arc<BingFreeTranslator>>> {
     CLIENT.get_or_init(|| Mutex::new(None))
 }
 
+fn volc_slot() -> &'static Mutex<Option<Arc<dyn Translator>>> {
+    static CLIENT: OnceLock<Mutex<Option<Arc<dyn Translator>>>> = OnceLock::new();
+    CLIENT.get_or_init(|| Mutex::new(None))
+}
+
 pub fn reset_http_clients() {
     if let Ok(mut g) = youdao_slot().lock() {
         *g = None;
@@ -344,6 +423,9 @@ pub fn reset_http_clients() {
         *g = None;
     }
     if let Ok(mut g) = bing_slot().lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = volc_slot().lock() {
         *g = None;
     }
 }
@@ -391,10 +473,25 @@ fn cached_bing() -> Result<Arc<dyn Translator>, Error> {
     Ok(cached_bing_raw()?)
 }
 
+fn cached_volc(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error> {
+    if let Ok(g) = volc_slot().lock()
+        && let Some(c) = g.as_ref()
+    {
+        return Ok(c.clone());
+    }
+    let c = scano_translate::build_translator(p, None)
+        .ok_or("火山翻译初始化失败")?;
+    if let Ok(mut g) = volc_slot().lock() {
+        *g = Some(c.clone());
+    }
+    Ok(c)
+}
+
 pub fn warmup() {
     let _ = cached_youdao_ocr();
     let _ = cached_bing();
     let _ = cached_google();
+    let _ = cached_volc(&TranslateProfile::new("volcengine", TranslateProviderKind::VolcengineFree));
 }
 
 struct FontSlot {
@@ -470,6 +567,7 @@ pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error>
     match p.provider {
         TranslateProviderKind::GoogleFree => return cached_google(),
         TranslateProviderKind::BingFree => return cached_bing(),
+        TranslateProviderKind::VolcengineFree => return cached_volc(p),
         _ => {}
     }
     let secret = secret(p)?;
@@ -579,7 +677,11 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
         if selected.provider == TranslateProviderKind::YoudaoFree &&
                 let Some(text) = &doc.integrated[i] {
             p.translated_text = text.clone()
-        } else { pending.push(i) }
+        } else if let Some(cached) = cache_get(&selected.id, &p.source_text) {
+            p.translated_text = cached;
+        } else {
+            pending.push(i)
+        }
     }
     let tr_start = Instant::now();
     if !pending.is_empty() {
@@ -673,6 +775,8 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
         };
         doc.actual_source = result.provider_id;
         for (i, t) in pending.into_iter().zip(result.translations) {
+            cache_put(&selected.id, &s.paragraphs[i].source_text, &t);
+            cache_put(&doc.actual_source, &s.paragraphs[i].source_text, &t);
             s.paragraphs[i].translated_text = t
         }
     }
@@ -716,6 +820,8 @@ fn complete_region_only() {
         translated_text: Some("一二".into()),
         bbox: RectF::default(),
         line_height: None,
+        layout_kind: None,
+        layout_score: None,
     }];
     assert_eq!(region_translation(&regions[0].lines, &regions).as_deref(), Some("一二"));
     assert_eq!(region_translation(&[line("one")], &regions), None);

@@ -60,6 +60,43 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
         let width = u32::from_le_bytes(header[0..4].try_into().unwrap());
         let height = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        // Warmup sentinel: pre-load models and compile GPU shaders during drag-selection.
+        if width == u32::MAX && height == 0 && len == 0 {
+            let t0 = Instant::now();
+            if engine.is_none() {
+                match local::load_with_ep(models_dir) {
+                    Ok(loaded) => {
+                        local::warmup_loaded(&loaded.0);
+                        engine = Some(loaded);
+                    }
+                    Err(e) => {
+                        let reply = WorkerReply {
+                            ok: false,
+                            lines: Vec::new(),
+                            regions: Vec::new(),
+                            error: Some(e.to_string()),
+                            ep: "none".into(),
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                        };
+                        let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                        write_frame(&mut w, &bytes)?;
+                        continue;
+                    }
+                }
+            }
+            let ep = engine.as_ref().map_or_else(|| "none".into(), |(_, e)| e.clone());
+            let reply = WorkerReply {
+                ok: true,
+                lines: Vec::new(),
+                regions: Vec::new(),
+                error: None,
+                ep,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            };
+            let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+            write_frame(&mut w, &bytes)?;
+            continue;
+        }
         if width == 0 || height == 0 {
             break;
         }
@@ -187,6 +224,53 @@ impl WorkerOcrClient {
                 p.shutdown();
             }
         }
+    }
+
+    /// Spawns and warms the OCR worker in the background while the user is dragging
+    /// the screenshot selection rectangle so cold-start latency is completely hidden.
+    pub async fn prewarm(&self) {
+        let dir = self.models_dir.clone();
+        if !local::inspect_local_ocr(&dir).ready {
+            return;
+        }
+        let state = self.state.clone();
+        let timeout = self.idle_timeout;
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(mut guard) = state.lock() else { return };
+            if guard.proc.is_some() {
+                return;
+            }
+            let Ok(mut proc) = Self::spawn(&dir, false) else { return };
+            let mut header = [0u8; 12];
+            header[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+            if proc.stdin.write_all(&header).and_then(|()| proc.stdin.flush()).is_ok()
+                && let Ok(Some(frame)) = read_frame(&mut proc.stdout)
+                && let Ok(reply) = serde_json::from_slice::<WorkerReply>(&frame)
+                && reply.ok
+            {
+                eprintln!("[scano-ocr] prewarmed worker ep={} in {}ms", reply.ep, reply.elapsed_ms);
+                guard.proc = Some(proc);
+                guard.generation = guard.generation.wrapping_add(1);
+                let generation = guard.generation;
+                let weak = Arc::downgrade(&state);
+                tokio::spawn(async move {
+                    tokio::time::sleep(timeout).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(st) = weak.upgrade()
+                            && let Ok(mut g) = st.lock()
+                            && g.generation == generation
+                            && let Some(p) = g.proc.take()
+                        {
+                            p.shutdown();
+                        }
+                    })
+                    .await;
+                });
+            } else {
+                proc.shutdown();
+            }
+        })
+        .await;
     }
 
     fn spawn(models_dir: &Path, force_cpu: bool) -> Result<ChildProcess, OcrError> {

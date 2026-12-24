@@ -79,6 +79,10 @@ pub struct ParagraphStyle {
     pub source_line_pitch: f32,
     #[serde(default)]
     pub keep_top: bool,
+    #[serde(default)]
+    pub is_heading: bool,
+    #[serde(default)]
+    pub bold_prefix: bool,
     pub fitted_font_size: f32,
     pub line_height: f32,
     pub fg_color: [u8; 4],

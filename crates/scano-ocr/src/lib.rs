@@ -42,6 +42,10 @@ pub struct OcrRegionResult {
     pub translated_text: Option<String>,
     pub lines: Vec<OcrLine>,
     pub line_height: Option<f32>,
+    #[serde(default)]
+    pub layout_kind: Option<String>,
+    #[serde(default)]
+    pub layout_score: Option<f32>,
 }
 #[derive(Debug,Clone,Default)]
 pub struct OcrOutput {
@@ -139,6 +143,8 @@ impl Reply {
                     translated_text: r.tran_content,
                     lines,
                     line_height: r.lineheight,
+                    layout_kind: None,
+                    layout_score: None,
                 });
         }
         Ok(out)
