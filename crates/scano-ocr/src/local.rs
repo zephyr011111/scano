@@ -1477,6 +1477,7 @@ fn extract_runtime(data: &[u8], package: &str, out: &mut fs::File) -> io::Result
     Err(io::Error::new(io::ErrorKind::InvalidData, "missing libonnxruntime.so"))
 }
 
+#[cfg(any(windows, test))]
 fn extract_zip_exact_entry(data: &[u8], target_entry: &str, out: &mut impl io::Write) -> io::Result<()> {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(data))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -1746,6 +1747,17 @@ mod tests {
         fs::write(dir.join(VERSION_FILE), PPOCRV6_TAG).unwrap();
         assert!(inspect_local_ocr(&dir).needs_update, "missing layout.onnx should still flag needs_update");
         install(&dir, LAYOUT_MODEL, b"lay", None).unwrap();
+        if cfg!(windows) {
+            // Non-PE dummy DLL should trigger arch mismatch update; valid host PE header clears it.
+            assert!(inspect_local_ocr(&dir).needs_update);
+            let mut pe = vec![0u8; 0x80];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[0x3C..0x40].copy_from_slice(&(0x40u32).to_le_bytes());
+            pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+            let machine = expected_pe_machine(std::env::consts::ARCH).unwrap_or(0x8664);
+            pe[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+            install(&dir, LIB, &pe, None).unwrap();
+        }
         assert!(!inspect_local_ocr(&dir).needs_update);
         fs::write(dir.join(format!("{LIB}.old.1234")), b"stale").unwrap();
         cleanup_old_files(&dir);
