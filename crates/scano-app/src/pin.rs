@@ -277,7 +277,12 @@ impl Pane {
             let engine_label = if self.loading {
                 "翻译中…".to_string()
             } else {
-                crate::popup::source_short_label(profile).to_string()
+                let short = crate::popup::source_short_label(profile);
+                if self.sheet.as_ref().is_some_and(|s| s.doc.ocr_offline) {
+                    format!("离线/{short}")
+                } else {
+                    short.to_string()
+                }
             };
             let switch_action = if engines.len() > 1 {
                 ToggleEngineMenu

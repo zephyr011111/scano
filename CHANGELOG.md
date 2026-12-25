@@ -2,6 +2,15 @@
 
 所有重要版本变更记录均按时间倒序整理于此。
 
+## [1.1.4] - 2026-12-25
+
+### 修复与体验优化
+- **修复 Windows DirectML 静默回退 CPU 问题**：为 `FastRecognizer` 的 DirectML 会话补齐官方硬性要求的 `parallel_execution = false` 与 `memory_pattern = false`，并显式绑定 `device_id(0)` + `error_on_failure()`，恢复 Windows DirectML GPU + GPU-ArgMax 加速并消除静默回退黑盒。
+- **补齐 Windows 悬浮层与贴图工具栏「离线/」标识**：当使用本地识别模型时，Windows 悬浮层与贴图工具栏统一显示「离线/火山」等前缀，与 Linux 保持一致。
+- **设置页直显当前是否开启 GPU 加速**：在「离线能力」页实时展示当前实际生效的加速状态（绿色「GPU 加速」徽章或橙色「CPU 模式」徽章及具体回退原因），支持 Windows 与 Linux。
+
+---
+
 ## [1.1.3] - 2026-12-25
 
 ### 修复与优化

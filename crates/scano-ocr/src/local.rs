@@ -32,6 +32,47 @@ pub fn default_ocr_models_dir() -> PathBuf {
     } else {home.join(".local/share/scano/models/ocr")}
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveOcrBackend {
+    pub label: String,
+    pub gpu_accelerated: bool,
+}
+
+fn active_backend_slot() -> &'static Mutex<Option<ActiveOcrBackend>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<ActiveOcrBackend>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn active_ocr_backend() -> Option<ActiveOcrBackend> {
+    active_backend_slot().lock().ok().and_then(|g| g.clone())
+}
+
+pub(crate) fn record_active_backend(label: impl Into<String>, gpu_accelerated: bool) {
+    if let Ok(mut guard) = active_backend_slot().lock() {
+        *guard = Some(ActiveOcrBackend {
+            label: label.into(),
+            gpu_accelerated,
+        });
+    }
+}
+
+pub(crate) fn record_worker_backend(ep: &str) {
+    let (label, gpu) = match ep {
+        "CUDA" => ("已开启 GPU 加速 (CUDA)".into(), true),
+        "WebGPU" => ("已开启 GPU 加速 (WebGPU 独显)".into(), true),
+        "DirectML" => ("已开启 GPU 加速 (DirectML)".into(), true),
+        "CPU" => ("未开启 GPU 加速 (CPU)".into(), false),
+        other => (other.to_string(), !other.starts_with("CPU")),
+    };
+    record_active_backend(label, gpu);
+}
+
+pub fn clear_active_ocr_backend() {
+    if let Ok(mut guard) = active_backend_slot().lock() {
+        *guard = None;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalOcrStatus {
     pub models_dir: PathBuf,
@@ -210,10 +251,18 @@ impl FastRecognizer {
             }
             #[cfg(windows)]
             RecEp::DirectMl => {
+                // DirectML requires sequential execution and disabled memory patterns;
+                // error_on_failure prevents silent fallback to CPU inside ORT.
                 builder = builder
+                    .with_parallel_execution(false)
+                    .map_err(provider)?
+                    .with_memory_pattern(false)
+                    .map_err(provider)?
                     .with_execution_providers([
-                        ort::ep::DirectML::default().build(),
-                        ort::ep::CPU::default().build(),
+                        ort::ep::DirectML::default()
+                            .with_device_id(0)
+                            .build()
+                            .error_on_failure(),
                     ])
                     .map_err(provider)?;
             }
@@ -576,6 +625,7 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
             "[scano-ocr] loaded {} (ep=CPU, threads={physical}, batch=8, gpu_argmax={})",
             status.model_tag, rec.gpu_argmax
         );
+        record_active_backend("未开启 GPU 加速 (CPU)", false);
         return Ok((LoadedLocalOcr { det, rec, layout }, "CPU".into()));
     }
 
@@ -645,6 +695,7 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
         let det = build_det_predictor(dir, cpu_cfg())?;
         let rec = FastRecognizer::load(&env, dir, RecEp::Cpu, physical, 8)?;
         let layout = load_layout_predictor(dir, physical);
+        record_active_backend(format!("未开启 GPU 加速 (已回退 CPU：{probe_err})"), false);
         return Ok((LoadedLocalOcr { det, rec, layout }, "CPU".into()));
     }
     let batch = if uses_gpu { 24 } else { 8 };
@@ -660,6 +711,11 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
                 "[scano-ocr] loaded {} (ep={ep_label}, threads={physical}, batch={batch}, gpu_argmax={}, det_cap={DET_MAX_SIDE_LEN})",
                 status.model_tag, rec.gpu_argmax
             );
+            if uses_gpu {
+                record_active_backend(format!("已开启 GPU 加速 ({ep_label})"), true);
+            } else {
+                record_active_backend("未开启 GPU 加速 (CPU)", false);
+            }
             Ok((LoadedLocalOcr { det, rec, layout }, ep_label.into()))
         }
         Err(gpu_err) if uses_gpu => {
@@ -667,6 +723,7 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
             let det = build_det_predictor(dir, cpu_cfg())?;
             let rec = FastRecognizer::load(&env, dir, RecEp::Cpu, physical, 8)?;
             let layout = load_layout_predictor(dir, physical);
+            record_active_backend(format!("未开启 GPU 加速 (已回退 CPU：{gpu_err})"), false);
             Ok((LoadedLocalOcr { det, rec, layout }, "CPU".into()))
         }
         Err(e) => Err(e),
@@ -747,6 +804,7 @@ impl LocalOarOcrEngine {
             state.engine = None;
             state.generation = state.generation.wrapping_add(1);
         }
+        clear_active_ocr_backend();
     }
     /// Pre-loads the local OCR engine and runs a tiny dummy pass so GPU shaders
     /// and ONNX sessions are already warm before the user's first screenshot.

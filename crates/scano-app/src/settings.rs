@@ -1870,11 +1870,28 @@ impl SettingsState {
                         .color(theme::TEXT_PRIMARY),
                 );
             }
-            ocr_meta = ocr_meta.push(
-                text(format!("加速方式：{}", friendly_accelerator_label(&self.local_ocr.accelerator)))
+            if let Some(active) = scano_ocr::active_ocr_backend() {
+                ocr_meta = ocr_meta.push(
+                    row![
+                        badge(
+                            if active.gpu_accelerated { "GPU 加速" } else { "CPU 模式" }.into(),
+                            if active.gpu_accelerated { theme::badge_success } else { theme::badge_warn },
+                        ),
+                        text(active.label).size(12.5).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                );
+            } else {
+                ocr_meta = ocr_meta.push(
+                    text(format!(
+                        "预期加速：{}（首次本地识别后显示实际是否开启 GPU 加速）",
+                        friendly_accelerator_label(&self.local_ocr.accelerator)
+                    ))
                     .size(12.5)
                     .color(theme::TEXT_MUTED),
-            );
+                );
+            }
         } else {
             ocr_meta = ocr_meta.push(
                 text("支持国内高速镜像一键下载，无需代理（约 90 MB）。")

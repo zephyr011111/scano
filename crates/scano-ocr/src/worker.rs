@@ -230,6 +230,7 @@ impl WorkerOcrClient {
                 p.shutdown();
             }
         }
+        local::clear_active_ocr_backend();
     }
 
     /// Spawns and warms the OCR worker in the background while the user is dragging
@@ -255,6 +256,7 @@ impl WorkerOcrClient {
                 && reply.ok
             {
                 eprintln!("[scano-ocr] prewarmed worker ep={} in {}ms", reply.ep, reply.elapsed_ms);
+                local::record_worker_backend(&reply.ep);
                 guard.proc = Some(proc);
                 guard.generation = guard.generation.wrapping_add(1);
                 schedule_idle_shutdown(&state, guard.generation, timeout);
@@ -419,6 +421,7 @@ impl WorkerOcrClient {
                 reply.lines.len(),
                 reply.regions.len()
             );
+            local::record_worker_backend(&reply.ep);
             Ok(OcrOutput {
                 lines: reply.lines,
                 regions: reply.regions,

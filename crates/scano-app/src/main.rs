@@ -958,7 +958,12 @@ impl App {
         if let Some(sess) = &mut self.win_overlay {
             let rendered = doc.session.rendered_image.clone();
             let bgra = scano_win::color::rgba_to_bgra(rendered.as_raw());
-            let engine_label = crate::popup::source_short_label(&doc.actual_source).to_string();
+            let short = crate::popup::source_short_label(&doc.actual_source);
+            let engine_label = if doc.ocr_offline {
+                format!("离线/{short}")
+            } else {
+                short.to_string()
+            };
             if sync_index
                 && let Some(actual_idx) = self
                     .cfg
