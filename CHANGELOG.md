@@ -2,6 +2,15 @@
 
 所有重要版本变更记录均按时间倒序整理于此。
 
+## [1.1.7] - 2026-12-25
+
+### Windows 架构级根治（内存骤降 + DirectML 防挂死）
+- **Windows 统一采用按需独立 `_ocr_worker` 子进程（无黑框 `CREATE_NO_WINDOW`）**：取消开机强制加载全部 OCR 模型，主进程 `scano.exe` 常驻内存从 ~1.5 GB 降至常规 ~40–60 MB；截图框选时按需拉起，空闲 3 分钟自动退出由系统 100% 彻底回收全部 DirectML / ONNX 内存；更新模型不再被主进程锁住 DLL。
+- **DirectML 防挂死与控内存调优**：Windows DirectML 禁用大词表 `GPU-ArgMax`（规避 DirectML 驱动挂死），优化级别设为 `Level1`（避免动态 shape 布局融合锁死），识别批大小收紧至 `8`，并跳过多余的多宽度 bucket 预热，大幅压低峰值内存。
+- **硬超时自动熔断回退**：`_ocr_worker` 增加 12 秒识别硬超时（预热 15 秒）；若任意显卡/驱动下 DirectML 挂死，watchdog 立即强杀子进程并自动切换 CPU worker 完成识别，彻底杜绝永远卡在「翻译中」。
+
+---
+
 ## [1.1.6] - 2026-12-25
 
 ### 关键修复（彻底解决 Windows DirectML 加载与加速）

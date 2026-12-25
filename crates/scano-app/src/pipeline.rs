@@ -59,14 +59,7 @@ pub fn prewarm_local_ocr_async(cfg: Arc<AppConfig>) {
         return;
     }
     tokio::spawn(async {
-        #[cfg(target_os = "linux")]
-        {
-            local_ocr_worker().prewarm().await;
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            local_ocr_engine().warmup().await;
-        }
+        local_ocr_worker().prewarm().await;
     });
 }
 
@@ -114,25 +107,9 @@ fn cache_put(provider: &str, text: &str, translated: &str) {
 }
 
 pub async fn warmup_network() {
-    let bing_fut = async {
-        if let Ok(bing) = cached_bing_raw() {
-            bing.warmup().await;
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
-    let ocr_fut = async {
-        // On Windows, pre-warming DirectML does not wake an isolated Linux dGPU;
-        // run concurrently with Bing warmup so local OCR isn't blocked by network latency.
-        if let Ok(cfg) = AppConfig::default_path().and_then(AppConfig::load)
-            && prefer_local_ocr(&cfg)
-        {
-            local_ocr_engine().warmup().await;
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
-    tokio::join!(bing_fut, ocr_fut);
-    #[cfg(target_os = "linux")]
-    bing_fut.await;
+    if let Ok(bing) = cached_bing_raw() {
+        bing.warmup().await;
+    }
 }
 
 fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
@@ -594,7 +571,6 @@ fn region_translation(mut lines: &[OcrLine], regions: &[scano_ocr::OcrRegionResu
     Some(parts.join("\n"))
 }
 
-#[cfg(target_os = "linux")]
 fn local_ocr_worker() -> Arc<scano_ocr::WorkerOcrClient> {
     static WORKER: OnceLock<Arc<scano_ocr::WorkerOcrClient>> = OnceLock::new();
     WORKER
@@ -603,14 +579,7 @@ fn local_ocr_worker() -> Arc<scano_ocr::WorkerOcrClient> {
 }
 
 async fn recognize_local_rgb(rgb: RgbImage) -> Result<scano_ocr::OcrOutput, scano_ocr::OcrError> {
-    #[cfg(target_os = "linux")]
-    {
-        local_ocr_worker().recognize_rgb(rgb).await
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        local_ocr_engine().recognize_rgb(rgb).await
-    }
+    local_ocr_worker().recognize_rgb(rgb).await
 }
 
 async fn recognize_local_rgb_streaming<F>(
@@ -620,14 +589,7 @@ async fn recognize_local_rgb_streaming<F>(
 where
     F: FnMut(scano_ocr::OcrOutput) + Send + 'static,
 {
-    #[cfg(target_os = "linux")]
-    {
-        local_ocr_worker().recognize_rgb_streaming(rgb, on_partial).await
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        local_ocr_engine().recognize_rgb_streaming(rgb, on_partial).await
-    }
+    local_ocr_worker().recognize_rgb_streaming(rgb, on_partial).await
 }
 
 fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
@@ -638,7 +600,6 @@ fn local_ocr_engine() -> Arc<scano_ocr::LocalOarOcrEngine> {
 }
 
 pub fn unload_local_ocr() {
-    #[cfg(target_os = "linux")]
     local_ocr_worker().unload();
     local_ocr_engine().unload();
 }

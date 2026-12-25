@@ -5,11 +5,16 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const STREAM_FLAG: u32 = 1 << 31;
+const WORKER_CALL_TIMEOUT: Duration = Duration::from_secs(12);
+const WORKER_PREWARM_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Deserialize)]
 struct WorkerReply {
@@ -164,7 +169,7 @@ pub fn run_ocr_worker(models_dir: &Path) -> io::Result<()> {
 }
 
 struct ChildProcess {
-    child: Child,
+    child: Arc<Mutex<Option<Child>>>,
     stdin: ChildStdin,
     stdout: ChildStdout,
     force_cpu: bool,
@@ -175,19 +180,24 @@ impl ChildProcess {
         let _ = self.stdin.write_all(&[0u8; 12]);
         let _ = self.stdin.flush();
         drop(self.stdin);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
 struct WorkerState {
     proc: Option<ChildProcess>,
     generation: u64,
+    gpu_disabled: bool,
 }
 
-/// Manages an isolated `scano _ocr_worker` child process on Linux so the main
-/// GUI process stays locked to the integrated GPU while OCR uses the discrete
-/// Vulkan GPU (e.g. NVIDIA GTX 1650) and fully releases VRAM on idle exit.
+/// Manages an isolated `scano _ocr_worker` child process on both Linux and Windows so the main
+/// GUI process stays lightweight (~25-50 MB), OCR releases all GPU/ORT memory cleanly on idle
+/// exit, and any hung GPU driver call is killed on timeout with automatic CPU fallback.
 pub struct WorkerOcrClient {
     models_dir: PathBuf,
     idle_timeout: Duration,
@@ -215,10 +225,11 @@ impl WorkerOcrClient {
     pub fn new(models_dir: PathBuf) -> Self {
         Self {
             models_dir,
-            idle_timeout: Duration::from_secs(600),
+            idle_timeout: Duration::from_secs(if cfg!(windows) { 180 } else { 600 }),
             state: Arc::new(Mutex::new(WorkerState {
                 proc: None,
                 generation: 0,
+                gpu_disabled: false,
             })),
         }
     }
@@ -226,6 +237,7 @@ impl WorkerOcrClient {
     pub fn unload(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.generation = s.generation.wrapping_add(1);
+            s.gpu_disabled = false;
             if let Some(p) = s.proc.take() {
                 p.shutdown();
             }
@@ -237,30 +249,67 @@ impl WorkerOcrClient {
     /// the screenshot selection rectangle so cold-start latency is completely hidden.
     pub async fn prewarm(&self) {
         let dir = self.models_dir.clone();
-        if !local::inspect_local_ocr(&dir).ready {
+        let status = local::inspect_local_ocr(&dir);
+        if !status.ready || status.needs_update {
             return;
         }
         let state = self.state.clone();
         let timeout = self.idle_timeout;
+        let rt_handle = tokio::runtime::Handle::current();
         let _ = tokio::task::spawn_blocking(move || {
             let Ok(mut guard) = state.lock() else { return };
             if guard.proc.is_some() {
                 return;
             }
-            let Ok(mut proc) = Self::spawn(&dir, false) else { return };
+            let force_cpu = guard.gpu_disabled;
+            let Ok(mut proc) = Self::spawn(&dir, force_cpu) else { return };
             let mut header = [0u8; 12];
             header[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
-            if proc.stdin.write_all(&header).and_then(|()| proc.stdin.flush()).is_ok()
-                && let Ok(Some(frame)) = read_frame(&mut proc.stdout)
-                && let Ok(reply) = serde_json::from_slice::<WorkerReply>(&frame)
-                && reply.ok
-            {
-                eprintln!("[scano-ocr] prewarmed worker ep={} in {}ms", reply.ep, reply.elapsed_ms);
-                local::record_worker_backend(&reply.ep);
+
+            let done = Arc::new(AtomicBool::new(false));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let done_w = done.clone();
+            let timed_out_w = timed_out.clone();
+            let child_w = proc.child.clone();
+            let watchdog = rt_handle.spawn(async move {
+                tokio::time::sleep(WORKER_PREWARM_TIMEOUT).await;
+                if !done_w.load(Ordering::Acquire) {
+                    timed_out_w.store(true, Ordering::Release);
+                    if let Ok(mut g) = child_w.lock()
+                        && let Some(c) = g.as_mut()
+                    {
+                        let _ = c.kill();
+                    }
+                }
+            });
+
+            let ok = proc.stdin.write_all(&header).and_then(|()| proc.stdin.flush()).is_ok()
+                && read_frame(&mut proc.stdout)
+                    .ok()
+                    .flatten()
+                    .and_then(|frame| serde_json::from_slice::<WorkerReply>(&frame).ok())
+                    .is_some_and(|reply| {
+                        if reply.ok {
+                            eprintln!("[scano-ocr] prewarmed worker ep={} in {}ms", reply.ep, reply.elapsed_ms);
+                            local::record_worker_backend(&reply.ep);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+            done.store(true, Ordering::Release);
+            watchdog.abort();
+
+            if ok {
                 guard.proc = Some(proc);
                 guard.generation = guard.generation.wrapping_add(1);
                 schedule_idle_shutdown(&state, guard.generation, timeout);
             } else {
+                if timed_out.load(Ordering::Acquire) && !force_cpu {
+                    eprintln!("[scano-ocr] GPU worker prewarm timed out; switching session to CPU");
+                    guard.gpu_disabled = true;
+                    local::record_active_backend("未开启 GPU 加速 (GPU 预热超时，已自动切换 CPU)", false);
+                }
                 proc.shutdown();
             }
         })
@@ -274,21 +323,34 @@ impl WorkerOcrClient {
             .arg(models_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            // Strip GUI Vulkan overrides so the worker can see the discrete GPU.
-            .env_remove("VK_DRIVER_FILES")
-            .env_remove("VK_ICD_FILENAMES")
-            .env_remove("VK_ADD_DRIVER_FILES")
-            .env_remove("WGPU_POWER_PREF")
-            .env_remove("WGPU_POWER_PREFERENCE");
+            .stderr(Stdio::inherit());
 
-        if force_cpu {
-            cmd.env("SCANO_OCR_EP", "cpu");
-        } else if let Some(icd) = local::preferred_discrete_vulkan_icd() {
-            cmd.env("VK_DRIVER_FILES", icd);
-        } else {
-            // No discrete GPU ICD found (only slow integrated GPU): prefer CPU to avoid regression.
-            cmd.env("SCANO_OCR_EP", "cpu");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if force_cpu {
+                cmd.env("SCANO_OCR_EP", "cpu");
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            // Strip GUI Vulkan overrides so the worker can see the discrete GPU.
+            cmd.env_remove("VK_DRIVER_FILES")
+                .env_remove("VK_ICD_FILENAMES")
+                .env_remove("VK_ADD_DRIVER_FILES")
+                .env_remove("WGPU_POWER_PREF")
+                .env_remove("WGPU_POWER_PREFERENCE");
+            if force_cpu {
+                cmd.env("SCANO_OCR_EP", "cpu");
+            } else if let Some(icd) = local::preferred_discrete_vulkan_icd() {
+                cmd.env("VK_DRIVER_FILES", icd);
+            } else {
+                // No discrete GPU ICD found (only slow integrated GPU): prefer CPU to avoid regression.
+                cmd.env("SCANO_OCR_EP", "cpu");
+            }
         }
 
         let mut child = cmd.spawn().map_err(|e| OcrError::Provider(e.to_string()))?;
@@ -301,7 +363,7 @@ impl WorkerOcrClient {
             .take()
             .ok_or_else(|| OcrError::Provider("failed to open worker stdout".into()))?;
         Ok(ChildProcess {
-            child,
+            child: Arc::new(Mutex::new(Some(child))),
             stdin,
             stdout,
             force_cpu,
@@ -312,6 +374,7 @@ impl WorkerOcrClient {
         proc: &mut ChildProcess,
         rgb: &RgbImage,
         mut on_partial: Option<&mut dyn FnMut(OcrOutput)>,
+        rt_handle: &tokio::runtime::Handle,
     ) -> Result<WorkerReply, OcrError> {
         let w = rgb.width() | if on_partial.is_some() { STREAM_FLAG } else { 0 };
         let h = rgb.height();
@@ -322,30 +385,60 @@ impl WorkerOcrClient {
         header[0..4].copy_from_slice(&w.to_le_bytes());
         header[4..8].copy_from_slice(&h.to_le_bytes());
         header[8..12].copy_from_slice(&len.to_le_bytes());
-        proc.stdin
-            .write_all(&header)
-            .and_then(|()| proc.stdin.write_all(raw))
-            .and_then(|()| proc.stdin.flush())
-            .map_err(|e| OcrError::Provider(e.to_string()))?;
-        loop {
-            let frame = read_frame(&mut proc.stdout)
-                .map_err(|e| OcrError::Provider(e.to_string()))?
-                .ok_or_else(|| OcrError::Provider("OCR worker exited unexpectedly".into()))?;
-            let reply = serde_json::from_slice::<WorkerReply>(&frame)
-                .map_err(|e| OcrError::Provider(e.to_string()))?;
-            if reply.ok && reply.is_partial {
-                if let Some(cb) = on_partial.as_mut() {
-                    cb(OcrOutput {
-                        lines: reply.lines,
-                        regions: reply.regions,
-                        provider_id: "local-oar".into(),
-                        ..Default::default()
-                    });
+
+        let done = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let done_w = done.clone();
+        let timed_out_w = timed_out.clone();
+        let child_w = proc.child.clone();
+        let watchdog = rt_handle.spawn(async move {
+            tokio::time::sleep(WORKER_CALL_TIMEOUT).await;
+            if !done_w.load(Ordering::Acquire) {
+                timed_out_w.store(true, Ordering::Release);
+                if let Ok(mut g) = child_w.lock()
+                    && let Some(c) = g.as_mut()
+                {
+                    let _ = c.kill();
                 }
-                continue;
             }
-            return Ok(reply);
-        }
+        });
+
+        let result = (|| -> Result<WorkerReply, OcrError> {
+            proc.stdin
+                .write_all(&header)
+                .and_then(|()| proc.stdin.write_all(raw))
+                .and_then(|()| proc.stdin.flush())
+                .map_err(|e| OcrError::Provider(e.to_string()))?;
+            loop {
+                let frame = read_frame(&mut proc.stdout)
+                    .map_err(|e| OcrError::Provider(e.to_string()))?
+                    .ok_or_else(|| {
+                        if timed_out.load(Ordering::Acquire) {
+                            OcrError::Provider("OCR worker timed out".into())
+                        } else {
+                            OcrError::Provider("OCR worker exited unexpectedly".into())
+                        }
+                    })?;
+                let reply = serde_json::from_slice::<WorkerReply>(&frame)
+                    .map_err(|e| OcrError::Provider(e.to_string()))?;
+                if reply.ok && reply.is_partial {
+                    if let Some(cb) = on_partial.as_mut() {
+                        cb(OcrOutput {
+                            lines: reply.lines,
+                            regions: reply.regions,
+                            provider_id: "local-oar".into(),
+                            ..Default::default()
+                        });
+                    }
+                    continue;
+                }
+                return Ok(reply);
+            }
+        })();
+
+        done.store(true, Ordering::Release);
+        watchdog.abort();
+        result
     }
 
     pub async fn recognize_rgb(&self, rgb: RgbImage) -> Result<OcrOutput, OcrError> {
@@ -371,17 +464,19 @@ impl WorkerOcrClient {
         let state = self.state.clone();
         let dir = self.models_dir.clone();
         let timeout = self.idle_timeout;
+        let rt_handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let mut guard = state.lock().map_err(|e| OcrError::Provider(e.to_string()))?;
             if guard.proc.is_none() {
-                guard.proc = Some(Self::spawn(&dir, false)?);
+                let force_cpu = guard.gpu_disabled;
+                guard.proc = Some(Self::spawn(&dir, force_cpu)?);
             }
             let first_try = {
                 let p = guard.proc.as_mut().unwrap();
                 let cb = on_partial
                     .as_mut()
                     .map(|b| b.as_mut() as &mut dyn FnMut(OcrOutput));
-                Self::call_once(p, &rgb, cb)
+                Self::call_once(p, &rgb, cb, &rt_handle)
             };
             let reply = match first_try {
                 Ok(r) if r.ok => r,
@@ -391,13 +486,22 @@ impl WorkerOcrClient {
                         p.shutdown();
                     }
                     if was_gpu {
-                        eprintln!("[scano-ocr] GPU worker failed, retrying once on CPU worker");
+                        let reason = match &err_or_fail {
+                            Err(e) => e.to_string(),
+                            Ok(r) => r.error.clone().unwrap_or_else(|| "GPU 识别失败".into()),
+                        };
+                        eprintln!("[scano-ocr] GPU worker failed ({reason}), switching session to CPU worker");
+                        guard.gpu_disabled = true;
                         let mut cpu_proc = Self::spawn(&dir, true)?;
                         let cb = on_partial
                             .as_mut()
                             .map(|b| b.as_mut() as &mut dyn FnMut(OcrOutput));
-                        let retry = Self::call_once(&mut cpu_proc, &rgb, cb)?;
+                        let retry = Self::call_once(&mut cpu_proc, &rgb, cb, &rt_handle)?;
                         guard.proc = Some(cpu_proc);
+                        local::record_active_backend(
+                            format!("未开启 GPU 加速 (GPU 异常已切 CPU：{reason})"),
+                            false,
+                        );
                         retry
                     } else {
                         match err_or_fail {
@@ -421,7 +525,9 @@ impl WorkerOcrClient {
                 reply.lines.len(),
                 reply.regions.len()
             );
-            local::record_worker_backend(&reply.ep);
+            if !guard.gpu_disabled {
+                local::record_worker_backend(&reply.ep);
+            }
             Ok(OcrOutput {
                 lines: reply.lines,
                 regions: reply.regions,

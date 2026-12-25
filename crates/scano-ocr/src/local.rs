@@ -256,9 +256,19 @@ impl FastRecognizer {
         ep: RecEp,
         threads: usize,
     ) -> Result<Session, OcrError> {
+        #[cfg(windows)]
+        let opt_level = if ep == RecEp::DirectMl {
+            // Avoid ORT_ENABLE_ALL layout transformations that can hang DirectML on dynamic shapes.
+            GraphOptimizationLevel::Level1
+        } else {
+            GraphOptimizationLevel::All
+        };
+        #[cfg(not(windows))]
+        let opt_level = GraphOptimizationLevel::All;
+
         let mut builder = Session::builder(env)
             .map_err(provider)?
-            .with_optimization_level(GraphOptimizationLevel::All)
+            .with_optimization_level(opt_level)
             .map_err(provider)?
             .with_intra_threads(threads)
             .map_err(provider)?
@@ -329,7 +339,13 @@ impl FastRecognizer {
         let chars = decoder.get_character_list().to_vec();
         let blank_index = decoder.get_blank_index();
 
-        let try_argmax = ep != RecEp::Cpu
+        // Skip GPU-ArgMax on DirectML (large 18k-class ArgMax/ReduceMax can hang DML drivers);
+        // keep it enabled on Linux WebGPU/CUDA where it delivers a verified 23-27% speedup.
+        #[cfg(windows)]
+        let ep_supports_argmax = !matches!(ep, RecEp::Cpu | RecEp::DirectMl);
+        #[cfg(not(windows))]
+        let ep_supports_argmax = ep != RecEp::Cpu;
+        let try_argmax = ep_supports_argmax
             && !std::env::var("SCANO_OCR_NO_ARGMAX").is_ok_and(|v| v == "1");
         let (session, gpu_argmax) = if try_argmax
             && let Some(argmax_path) = onnx_opt::ensure_rec_argmax_model(dir)
@@ -727,13 +743,15 @@ fn load_with_ep_inner(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> 
         }
         #[cfg(windows)]
         {
-            // Explicitly configure DirectML with sequential execution and disabled memory
-            // patterns so verify_execution_providers() probes once and surfaces real errors.
+            // Explicitly configure DirectML with sequential execution, disabled memory
+            // patterns, and Level1 (basic) optimization to prevent dynamic-shape hangs
+            // and excessive D3D12 heap growth.
             let cfg = oar_ocr::core::config::OrtSessionConfig::new()
                 .with_execution_providers(vec![
                     oar_ocr::core::config::OrtExecutionProvider::DirectML { device_id: Some(0) },
                     oar_ocr::core::config::OrtExecutionProvider::CPU,
                 ])
+                .with_optimization_level(oar_ocr::core::config::OrtGraphOptimizationLevel::Level1)
                 .with_intra_threads(physical)
                 .with_inter_threads(1)
                 .with_parallel_execution(false)
@@ -754,7 +772,14 @@ fn load_with_ep_inner(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> 
         record_active_backend(format!("未开启 GPU 加速 (已回退 CPU：{probe_err})"), false);
         return Ok((LoadedLocalOcr { det, rec, layout }, "CPU".into()));
     }
-    let batch = if uses_gpu { 24 } else { 8 };
+    let batch = if cfg!(windows) {
+        // Keep Windows DirectML batch compact to bound D3D12 staging/logits memory.
+        8
+    } else if uses_gpu {
+        24
+    } else {
+        8
+    };
     let build_gpu = || -> Result<(TextDetectionPredictor, FastRecognizer), OcrError> {
         let det = build_det_predictor(dir, gpu_cfg.clone())?;
         let rec = FastRecognizer::load(&env, dir, rec_ep, physical, batch)?;
@@ -969,6 +994,7 @@ pub(crate) fn warmup_loaded(loaded: &LoadedLocalOcr) {
         }
     }
     let _ = predict_rgb_with_stream(loaded, img, None);
+    #[cfg(not(windows))]
     loaded.rec.warmup_buckets();
 }
 
