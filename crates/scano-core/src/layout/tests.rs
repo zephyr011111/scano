@@ -593,3 +593,46 @@ fn multi_paragraph_selection_forward_and_reverse() {
     assert_eq!(hit_test_nearest(&ps, 25., 15.), Some((0, 1)));
     assert_eq!(hit_test_nearest(&ps, 15., 38.), Some((1, 0)));
 }
+
+#[test]
+fn structured_headings_and_bracketed_prefixes() {
+    // Standalone headings (is_heading = true)
+    for h in [
+        "【注意事项】",
+        "【核心优势】快速上手",
+        "[Core Features]",
+        "「重要提示」",
+        "第一章 系统架构",
+        "第3节 安装说明",
+        "一、产品简介",
+        "（一）使用场景",
+        "1.1 核心原理",
+        "Chapter 2 Architecture",
+        "## 配置说明",
+        "KEY FEATURES",
+    ] {
+        assert!(is_explicit_heading_line(h), "expected heading: {h}");
+    }
+
+    // Inline bracketed prefix with body prose (bold_prefix = true, not whole-paragraph heading)
+    for p in [
+        "【核心优势】使用本地识别模型可显著加快截图识别速度，并且无需联网即可使用。",
+        "[Tip] Press Ctrl+Q to trigger screenshot translation immediately.",
+        "「注意」：请先保存配置后再切换引擎。",
+    ] {
+        assert!(!is_explicit_heading_line(p), "body paragraph should not be whole heading: {p}");
+        assert!(has_strong_bold_prefix(p), "expected bold_prefix: {p}");
+        assert!(bracket_prefix_end(p).is_some());
+    }
+
+    // False-positive guards: numeric citations, ordinary sentences, single-number prose lists
+    for non in [
+        "[1] Reference paper title goes here.",
+        "这是一段包含【高亮词】但不在段首的普通正文。",
+        "普通的一句完整陈述句。",
+        "1. 普通正文列表项，不应该被当成章节小标题。",
+    ] {
+        assert!(!is_explicit_heading_line(non), "should not be heading: {non}");
+        assert!(!has_strong_bold_prefix(non), "should not be bold_prefix: {non}");
+    }
+}

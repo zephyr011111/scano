@@ -1582,9 +1582,9 @@ impl SettingsState {
 
         if ocr && !crate::pipeline::prefer_local_ocr(c) {
             let tip = if self.local_ocr.ready {
-                "提示：本地极速识别已就绪，将其设为默认可显著加快截图识别速度并支持离线使用。"
+                "提示：本地识别已就绪（支持离线）。独显或中高端 CPU 设备通常快于云端；核显/低配办公机建议继续使用云端在线识别。"
             } else {
-                "提示：前往「离线能力」下载本地极速识别模型，可显著加快截图识别速度并支持离线使用。"
+                "提示：可在「离线能力」下载本地识别模型。独显或中高端 CPU 设备更快且支持离线；核显/低配电脑建议直接用云端在线识别。"
             };
             list_col = list_col.push(
                 container(text(tip).size(12.5).color(theme::TEXT_SECONDARY))
@@ -1864,9 +1864,12 @@ impl SettingsState {
         };
 
         let mut ocr_meta = column![
-            text("使用本地识别模型可显著加快截图识别速度（通常快于云端识别），且无需联网、支持离线使用。")
+            text("本地识别无需联网、支持离线使用，识别速度取决于本机硬件配置。")
                 .size(13)
                 .color(theme::TEXT_SECONDARY),
+            text("适用建议：配备独立显卡或中高端 CPU 的电脑通常快于云端；低配或核显办公机建议直接使用云端在线识别（如「有道在线识别」），速度更快。")
+                .size(12.5)
+                .color(theme::TEXT_MUTED),
         ]
         .spacing(6);
         if self.local_ocr.ready {

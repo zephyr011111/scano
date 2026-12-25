@@ -7,8 +7,15 @@ static MASK_ALPHA: LazyLock<[u8; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| ((i as f32 / 255.).powf(0.90) * 255.).round() as u8)
 });
 
-/// Finds the byte end of a translated inline heading prefix (e.g. `"即时止痒："` or `"双倍价值包（2x20g）："`).
+/// Finds the byte end of a translated inline heading prefix:
+/// - Leading bracket tags (`【核心优势】`, `[提示]`, `「注意」`, with optional trailing `：`/`:`)
+/// - Colon prefixes (`即时止痒：`, `双倍价值包（2x20g）：`)
 fn translated_bold_prefix_end(text: &str) -> Option<usize> {
+    if let Some(end) = super::bracket_prefix_end(text)
+        && text[end..].trim().chars().count() >= 3
+    {
+        return Some(end);
+    }
     let (idx, ch) = text.char_indices().find(|&(_, c)| c == '：' || c == ':')?;
     let prefix = text[..idx].trim();
     let end = idx + ch.len_utf8();

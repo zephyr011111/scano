@@ -159,11 +159,193 @@ fn starts_continuation(text: &str) -> bool {
     })
 }
 
-/// Structurally parses a leading "Title: body" / "标题：正文" heading prefix without
-/// relying on a brittle monolithic regex. Handles parentheses, hyphens, `&`, and digits
+/// Matches a leading paired bracket tag such as `【标题】`, `[Tip]`, `「注意」`, `『核心』`
+/// (with an optional trailing colon `:` / `：`), returning the byte end offset in `text`.
+/// Rejects numeric citation markers like `[1]` or `[12]` and multi-sentence content.
+pub(crate) fn bracket_prefix_end(text: &str) -> Option<usize> {
+    let trimmed = text.trim_start();
+    let lead_ws = text.len() - trimmed.len();
+    let mut chars = trimmed.char_indices();
+    let (_, open) = chars.next()?;
+    let close = match open {
+        '【' => '】',
+        '[' => ']',
+        '「' => '」',
+        '『' => '』',
+        _ => return None,
+    };
+    let open_len = open.len_utf8();
+    let (close_idx, _) = trimmed[open_len..]
+        .char_indices()
+        .find(|&(_, c)| c == close)?;
+    let inner = trimmed[open_len..open_len + close_idx].trim();
+    let inner_chars = inner.chars().count();
+    if !(1..=22).contains(&inner_chars) {
+        return None;
+    }
+    // Reject citation numbers like `[1]` / `[12]` / `[1,2]` and nested/sentence punctuation.
+    if inner.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | ' ' | '–')) {
+        return None;
+    }
+    if inner.chars().any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n' | '\r') || c == open) {
+        return None;
+    }
+    let mut end = open_len + close_idx + close.len_utf8();
+    if let Some(next_ch) = trimmed[end..].chars().next()
+        && matches!(next_ch, ':' | '：')
+    {
+        end += next_ch.len_utf8();
+    }
+    Some(lead_ws + end)
+}
+
+fn is_cn_numeral(c: char) -> bool {
+    matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千' | '万' | '零' | '〇')
+}
+
+/// Detects standalone structured heading lines following standard Chinese/English
+/// document parsing rules (MinerU / Docling / GB/T 9704):
+/// - Leading bracketed headings (`【注意事项】`, `[Core Features]`, `【核心】简短标题`)
+/// - Chinese chapters/sections (`第一章 简介`, `第3节 安装`, `一、概述`, `（一）背景`)
+/// - Multi-level numeric headings (`1.1 Overview`, `2.3.1 架构设计`)
+/// - English chapter/section/part headings (`Chapter 1 ...`, `Section 2 ...`, `Part 3 ...`)
+/// - Markdown hashes (`# Heading`, `## 小节`) and short ALL-CAPS English headings (`KEY FEATURES`)
+fn is_explicit_heading_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    let char_count = trimmed.chars().count();
+    if !(2..=48).contains(&char_count) {
+        return false;
+    }
+    let ends_punct = trimmed
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？' | ';' | '；'));
+    if ends_punct {
+        return false;
+    }
+
+    // 1. Leading bracketed tag: standalone `【标题】` or short `【标签】简短标题` (no body prose).
+    if let Some(end) = bracket_prefix_end(trimmed) {
+        let rest = trimmed[end..].trim();
+        if rest.is_empty() {
+            return true;
+        }
+        let rest_chars = rest.chars().count();
+        if rest_chars <= 18 && !rest.chars().any(|c| matches!(c, ',' | '，' | ';' | '；')) {
+            return true;
+        }
+        return false;
+    }
+
+    // 2. Markdown heading (`# Title` .. `###### Title`).
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') && !trimmed[hashes..].trim().is_empty() {
+        return true;
+    }
+
+    // 3. Chinese chapter/section (`第[0-9一二三...]+[章节篇回部条讲课]`).
+    if let Some(rest) = trimmed.strip_prefix('第') {
+        let num_bytes: usize = rest
+            .chars()
+            .take_while(|&c| c.is_ascii_digit() || is_cn_numeral(c))
+            .map(char::len_utf8)
+            .sum();
+        if num_bytes > 0
+            && rest[num_bytes..]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '章' | '节' | '篇' | '回' | '部' | '条' | '讲' | '课'))
+        {
+            return true;
+        }
+    }
+
+    // 4. Chinese official outline numbering (`一、...`, `（一）...`, `(一)...`).
+    {
+        let cn_bytes: usize = trimmed
+            .chars()
+            .take_while(|&c| is_cn_numeral(c))
+            .map(char::len_utf8)
+            .sum();
+        if cn_bytes > 0
+            && let Some(after) = trimmed[cn_bytes..].strip_prefix('、')
+            && !after.trim().is_empty()
+            && char_count <= 32
+        {
+            return true;
+        }
+        for (open, close) in [('（', '）'), ('(', ')')] {
+            if let Some(after_open) = trimmed.strip_prefix(open) {
+                let cn_len: usize = after_open
+                    .chars()
+                    .take_while(|&c| is_cn_numeral(c))
+                    .map(char::len_utf8)
+                    .sum();
+                if cn_len > 0
+                    && let Some(after_close) = after_open[cn_len..].strip_prefix(close)
+                    && !after_close.trim().is_empty()
+                    && char_count <= 32
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 5. Multi-level numeric heading (`1.1 ...`, `2.3.1 ...`).
+    {
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        let tok_clean = first_tok.trim_end_matches('.');
+        let parts: Vec<&str> = tok_clean.split('.').collect();
+        if parts.len() >= 2
+            && parts.len() <= 4
+            && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            && trimmed.len() > first_tok.len()
+        {
+            return true;
+        }
+    }
+
+    // 6. English `Chapter N` / `Section N` / `Part N`.
+    {
+        let mut words = trimmed.split_whitespace();
+        if let (Some(w0), Some(w1)) = (words.next(), words.next()) {
+            let w0_low = w0.to_ascii_lowercase();
+            let w1_clean = w1.trim_end_matches(|c: char| matches!(c, ':' | '.' | '-'));
+            if matches!(w0_low.as_str(), "chapter" | "section" | "part")
+                && !w1_clean.is_empty()
+                && w1_clean.chars().all(|c| c.is_ascii_digit() || matches!(c, 'I' | 'V' | 'X' | '.'))
+            {
+                return true;
+            }
+        }
+    }
+
+    // 7. Short ALL-CAPS English heading (`KEY FEATURES`, `SYSTEM REQUIREMENTS`).
+    if !trimmed.chars().any(is_cjk_char) {
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        let alpha_count = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        if (1..=6).contains(&words.len())
+            && alpha_count >= 4
+            && trimmed.chars().all(|c| !c.is_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Structurally parses a leading "Title: body" / "标题：正文" or `【标签】正文` heading prefix
+/// without relying on a brittle monolithic regex. Handles parentheses, hyphens, `&`, and digits
 /// such as "Double Value Pack (2x20g):" or "Non-Greasy & Fast-Absorbing:".
 fn has_heading_prefix(text: &str) -> bool {
     let trimmed = text.trim_start();
+    if let Some(end) = bracket_prefix_end(trimmed)
+        && !trimmed[end..].trim().is_empty()
+    {
+        return true;
+    }
     let Some((colon_idx, colon_ch)) = trimmed.char_indices().find(|&(_, c)| c == ':' || c == '：') else {
         return false;
     };
@@ -613,14 +795,19 @@ fn make_paragraph(id: u32, lines: Vec<OcrLine>, img: &RgbaImage) -> ParagraphBlo
     make_paragraph_with_hint(id, lines, None, img)
 }
 
-/// Balanced check for inline bold heading prefix (e.g. "Instant Itch Relief: Stop...").
+/// Balanced check for inline bold heading prefix (e.g. "Instant Itch Relief: Stop..."
+/// or "【核心优势】使用本地识别模型可显著加快速度").
 /// Allows both single-line and multi-line label/heading paragraphs while rejecting URLs,
-/// timestamps, and mid-sentence colons in lowercase prose.
+/// timestamps, citation brackets `[1]`, and mid-sentence colons in lowercase prose.
 fn has_strong_bold_prefix(text: &str) -> bool {
-    if !has_heading_prefix(text) {
+    let trimmed = text.trim_start();
+    if let Some(end) = bracket_prefix_end(trimmed) {
+        let body = trimmed[end..].trim();
+        return body.chars().count() >= 3;
+    }
+    if !has_heading_prefix(trimmed) {
         return false;
     }
-    let trimmed = text.trim_start();
     let Some((colon_idx, colon_ch)) = trimmed.char_indices().find(|&(_, c)| c == ':' || c == '：') else {
         return false;
     };
@@ -695,7 +882,8 @@ fn make_paragraph_with_hint(
         .trim_start()
         .trim_start_matches(|c: char| matches!(c, '•' | '·' | '●' | '○' | '▪' | '▸' | '◆' | '■' | '□' | '-' | '*'))
         .trim_start();
-    let bold_prefix = has_strong_bold_prefix(source_clean);
+    let is_heading = lines.len() <= 2 && is_explicit_heading_line(source_clean);
+    let bold_prefix = !is_heading && has_strong_bold_prefix(source_clean);
     let mut block = ParagraphBlock {
         id,
         source_bbox: bbox,
@@ -713,7 +901,7 @@ fn make_paragraph_with_hint(
             orig_font_size,
             source_line_pitch,
             keep_top,
-            is_heading: false,
+            is_heading,
             bold_prefix,
             ..Default::default()
         },
