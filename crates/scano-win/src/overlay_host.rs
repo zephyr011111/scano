@@ -275,6 +275,7 @@ struct HostState {
     scale: f32,
     loading_label: String,
     pin_hotkey: Option<PinHotkey>,
+    to_popup_hotkey: Option<PinHotkey>,
     anchor: Option<(i32, i32)>,
     current: Option<(i32, i32)>,
     prev_rect: Option<PhysicalRect>,
@@ -1012,6 +1013,14 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                 }
+                if let Some(hk) = state.to_popup_hotkey {
+                    if hk.matches(wparam.0 as u16) {
+                        let _ = state
+                            .event_tx
+                            .send(OverlayEvent::Action(OverlayAction::ToPopup));
+                        return LRESULT(0);
+                    }
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1026,6 +1035,7 @@ pub fn launch_overlay(
     scale_factor: f32,
     loading_label: String,
     pin_hotkey: String,
+    to_popup_hotkey: String,
 ) -> Result<(WinOverlayHost, mpsc::Receiver<OverlayEvent>), String> {
     let expected = (bounds.width as usize)
         .checked_mul(bounds.height as usize)
@@ -1050,6 +1060,7 @@ pub fn launch_overlay(
                 scale_factor.max(0.5),
                 loading_label,
                 PinHotkey::parse(&pin_hotkey),
+                PinHotkey::parse(&to_popup_hotkey),
                 event_tx.clone(),
                 cmd_rx,
                 hwnd_slot.clone(),
@@ -1076,6 +1087,7 @@ fn run_host_thread(
     scale: f32,
     loading_label: String,
     pin_hotkey: Option<PinHotkey>,
+    to_popup_hotkey: Option<PinHotkey>,
     event_tx: mpsc::Sender<OverlayEvent>,
     cmd_rx: mpsc::Receiver<OverlayCommand>,
     hwnd_slot: Arc<AtomicUsize>,
@@ -1124,6 +1136,7 @@ fn run_host_thread(
         scale,
         loading_label,
         pin_hotkey,
+        to_popup_hotkey,
         anchor: None,
         current: None,
         prev_rect: None,

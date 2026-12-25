@@ -198,7 +198,7 @@ fn translate_provider_label(kind: &str) -> &str {
         "Baidu" => "百度翻译",
         "Tencent" => "腾讯云翻译",
         "Aliyun" => "阿里云翻译",
-        "BilibiliFree" => "哔哩哔哩翻译 (Index-Translate)",
+        "BilibiliFree" => "哔哩哔哩翻译 (免 Key)",
         "MicrosoftFree" => "微软翻译 (免 Key)",
         "YandexFree" => "Yandex 翻译 (免 Key)",
         other => other,
@@ -218,6 +218,18 @@ impl std::fmt::Display for ProviderOption {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProfilePick {
+    idx: usize,
+    label: String,
+}
+
+impl std::fmt::Display for ProfilePick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 fn profile_display_title(id: &str, kind: &str, ocr: bool) -> (String, Option<String>) {
     let label = if ocr {
         ocr_provider_label(kind)
@@ -234,13 +246,12 @@ fn profile_display_title(id: &str, kind: &str, ocr: bool) -> (String, Option<Str
         let sub = if ocr {
             match kind {
                 "LocalOar" => Some("本地离线 · 识别更快".to_string()),
-                "YoudaoFree" => Some("免 Key · 联网".to_string()),
                 _ => None,
             }
+        } else if kind == "YoudaoFree" {
+            Some("仅截图".to_string())
         } else {
-            label
-                .contains("免 Key")
-                .then(|| "免 Key 内置".to_string())
+            None
         };
         (clean_label.to_string(), sub)
     } else {
@@ -379,7 +390,7 @@ fn format_recorded_hotkey(
     if mods.logo() {
         parts.push("Win");
     }
-    if parts.is_empty() && !allow_bare && idx != 3 {
+    if parts.is_empty() && !allow_bare && idx < 3 {
         return None;
     }
     parts.push(name);
@@ -775,6 +786,7 @@ impl SettingsState {
                     1 => c.hotkeys.capture_ocr.clear(),
                     2 => c.hotkeys.text_popup.clear(),
                     3 => c.hotkeys.pin_overlay.clear(),
+                    4 => c.hotkeys.to_popup_overlay.clear(),
                     _ => return Err("未知快捷键".into()),
                 }
                 self.hotkeys_changed = true;
@@ -785,7 +797,9 @@ impl SettingsState {
                 if cfg!(windows) {
                     c.hotkeys = HotkeyConfig::default();
                 } else {
-                    c.hotkeys.pin_overlay = HotkeyConfig::default().pin_overlay;
+                    let def = HotkeyConfig::default();
+                    c.hotkeys.pin_overlay = def.pin_overlay;
+                    c.hotkeys.to_popup_overlay = def.to_popup_overlay;
                 }
                 self.hotkeys_changed = true;
                 save = true;
@@ -1071,8 +1085,8 @@ impl SettingsState {
         }
         let Some(formatted) = format_recorded_hotkey(code, mods, idx) else {
             if !is_modifier_code(code) {
-                self.status = if idx == 3 {
-                    "不支持该按键，请尝试 T、P、Enter 或组合键"
+                self.status = if idx >= 3 {
+                    "不支持该按键，请尝试 T、P、E、Enter 或组合键"
                 } else {
                     "请搭配 Ctrl / Alt / Shift / Win 组合键，或直接使用 F1–F12"
                 }.into();
@@ -1097,6 +1111,10 @@ impl SettingsState {
             3 => {
                 c.hotkeys.pin_overlay = formatted.clone();
                 "翻译完贴图"
+            }
+            4 => {
+                c.hotkeys.to_popup_overlay = formatted.clone();
+                "转到主窗口"
             }
             _ => return,
         };
@@ -1231,7 +1249,7 @@ impl SettingsState {
             });
         let main_pane = column![titlebar, main_body].width(Fill).height(Fill);
 
-        theme::wrap_window_frame(row![sidebar, main_pane].width(Fill).height(Fill))
+        row![sidebar, main_pane].width(Fill).height(Fill).into()
     }
 
     fn view_general_page<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
@@ -1518,78 +1536,105 @@ impl SettingsState {
     }
 
     fn view_hotkeys_page<'a>(&'a self, c: &'a AppConfig) -> Element<'a, Event> {
-        let mut hk_rows = column![].width(Fill);
-        let items: Vec<(usize, &str, &str)> = [
-            ("截图翻译", c.hotkeys.capture_translate.as_str()),
-            ("截图识字", c.hotkeys.capture_ocr.as_str()),
-            ("文本翻译窗口", c.hotkeys.text_popup.as_str()),
-            ("翻译后贴图", c.hotkeys.pin_overlay.as_str()),
-        ]
-        .into_iter()
-        .enumerate()
-        .skip(if cfg!(windows) { 0 } else { 3 })
-        .map(|(idx, (lbl, val))| (idx, lbl, val))
-        .collect();
-        let last = items.len().saturating_sub(1);
-
-        for (pos, (idx, label, value)) in items.into_iter().enumerate() {
-            let recording = self.recording_hotkey == Some(idx);
-            let display = if recording {
-                "请按下快捷键…（Esc 取消）"
-            } else if value.is_empty() {
-                "未设置（点击录制）"
-            } else {
-                value
-            };
-            let rec_btn = button(
-                text(display).size(12.5).color(if recording {
-                    iced::Color::WHITE
+        let build_hk_card = |entries: &[(usize, &'a str, &'a str)]| -> Element<'a, Event> {
+            let mut rows = column![].width(Fill);
+            let last = entries.len().saturating_sub(1);
+            for (pos, &(idx, label, value)) in entries.iter().enumerate() {
+                let recording = self.recording_hotkey == Some(idx);
+                let display = if recording {
+                    "请按下快捷键…（Esc 取消）"
                 } else if value.is_empty() {
-                    theme::TEXT_MUTED
+                    "未设置（点击录制）"
                 } else {
-                    theme::TEXT_PRIMARY
-                }),
-            )
-            .width(210)
-            .padding(Padding::from([7, 12]))
-            .style(if recording {
-                theme::btn_primary
-            } else {
-                theme::btn_secondary
-            })
-            .on_press(StartRecordHotkey(idx));
+                    value
+                };
+                let rec_btn = button(
+                    text(display).size(12.5).color(if recording {
+                        iced::Color::WHITE
+                    } else if value.is_empty() {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }),
+                )
+                .width(210)
+                .padding(Padding::from([7, 12]))
+                .style(if recording {
+                    theme::btn_primary
+                } else {
+                    theme::btn_secondary
+                })
+                .on_press(StartRecordHotkey(idx));
 
-            let mut trailing = row![rec_btn].spacing(6).align_y(Center);
-            if !value.is_empty() {
-                trailing = trailing.push(
-                    button(text("清除").size(12))
-                        .padding(Padding::from([6, 10]))
-                        .style(theme::btn_ghost)
-                        .on_press(ClearHotkey(idx)),
-                );
+                let mut trailing = row![rec_btn].spacing(6).align_y(Center);
+                if !value.is_empty() {
+                    trailing = trailing.push(
+                        button(text("清除").size(12))
+                            .padding(Padding::from([6, 10]))
+                            .style(theme::btn_ghost)
+                            .on_press(ClearHotkey(idx)),
+                    );
+                }
+                rows = rows.push(theme::pref_row(label, None, trailing));
+                if pos < last {
+                    rows = rows.push(theme::card_divider());
+                }
             }
-            hk_rows = hk_rows.push(theme::pref_row(label, None, trailing));
-            if pos < last {
-                hk_rows = hk_rows.push(theme::card_divider());
-            }
-        }
+            theme::group_card(rows)
+        };
 
-        let hk_section = column![
-            row![
-                theme::small_title("快捷键绑定"),
-                Space::new().width(Fill),
-                button(text("恢复默认").size(12))
-                    .padding(Padding::from([4, 10]))
-                    .style(theme::btn_ghost)
-                    .on_press(ResetHotkeys),
+        let reset_btn = button(text("恢复默认").size(12))
+            .padding(Padding::from([4, 10]))
+            .style(theme::btn_ghost)
+            .on_press(ResetHotkeys);
+
+        let overlay_entries = [
+            (3usize, "翻译后贴图", c.hotkeys.pin_overlay.as_str()),
+            (4usize, "转到主窗口", c.hotkeys.to_popup_overlay.as_str()),
+        ];
+
+        #[cfg(windows)]
+        let col = {
+            let global_entries = [
+                (0usize, "截图翻译", c.hotkeys.capture_translate.as_str()),
+                (1usize, "截图识字", c.hotkeys.capture_ocr.as_str()),
+                (2usize, "文本翻译窗口", c.hotkeys.text_popup.as_str()),
+            ];
+            let global_section = column![
+                row![
+                    theme::small_title("全局快捷键"),
+                    Space::new().width(Fill),
+                    reset_btn,
+                ]
+                .align_y(Center),
+                build_hk_card(&global_entries),
             ]
-            .align_y(Center),
-            theme::group_card(hk_rows),
-        ]
-        .spacing(8)
-        .width(Fill);
+            .spacing(8)
+            .width(Fill);
+            let overlay_section = column![
+                theme::small_title("截图界面快捷键（仅在截图翻译结果悬浮层生效）"),
+                build_hk_card(&overlay_entries),
+            ]
+            .spacing(8)
+            .width(Fill);
+            column![global_section, overlay_section].spacing(18).width(Fill)
+        };
 
-        let mut col = column![hk_section].spacing(18).width(Fill);
+        #[cfg(not(windows))]
+        let mut col = {
+            let overlay_section = column![
+                row![
+                    theme::small_title("截图界面快捷键（仅在截图翻译结果悬浮层生效）"),
+                    Space::new().width(Fill),
+                    reset_btn,
+                ]
+                .align_y(Center),
+                build_hk_card(&overlay_entries),
+            ]
+            .spacing(8)
+            .width(Fill);
+            column![overlay_section].spacing(18).width(Fill)
+        };
         #[cfg(not(windows))]
         {
             let mut cmd_rows = column![].width(Fill);
@@ -1686,76 +1731,143 @@ impl SettingsState {
     }
 
     fn view_providers_page<'a>(&'a self, c: &'a AppConfig, ocr: bool) -> Element<'a, Event> {
+        let mut col = column![].spacing(18).width(Fill);
+
+        if ocr {
+            let ocr_opts: Vec<ProfilePick> = c
+                .ocr_profiles
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| ProfilePick {
+                    idx,
+                    label: profile_display_title(&p.id, &format!("{:?}", p.provider), true).0,
+                })
+                .collect();
+            let selected_ocr = c
+                .ocr_profiles
+                .iter()
+                .position(|p| p.id == c.default_ocr_id)
+                .and_then(|pos| ocr_opts.get(pos).cloned())
+                .or_else(|| ocr_opts.first().cloned());
+            if !ocr_opts.is_empty() {
+                col = col.push(group_section(
+                    "默认识别引擎",
+                    theme::pref_row(
+                        "默认引擎",
+                        None,
+                        pick_list(ocr_opts, selected_ocr, |opt| Action(opt.idx, Op::Default))
+                            .style(theme::pick_list)
+                            .menu_style(theme::menu)
+                            .text_size(13)
+                            .padding(Padding::from([6, 12]))
+                            .width(200),
+                    ),
+                ));
+            }
+        } else {
+            let shot_opts: Vec<ProfilePick> = c
+                .translate_profiles
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| ProfilePick {
+                    idx,
+                    label: profile_display_title(&p.id, &format!("{:?}", p.provider), false).0,
+                })
+                .collect();
+            let selected_shot = c
+                .translate_profiles
+                .iter()
+                .position(|p| p.id == c.screenshot_default_id)
+                .and_then(|pos| shot_opts.get(pos).cloned())
+                .or_else(|| shot_opts.first().cloned());
+
+            let popup_opts: Vec<ProfilePick> = c
+                .translate_profiles
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.provider != T::YoudaoFree)
+                .map(|(idx, p)| ProfilePick {
+                    idx,
+                    label: profile_display_title(&p.id, &format!("{:?}", p.provider), false).0,
+                })
+                .collect();
+            let popup_default_id = c.popup_enabled_ids.first().map(String::as_str);
+            let selected_popup = popup_opts
+                .iter()
+                .find(|opt| Some(c.translate_profiles[opt.idx].id.as_str()) == popup_default_id)
+                .cloned()
+                .or_else(|| popup_opts.first().cloned());
+
+            if !shot_opts.is_empty() || !popup_opts.is_empty() {
+                let mut defaults_col = column![].width(Fill);
+                if !shot_opts.is_empty() {
+                    defaults_col = defaults_col.push(theme::pref_row(
+                        "截图翻译",
+                        None,
+                        pick_list(shot_opts, selected_shot, |opt| Action(opt.idx, Op::Default))
+                            .style(theme::pick_list)
+                            .menu_style(theme::menu)
+                            .text_size(13)
+                            .padding(Padding::from([6, 12]))
+                            .width(200),
+                    ));
+                }
+                if !popup_opts.is_empty() {
+                    defaults_col = defaults_col
+                        .push(theme::card_divider())
+                        .push(theme::pref_row(
+                            "主窗口翻译",
+                            None,
+                            pick_list(popup_opts, selected_popup, |opt| Action(opt.idx, Op::Popup))
+                                .style(theme::pick_list)
+                                .menu_style(theme::menu)
+                                .text_size(13)
+                                .padding(Padding::from([6, 12]))
+                                .width(200),
+                        ));
+                }
+                col = col.push(group_section("默认翻译源", defaults_col));
+            }
+        }
+
         let items: Vec<_> = if ocr {
             c.ocr_profiles
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (i, &p.id, format!("{:?}", p.provider), p.id == c.default_ocr_id))
+                .map(|(i, p)| (i, &p.id, format!("{:?}", p.provider)))
                 .collect()
         } else {
             c.translate_profiles
                 .iter()
                 .enumerate()
-                .map(|(i, p)| {
-                    (
-                        i,
-                        &p.id,
-                        format!("{:?}", p.provider),
-                        p.id == c.screenshot_default_id,
-                    )
-                })
+                .map(|(i, p)| (i, &p.id, format!("{:?}", p.provider)))
                 .collect()
         };
         let total = items.len();
         let last_idx = total.saturating_sub(1);
 
         let mut list_col = column![].width(Fill);
-        for (pos, (i, name, kind, default)) in items.into_iter().enumerate() {
+        for (pos, (i, name, kind)) in items.into_iter().enumerate() {
             let builtin = !ocr
                 && BUILTIN_FREE_TRANSLATORS
                     .iter()
                     .any(|&(_, k)| k == c.translate_profiles[i].provider);
-            let popup_allowed = !ocr && kind != "YoudaoFree";
-            let is_popup_default = popup_allowed
-                && c.popup_enabled_ids.first().map(String::as_str) == Some(name.as_str());
+            let is_builtin_free = if ocr {
+                matches!(c.ocr_profiles[i].provider, O::YoudaoFree | O::LocalOar)
+            } else {
+                builtin
+            };
             let (title, subtitle) = profile_display_title(name, &kind, ocr);
 
-            let mut title_line = row![text(title).size(14).color(theme::TEXT_PRIMARY)]
-                .spacing(6)
-                .align_y(Center);
-            if default {
-                title_line = title_line.push(badge(
-                    if ocr { "默认".into() } else { "截图默认".into() },
-                    theme::badge_accent,
-                ));
-            }
-            if is_popup_default {
-                title_line = title_line.push(badge("主窗默认".into(), theme::badge_neutral));
-            }
-
-            let mut info = column![title_line].spacing(3).width(Fill);
+            let mut info = column![text(title).size(14).color(theme::TEXT_PRIMARY)]
+                .spacing(2)
+                .width(Fill);
             if let Some(sub) = subtitle {
                 info = info.push(text(sub).size(12).color(theme::TEXT_MUTED));
             }
 
             let mut ops = row![].spacing(4).align_y(Center);
-            if !default {
-                ops = ops.push(
-                    button(text(if ocr { "设为默认" } else { "设截图默认" }).size(12))
-                        .padding(Padding::from([4, 8]))
-                        .style(theme::btn_ghost)
-                        .on_press(Action(i, Op::Default)),
-                );
-            }
-            if popup_allowed && !is_popup_default {
-                ops = ops.push(
-                    button(text("设主窗默认").size(12))
-                        .padding(Padding::from([4, 8]))
-                        .style(theme::btn_ghost)
-                        .on_press(Action(i, Op::Popup)),
-                );
-            }
-            if !ocr {
+            if !ocr && kind != "YoudaoFree" {
                 ops = ops.push(
                     button(text("测速").size(12))
                         .padding(Padding::from([4, 9]))
@@ -1773,19 +1885,21 @@ impl SettingsState {
                     Icon::ChevronDown,
                     "下移",
                     (i < last_idx).then_some(Action(i, Op::Down)),
-                ))
-                .push(
+                ));
+            if !is_builtin_free {
+                ops = ops.push(
                     button(text("编辑").size(12))
                         .padding(Padding::from([4, 9]))
                         .style(theme::btn_secondary)
                         .on_press(Action(i, Op::Edit)),
-                )
-                .push(
-                    button(text(if builtin { "停用" } else { "删除" }).size(12))
-                        .padding(Padding::from([4, 9]))
-                        .style(theme::btn_danger)
-                        .on_press(Action(i, Op::Delete)),
                 );
+            }
+            ops = ops.push(
+                button(text(if builtin { "停用" } else { "删除" }).size(12))
+                    .padding(Padding::from([4, 9]))
+                    .style(theme::btn_danger)
+                    .on_press(Action(i, Op::Delete)),
+            );
 
             list_col = list_col.push(
                 container(
@@ -1803,28 +1917,12 @@ impl SettingsState {
         }
 
         let mut list_section = column![
-            row![
-                theme::small_title(if ocr { "已启用识别引擎" } else { "已启用翻译源" }),
-                Space::new().width(Fill),
-                badge(format!("{total} 项"), theme::badge_neutral),
-            ]
-            .align_y(Center),
-            theme::group_card(list_col),
-            container(
-                text(if ocr {
-                    "优先使用默认引擎，失败后按列表顺序自动回落"
-                } else {
-                    "截图翻译与主窗口默认源可分别指定，失败后按列表顺序自动回落"
-                })
-                .size(12)
-                .color(theme::TEXT_MUTED),
-            )
-            .padding(Padding {
-                top: 0.0,
-                right: 8.0,
-                bottom: 0.0,
-                left: 12.0,
+            theme::small_title(if ocr {
+                "识别引擎顺序（失败自动回落）"
+            } else {
+                "已启用翻译源（失败按序回落）"
             }),
+            theme::group_card(list_col),
         ]
         .spacing(8)
         .width(Fill);
@@ -1843,7 +1941,7 @@ impl SettingsState {
             );
         }
 
-        let mut col = column![list_section].spacing(18).width(Fill);
+        col = col.push(list_section);
         if !ocr {
             let disabled_items: Vec<_> = BUILTIN_FREE_TRANSLATORS
                 .into_iter()
@@ -1858,7 +1956,7 @@ impl SettingsState {
                         .to_owned();
                     disabled_col = disabled_col.push(theme::pref_row(
                         clean,
-                        Some("免 Key 内置".into()),
+                        None,
                         button(text("启用").size(12))
                             .padding(Padding::from([5, 12]))
                             .style(theme::btn_primary_soft)
@@ -2327,13 +2425,15 @@ mod tests {
         );
         assert_eq!(format_recorded_hotkey(Code::F4, Modifiers::empty(), 0).as_deref(), Some("F4"));
         assert_eq!(format_recorded_hotkey(Code::KeyQ, Modifiers::empty(), 0), None);
-        for code in [Code::KeyT, Code::KeyP, Code::Enter] {
+        for code in [Code::KeyT, Code::KeyP, Code::KeyE, Code::Enter] {
             for idx in 0..3 {
                 assert_eq!(format_recorded_hotkey(code, Modifiers::empty(), idx), None);
             }
             assert!(format_recorded_hotkey(code, Modifiers::empty(), 3).is_some());
+            assert!(format_recorded_hotkey(code, Modifiers::empty(), 4).is_some());
         }
         assert_eq!(format_recorded_hotkey(Code::Enter, Modifiers::CTRL, 3).as_deref(), Some("Ctrl+Enter"));
+        assert_eq!(format_recorded_hotkey(Code::KeyE, Modifiers::CTRL, 4).as_deref(), Some("Ctrl+E"));
         assert!(is_modifier_code(Code::AltLeft));
     }
 
@@ -2349,10 +2449,17 @@ mod tests {
         s.record_hotkey(Physical::Code(Code::KeyP), Modifiers::empty(), &mut cfg, Ok(path.clone()));
         assert_eq!(AppConfig::load(&path).unwrap().hotkeys.pin_overlay, "P");
         assert!(!s.is_recording_hotkey());
+        let _ = s.update(StartRecordHotkey(4), &mut cfg, Ok(path.clone()));
+        s.record_hotkey(Physical::Code(Code::KeyE), Modifiers::empty(), &mut cfg, Ok(path.clone()));
+        assert_eq!(AppConfig::load(&path).unwrap().hotkeys.to_popup_overlay, "E");
+        assert!(!s.is_recording_hotkey());
         let _ = s.update(ClearHotkey(3), &mut cfg, Ok(path.clone()));
         assert!(cfg.hotkeys.pin_overlay.is_empty());
+        let _ = s.update(ClearHotkey(4), &mut cfg, Ok(path.clone()));
+        assert!(cfg.hotkeys.to_popup_overlay.is_empty());
         let _ = s.update(ResetHotkeys, &mut cfg, Ok(path.clone()));
         assert_eq!(cfg.hotkeys.pin_overlay, "Ctrl+W");
+        assert_eq!(cfg.hotkeys.to_popup_overlay, "Ctrl+E");
         fs::remove_file(path).unwrap();
     }
 
@@ -2395,6 +2502,7 @@ mod tests {
                 cfg: Arc::default(),
                 capturing: false,
                 capturing_since: None,
+                maximized: Default::default(),
                 #[cfg(windows)]
                 _tray: None,
                 #[cfg(windows)]

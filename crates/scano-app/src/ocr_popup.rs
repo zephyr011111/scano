@@ -150,6 +150,6 @@ impl OcrState {
                 left: 12.0,
             });
 
-        theme::wrap_window_frame(stack![column![titlebar, body].width(Fill).height(Fill)])
+        stack![column![titlebar, body].width(Fill).height(Fill)].into()
     }
 }

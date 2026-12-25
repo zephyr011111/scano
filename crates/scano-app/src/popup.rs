@@ -694,15 +694,6 @@ impl PopupState {
         let selected_target = TargetLang::from_code(self.target.as_deref());
         let sources = Self::available_sources(cfg);
         let selected_source = self.resolve_source(cfg);
-        let next_source_tip: Option<String> = if sources.len() > 1 {
-            let cur_idx = selected_source
-                .as_ref()
-                .and_then(|cur| sources.iter().position(|s| s.id == cur.id))
-                .unwrap_or(0);
-            Some(format!("切换到 {}", sources[(cur_idx + 1) % sources.len()].label))
-        } else {
-            None
-        };
         let detected_engine = self
             .primary()
             .and_then(|r| r.detected_source_lang.as_deref())
@@ -851,7 +842,7 @@ impl PopupState {
         let copy_text = primary_text.clone();
         let make_workspace = move |avail: Size| -> Element<'_, Event> {
             let split_w = 9.0_f32;
-            let col_pad = 18.0_f32;
+            let col_pad = 20.0_f32;
             let inner_w = (avail.width - col_pad * 2.0).max(400.0);
             let usable = (inner_w - split_w).max(380.0);
             let ratio = split_ratio.unwrap_or(0.5).clamp(0.25, 0.75);
@@ -907,32 +898,13 @@ impl PopupState {
                 .as_ref()
                 .map(|s| s.label.clone())
                 .unwrap_or_else(|| "选择翻译源".into());
-            let mut right_source = row![compact_trigger(
+            let right_source = row![compact_trigger(
                 selected_src_label,
                 12.5,
                 OpenMenu::Provider,
             )]
             .spacing(2)
             .align_y(Center);
-            if let Some(tip_text) = &next_source_tip {
-                right_source = right_source.push(theme::tip(
-                    button(
-                        container(icon(Icon::Swap, 13.0, theme::GLYPH))
-                            .width(26)
-                            .height(26)
-                            .center_x(26)
-                            .center_y(26),
-                    )
-                    .width(26)
-                    .height(26)
-                    .padding(0)
-                    .style(theme::btn_icon_ghost)
-                    .on_press(NextSource),
-                    tip_text.clone(),
-                    tooltip::Position::Bottom,
-                    6.0,
-                ));
-            }
             let lang_bar = container(
                 row![
                     left_lang,
@@ -990,12 +962,12 @@ impl PopupState {
                 text_editor(&self.editor)
                     .id("popup-input")
                     .size(body_sz)
-                    .line_height(1.48)
+                    .line_height(1.65)
                     .height(Fill)
                     .padding(Padding {
-                        top: 14.0,
-                        right: 4.0,
-                        bottom: 10.0,
+                        top: 16.0,
+                        right: 10.0,
+                        bottom: 14.0,
                         left: 0.0,
                     })
                     .placeholder("写下或粘贴你想翻译的句子…")
@@ -1034,7 +1006,7 @@ impl PopupState {
                 .align_y(Center);
 
             let left_col = container(
-                column![editor_area, left_footer_bar]
+                column![editor_area, h_divider(), left_footer_bar]
                     .width(Fill)
                     .height(Fill),
             )
@@ -1042,7 +1014,7 @@ impl PopupState {
             .height(Fill)
             .padding(Padding {
                 top: 0.0,
-                right: 6.0,
+                right: 14.0,
                 bottom: 4.0,
                 left: 0.0,
             });
@@ -1054,9 +1026,9 @@ impl PopupState {
                 _ => None,
             });
 
-            let mut right_body = column![].spacing(14).padding(Padding {
-                top: 14.0,
-                right: 0.0,
+            let mut right_body = column![].spacing(8).padding(Padding {
+                top: 16.0,
+                right: 16.0,
                 bottom: 16.0,
                 left: 0.0,
             });
@@ -1113,12 +1085,23 @@ impl PopupState {
                             );
                         }
                         Status::Ready(_) => {
-                            right_body = right_body.push(
-                                text(ready_text.clone().unwrap_or_default())
-                                    .size(body_sz)
-                                    .line_height(1.52)
-                                    .color(theme::TRANSLATION_TEXT),
-                            );
+                            let para_gap = (body_sz * 0.72).round().clamp(11.0, 16.0);
+                            let mut paras = column![].spacing(para_gap).width(Fill);
+                            for line in ready_text
+                                .as_deref()
+                                .unwrap_or("")
+                                .lines()
+                                .map(str::trim_end)
+                                .filter(|l| !l.trim().is_empty())
+                            {
+                                paras = paras.push(
+                                    text(line.to_owned())
+                                        .size(body_sz)
+                                        .line_height(1.65)
+                                        .color(theme::TRANSLATION_TEXT),
+                                );
+                            }
+                            right_body = right_body.push(paras);
                         }
                     }
                 }
@@ -1127,9 +1110,9 @@ impl PopupState {
                     if card.is_some() {
                         right_body = right_body.push(
                             container(h_divider()).padding(Padding {
-                                top: 2.0,
+                                top: 6.0,
                                 right: 0.0,
-                                bottom: 2.0,
+                                bottom: 6.0,
                                 left: 0.0,
                             }),
                         );
@@ -1194,6 +1177,7 @@ impl PopupState {
                         .height(Fill)
                         .direction(theme::slim_scrollbar_dir())
                         .style(theme::scrollable),
+                    h_divider(),
                     right_footer_bar,
                 ]
                 .width(Fill)
@@ -1205,7 +1189,7 @@ impl PopupState {
                 top: 0.0,
                 right: 0.0,
                 bottom: 4.0,
-                left: 8.0,
+                left: 14.0,
             });
 
             let panes = container(
@@ -1254,7 +1238,7 @@ impl PopupState {
             layers = layers.push(backdrop).push(positioned);
         }
 
-        theme::wrap_window_frame(layers)
+        layers.into()
     }
 
     fn view_history(&self, title_sz: f32, sub_sz: f32) -> Element<'_, Event> {
@@ -1354,7 +1338,7 @@ impl PopupState {
             left: 20.0,
         });
 
-        theme::wrap_window_frame(column![titlebar, body].width(Fill).height(Fill))
+        column![titlebar, body].width(Fill).height(Fill).into()
     }
 
     fn view_dict<'a>(
@@ -1391,7 +1375,7 @@ impl PopupState {
         ]
         .align_y(Center);
 
-        let mut col = column![dict_bar].spacing(14).width(Fill);
+        let mut col = column![dict_bar].spacing(16).width(Fill);
         match status {
             Status::Loading => {
                 col = col.push(text("正在查阅词典…").size(14).color(theme::TERTIARY));
@@ -1400,18 +1384,23 @@ impl PopupState {
                 col = col.push(text(e.clone()).size(14.0).color(theme::DANGER));
             }
             Status::Ready(d) => {
+                // Block 1: head (word + tags), phonetic chips, optional word forms.
                 let mut head_row = row![
                     text(d.word.clone())
                         .size((body_sz + 3.0).min(26.0))
                         .font(theme::ui_semibold())
                         .color(theme::INK),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Center);
-                if !d.tags.is_empty() {
-                    head_row = head_row.push(text(d.tags.join(" · ")).size(11.5).color(theme::TERTIARY));
+                for tag in &d.tags {
+                    head_row = head_row.push(
+                        container(text(tag.clone()).size(11.5))
+                            .padding(Padding::from([1, 6]))
+                            .style(theme::badge_neutral),
+                    );
                 }
-                col = col.push(head_row.wrap());
+                let mut head = column![head_row.wrap()].spacing(8).width(Fill);
                 let mut phones = row![].spacing(8).align_y(Center);
                 for (label, phone, url) in [
                     ("英", &d.uk_phone, &d.uk_speech_url),
@@ -1443,7 +1432,7 @@ impl PopupState {
                         .on_press(Speak(dkey, d.word.clone(), "en".into(), url.clone())),
                     );
                 }
-                col = col.push(phones.wrap());
+                head = head.push(phones.wrap());
                 if !d.forms.is_empty() {
                     let forms_line = d
                         .forms
@@ -1451,29 +1440,62 @@ impl PopupState {
                         .map(|(k, v)| format!("{k}: {v}"))
                         .collect::<Vec<_>>()
                         .join("  ·  ");
-                    col = col.push(text(forms_line).size(12.0).color(theme::SECONDARY));
-                }
-                for (pos, meaning) in &d.definitions {
-                    let line = if pos.is_empty() {
-                        row![text(meaning.clone()).size(sub_sz).color(theme::TRANSLATION_TEXT)]
-                    } else {
-                        row![
-                            text(pos.clone()).size(12.5).color(theme::SECONDARY),
-                            text(meaning.clone()).size(sub_sz).color(theme::TRANSLATION_TEXT),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::End)
-                    };
-                    col = col.push(line);
-                }
-                for (a, b) in &d.examples {
-                    col = col.push(
-                        column![
-                            text(a.clone()).size(sub_sz).line_height(1.45).color(theme::TRANSLATION_TEXT),
-                            text(b.clone()).size((sub_sz - 1.5).max(13.0)).line_height(1.45).color(theme::SECONDARY),
-                        ]
-                        .spacing(3),
+                    head = head.push(
+                        text(forms_line)
+                            .size(12.0)
+                            .line_height(1.45)
+                            .color(theme::TEXT_MUTED),
                     );
+                }
+                col = col.push(head);
+
+                // Block 2: definitions (top-aligned POS tag + meaning).
+                if !d.definitions.is_empty() {
+                    let mut defs = column![].spacing(6).width(Fill);
+                    for (pos, meaning) in &d.definitions {
+                        let meaning_text = text(meaning.clone())
+                            .size(sub_sz)
+                            .line_height(1.55)
+                            .color(theme::TRANSLATION_TEXT)
+                            .width(Fill);
+                        let line = if pos.is_empty() {
+                            row![meaning_text]
+                        } else {
+                            row![
+                                container(text(pos.clone()).size(11.5))
+                                    .padding(Padding::from([1, 6]))
+                                    .style(theme::badge_accent),
+                                meaning_text,
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Start)
+                        };
+                        defs = defs.push(line);
+                    }
+                    col = col.push(defs);
+                }
+
+                // Block 3: bilingual examples.
+                if !d.examples.is_empty() {
+                    let mut exs = column![text("例句").size(12).color(theme::GROUP_TITLE)]
+                        .spacing(10)
+                        .width(Fill);
+                    for (a, b) in &d.examples {
+                        exs = exs.push(
+                            column![
+                                text(a.clone())
+                                    .size(sub_sz)
+                                    .line_height(1.55)
+                                    .color(theme::TRANSLATION_TEXT),
+                                text(b.clone())
+                                    .size((sub_sz - 1.5).max(13.0))
+                                    .line_height(1.55)
+                                    .color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(3),
+                        );
+                    }
+                    col = col.push(exs);
                 }
             }
         }
@@ -1658,7 +1680,7 @@ mod tests {
         pane.sheet = Some(Sheet::new(Box::new(Document::new(session,vec![None,None]))));
         let mut app = App {
             windows: [(id, WindowKind::Pane(pane))].into(),
-            geometry: Geometry::default(), popup_focused: false, settings_size: None, ocr_size: None, clipboard: None, capturing: false, capturing_since: None,
+            geometry: Geometry::default(), popup_focused: false, settings_size: None, ocr_size: None, clipboard: None, capturing: false, capturing_since: None, maximized: Default::default(),
             cfg: Arc::new(AppConfig { popup_enabled_ids: vec![], ..Default::default() }),
             #[cfg(windows)]
             _tray: None,

@@ -237,44 +237,49 @@ pub fn uses_custom_window_chrome() -> bool {
 
 // ── Container Styles ────────────────────────────────────────────────────────
 /// Frameless rounded Miuix window shell with subtle outline and soft elevation
-/// when using custom window chrome (Win10 / Linux Wayland).
-pub fn window_frame(_: &Theme) -> container::Style {
-    let custom = uses_custom_window_chrome();
-    container::Style {
-        text_color: Some(INK),
-        background: Some(Background::Color(SURFACE)),
-        border: Border {
-            color: if custom {
-                rgba(0, 0, 0, 0.09)
-            } else {
-                Color::TRANSPARENT
+/// when using custom window chrome (Win10 / Linux Wayland) and not maximized.
+pub fn window_frame(maximized: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let custom = uses_custom_window_chrome() && !maximized;
+        container::Style {
+            text_color: Some(INK),
+            background: Some(Background::Color(SURFACE)),
+            border: Border {
+                color: if custom {
+                    rgba(0, 0, 0, 0.09)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if custom { 1.0 } else { 0.0 },
+                radius: if custom { 14.0.into() } else { 0.0.into() },
             },
-            width: if custom { 1.0 } else { 0.0 },
-            radius: if custom { 14.0.into() } else { 0.0.into() },
-        },
-        shadow: if custom {
-            Shadow {
-                color: rgba(15, 23, 42, 0.18),
-                offset: Vector::new(0.0, 3.0),
-                blur_radius: 12.0,
-            }
-        } else {
-            SHADOW_NONE
-        },
-        snap: true,
+            shadow: if custom {
+                Shadow {
+                    color: rgba(15, 23, 42, 0.18),
+                    offset: Vector::new(0.0, 3.0),
+                    blur_radius: 12.0,
+                }
+            } else {
+                SHADOW_NONE
+            },
+            snap: true,
+        }
     }
 }
 
 /// Wraps a frameless window root with the platform-appropriate chrome shell:
-/// - Win11: flush opaque frame (DWM provides native rounded corners, border & shadow).
-/// - Win10 / Linux Wayland: 16px transparent outer gutter + rounded `#F7F7F7` window with soft shadow.
-pub fn wrap_window_frame<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
-    let custom = uses_custom_window_chrome();
+/// - Win11 / maximized: flush opaque frame (no gutter, no radius).
+/// - Win10 / Linux Wayland (normal state): 16px transparent outer gutter + rounded `#F7F7F7` window with soft shadow.
+pub fn wrap_window_frame<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    maximized: bool,
+) -> Element<'a, M> {
+    let custom = uses_custom_window_chrome() && !maximized;
     let inner = container(content)
         .width(Fill)
         .height(Fill)
         .padding(if custom { 1 } else { 0 })
-        .style(window_frame);
+        .style(window_frame(maximized));
 
     if custom {
         container(inner).width(Fill).height(Fill).padding(16).into()

@@ -184,6 +184,7 @@ pub struct HotkeyConfig {
     pub capture_ocr: String,
     pub text_popup: String,
     pub pin_overlay: String,
+    pub to_popup_overlay: String,
 }
 
 impl Default for HotkeyConfig {
@@ -195,6 +196,7 @@ impl Default for HotkeyConfig {
                 capture_ocr: "Alt+Q".into(),
                 text_popup: "Alt+W".into(),
                 pin_overlay: "Ctrl+W".into(),
+                to_popup_overlay: "Ctrl+E".into(),
             }
         }
         #[cfg(not(windows))]
@@ -204,6 +206,7 @@ impl Default for HotkeyConfig {
                 capture_ocr: String::new(),
                 text_popup: String::new(),
                 pin_overlay: "Ctrl+W".into(),
+                to_popup_overlay: "Ctrl+E".into(),
             }
         }
     }

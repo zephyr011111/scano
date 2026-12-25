@@ -187,6 +187,7 @@ enum Msg {
     SplitRelease(window::Id),
     Rescaled(window::Id, f32),
     WindowResized(window::Id, iced::Size),
+    WindowMaximized(window::Id, bool),
     WindowFocus(window::Id, bool),
     Closed(window::Id),
     #[cfg(windows)]
@@ -287,7 +288,11 @@ fn matches_pin_hotkey(spec: &str, key: &keyboard::Key, modifiers: keyboard::Modi
 }
 
 #[cfg(windows)]
-async fn launch_win_overlay(ocr: bool, pin_hotkey: String) -> Result<WinOverlayStartSlot, String> {
+async fn launch_win_overlay(
+    ocr: bool,
+    pin_hotkey: String,
+    to_popup_hotkey: String,
+) -> Result<WinOverlayStartSlot, String> {
     tokio::task::spawn_blocking(move || {
         let frame = scano_win::capture::capture_primary_bgra()?;
         let scale = frame.scale_factor.max(0.5);
@@ -298,6 +303,7 @@ async fn launch_win_overlay(ocr: bool, pin_hotkey: String) -> Result<WinOverlayS
             scale,
             loading,
             pin_hotkey,
+            to_popup_hotkey,
         )?;
         let rgba = scano_win::color::bgra_to_rgba(&frame.bgra);
         let image = RgbaImage::from_raw(frame.bounds.width, frame.bounds.height, rgba)
@@ -539,6 +545,7 @@ struct App {
     cfg: Arc<AppConfig>,
     capturing: bool,
     capturing_since: Option<std::time::Instant>,
+    maximized: std::collections::HashSet<window::Id>,
     #[cfg(windows)]
     _tray: Option<scano_platform::tray::WindowsTrayHandle>,
     #[cfg(windows)]
@@ -696,6 +703,7 @@ fn boot(
             cfg: Arc::new(cfg),
             capturing: false,
             capturing_since: None,
+            maximized: Default::default(),
             #[cfg(windows)]
             _tray,
             #[cfg(windows)]
@@ -712,14 +720,29 @@ fn boot(
         ]))
 }
 
-fn resizable_frame<'a>(id: window::Id, content: Element<'a, Msg>) -> Element<'a, Msg> {
+fn toggle_max(id: window::Id) -> Task<Msg> {
+    window::toggle_maximize(id)
+        .chain(window::is_maximized(id).map(move |m| Msg::WindowMaximized(id, m)))
+}
+
+fn window_shell<'a>(
+    id: window::Id,
+    maximized: bool,
+    content: Element<'a, Msg>,
+) -> Element<'a, Msg> {
     use iced::Length::Fill;
     use iced::mouse::Interaction;
-    use iced::widget::{column, mouse_area, row, space, stack};
+    use iced::widget::{column, container, mouse_area, row, space, stack};
     use iced::window::Direction::*;
 
-    const EDGE: f32 = 6.0;
-    const CORNER: f32 = 10.0;
+    let framed = theme::wrap_window_frame(content, maximized);
+    if maximized {
+        return framed;
+    }
+    // With the 16px transparent shadow gutter the visible border sits at 16px, so the
+    // resize ring is inset by 10px and 10px thick to straddle it without covering titlebar buttons.
+    let gutter = theme::uses_custom_window_chrome();
+    let (edge, corner, inset) = if gutter { (10.0_f32, 18.0_f32, 10.0_f32) } else { (6.0, 12.0, 0.0) };
 
     let handle = |dir: window::Direction, w: iced::Length, h: iced::Length, cursor: Interaction| {
         mouse_area(space().width(w).height(h))
@@ -728,33 +751,35 @@ fn resizable_frame<'a>(id: window::Id, content: Element<'a, Msg>) -> Element<'a,
     };
 
     let top = row![
-        handle(NorthWest, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyDown),
-        handle(North, Fill, EDGE.into(), Interaction::ResizingVertically),
-        handle(NorthEast, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyUp),
+        handle(NorthWest, corner.into(), edge.into(), Interaction::ResizingDiagonallyDown),
+        handle(North, Fill, edge.into(), Interaction::ResizingVertically),
+        handle(NorthEast, corner.into(), edge.into(), Interaction::ResizingDiagonallyUp),
     ]
     .width(Fill)
-    .height(EDGE);
+    .height(edge);
 
     let mid = row![
-        handle(West, EDGE.into(), Fill, Interaction::ResizingHorizontally),
+        handle(West, edge.into(), Fill, Interaction::ResizingHorizontally),
         space().width(Fill).height(Fill),
-        handle(East, EDGE.into(), Fill, Interaction::ResizingHorizontally),
+        handle(East, edge.into(), Fill, Interaction::ResizingHorizontally),
     ]
     .width(Fill)
     .height(Fill);
 
     let bot = row![
-        handle(SouthWest, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyUp),
-        handle(South, Fill, EDGE.into(), Interaction::ResizingVertically),
-        handle(SouthEast, CORNER.into(), EDGE.into(), Interaction::ResizingDiagonallyDown),
+        handle(SouthWest, corner.into(), edge.into(), Interaction::ResizingDiagonallyUp),
+        handle(South, Fill, edge.into(), Interaction::ResizingVertically),
+        handle(SouthEast, corner.into(), edge.into(), Interaction::ResizingDiagonallyDown),
     ]
     .width(Fill)
-    .height(EDGE);
+    .height(edge);
 
-    stack![content, column![top, mid, bot].width(Fill).height(Fill)]
+    let ring = container(column![top, mid, bot].width(Fill).height(Fill))
         .width(Fill)
         .height(Fill)
-        .into()
+        .padding(inset);
+
+    stack![framed, ring].width(Fill).height(Fill).into()
 }
 
 impl App {
@@ -773,19 +798,25 @@ impl App {
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
         let p = match self.windows.get(&id) {
             Some(WindowKind::Settings(s)) => {
-                return resizable_frame(id, s.view(&self.cfg).map(move |e| Msg::Settings(id, e)));
+                return window_shell(
+                    id,
+                    self.maximized.contains(&id),
+                    s.view(&self.cfg).map(move |e| Msg::Settings(id, e)),
+                );
             }
             Some(WindowKind::Popup(state)) => {
-                return resizable_frame(
+                return window_shell(
                     id,
+                    self.maximized.contains(&id),
                     state
                         .view(&self.cfg, self.cfg.general.font_size)
                         .map(move |e| Msg::Popup(id, e)),
                 );
             }
             Some(WindowKind::Ocr(state)) => {
-                return resizable_frame(
+                return window_shell(
                     id,
+                    self.maximized.contains(&id),
                     state
                         .view(self.cfg.general.font_size)
                         .map(move |e| Msg::Ocr(id, e)),
@@ -1059,7 +1090,7 @@ impl App {
                             return self.update(Msg::Do(id, Close)),
                         popup::Event::DragWindow => return window::drag(id),
                         popup::Event::MinimizeWindow => return window::minimize(id, true),
-                        popup::Event::MaximizeWindow => return window::toggle_maximize(id),
+                        popup::Event::MaximizeWindow => return toggle_max(id),
                         popup::Event::ShowWindowMenu => return window::show_system_menu(id),
                         popup::Event::CaptureTranslate =>
                             return self.update(Msg::Command(CaptureTranslate)),
@@ -1114,7 +1145,8 @@ impl App {
                         self.capturing = true;
                         self.capturing_since = Some(std::time::Instant::now());
                         let pin_hk = self.cfg.hotkeys.pin_overlay.clone();
-                        return Task::perform(launch_win_overlay(ocr, pin_hk), move |r| {
+                        let to_popup_hk = self.cfg.hotkeys.to_popup_overlay.clone();
+                        return Task::perform(launch_win_overlay(ocr, pin_hk, to_popup_hk), move |r| {
                             Msg::WinOverlayStarted(ocr, r)
                         });
                     }
@@ -1163,7 +1195,7 @@ impl App {
                 match event {
                     settings::Event::DragWindow => return window::drag(id),
                     settings::Event::MinimizeWindow => return window::minimize(id, true),
-                    settings::Event::MaximizeWindow => return window::toggle_maximize(id),
+                    settings::Event::MaximizeWindow => return toggle_max(id),
                     settings::Event::ShowWindowMenu => return window::show_system_menu(id),
                     settings::Event::CloseWindow => return self.close_window(id),
                     _ => {}
@@ -1227,14 +1259,22 @@ impl App {
                     return Task::none();
                 }
                 use keyboard::{Key, key::Named};
-                let is_pane = matches!(self.windows.get(&id), Some(WindowKind::Pane(_)));
+                let is_overlay_pane = matches!(
+                    self.windows.get(&id),
+                    Some(WindowKind::Pane(p)) if p.screen.is_some()
+                );
                 let a = match key.as_ref() {
                     Key::Named(Named::Escape) => Close,
                     Key::Named(Named::Space) => Compare,
-                    _ if is_pane
+                    _ if is_overlay_pane
                         && matches_pin_hotkey(&self.cfg.hotkeys.pin_overlay, &key, modifiers) =>
                     {
                         Pin
+                    }
+                    _ if is_overlay_pane
+                        && matches_pin_hotkey(&self.cfg.hotkeys.to_popup_overlay, &key, modifiers) =>
+                    {
+                        ToPopup
                     }
                     Key::Character("c" | "C") if modifiers.control() => CopySelection,
                     _ => return Task::none(),
@@ -1321,13 +1361,26 @@ impl App {
                 }
             }
             Msg::WindowResized(id, size) => {
-                if size.width >= 300.0 && size.height >= 240.0 {
+                if !self.maximized.contains(&id) && size.width >= 300.0 && size.height >= 240.0 {
                     match self.windows.get(&id) {
                         Some(WindowKind::Popup(_)) => self.geometry.size = Some(size),
                         Some(WindowKind::Settings(_)) => self.settings_size = Some(size),
                         Some(WindowKind::Ocr(_)) => self.ocr_size = Some(size),
                         _ => {}
                     }
+                }
+                if matches!(
+                    self.windows.get(&id),
+                    Some(WindowKind::Popup(_) | WindowKind::Settings(_) | WindowKind::Ocr(_))
+                ) {
+                    return window::is_maximized(id).map(move |m| Msg::WindowMaximized(id, m));
+                }
+            }
+            Msg::WindowMaximized(id, is_max) => {
+                if is_max {
+                    self.maximized.insert(id);
+                } else {
+                    self.maximized.remove(&id);
                 }
             }
             Msg::WindowFocus(id, focused) => match self.windows.get_mut(&id) {
@@ -1346,6 +1399,7 @@ impl App {
                 _ => {}
             },
             Msg::Closed(id) => {
+                self.maximized.remove(&id);
                 let removed = self.windows.remove(&id);
                 return self.on_window_removed(removed);
             }
@@ -1632,7 +1686,7 @@ impl App {
                     }
                     ocr_popup::Event::DragWindow => return window::drag(id),
                     ocr_popup::Event::MinimizeWindow => return window::minimize(id, true),
-                    ocr_popup::Event::MaximizeWindow => return window::toggle_maximize(id),
+                    ocr_popup::Event::MaximizeWindow => return toggle_max(id),
                     ocr_popup::Event::ShowWindowMenu => return window::show_system_menu(id),
                     ocr_popup::Event::Close => return self.close_window(id),
                 }
@@ -1825,6 +1879,8 @@ mod tests {
     fn pin_hotkey_matching() {
         use keyboard::{Key, Modifiers, key::Named};
         assert!(matches_pin_hotkey("Ctrl+W", &Key::Character("w".into()), Modifiers::CTRL));
+        assert!(matches_pin_hotkey("Ctrl+E", &Key::Character("e".into()), Modifiers::CTRL));
+        assert!(!matches_pin_hotkey("Ctrl+E", &Key::Character("w".into()), Modifiers::CTRL));
         assert!(matches_pin_hotkey("Ctrl+W", &Key::Character("W".into()), Modifiers::CTRL));
         assert!(!matches_pin_hotkey("Ctrl+W", &Key::Character("w".into()), Modifiers::empty()));
         assert!(matches_pin_hotkey("P", &Key::Character("p".into()), Modifiers::empty()));
