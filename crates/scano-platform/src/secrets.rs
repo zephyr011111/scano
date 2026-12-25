@@ -19,4 +19,12 @@ impl SecretStore for SystemSecretStore {
             .and_then(|entry| entry.set_password(value))
             .map_err(io::Error::other)
     }
+
+    fn delete(&mut self, key: &str) -> io::Result<()> {
+        let entry = keyring::Entry::new("scano", key).map_err(io::Error::other)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
 }

@@ -65,13 +65,13 @@ pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
-/// Produce a dimmed copy of a top-down 32-bit BGRA buffer (133/256 brightness, opaque).
+/// Produce a dimmed copy of a top-down 32-bit BGRA buffer (120/256 brightness, opaque).
 pub fn dim_bgra(bgra: &[u8]) -> Vec<u8> {
     let mut dim = vec![0u8; bgra.len()];
     for (src, dst) in bgra.chunks_exact(4).zip(dim.chunks_exact_mut(4)) {
-        dst[0] = ((src[0] as u16 * 133) >> 8) as u8;
-        dst[1] = ((src[1] as u16 * 133) >> 8) as u8;
-        dst[2] = ((src[2] as u16 * 133) >> 8) as u8;
+        dst[0] = ((src[0] as u16 * 120) >> 8) as u8;
+        dst[1] = ((src[1] as u16 * 120) >> 8) as u8;
+        dst[2] = ((src[2] as u16 * 120) >> 8) as u8;
         dst[3] = 255;
     }
     dim

@@ -146,6 +146,7 @@ pub struct GeneralConfig {
     pub history_limit: usize,
     pub language_direction: String,
     pub font_size: u8,
+    pub ui_scale: u8,
     pub pin_shadow_color: String,
     pub pin_corner_radius: u8,
     pub pin_save_dir: String,
@@ -164,6 +165,7 @@ impl Default for GeneralConfig {
             history_limit: 200,
             language_direction: "auto-zh-en".into(),
             font_size: 18,
+            ui_scale: 100,
             pin_shadow_color: "#1D4ED8".into(),
             pin_corner_radius: 8,
             pin_save_dir: String::new(),
@@ -218,8 +220,12 @@ pub struct AppConfig {
     pub general: GeneralConfig,
     pub hotkeys: HotkeyConfig,
     pub ocr_profiles: Vec<OcrProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_ocr_profiles: Vec<OcrProfile>,
     pub default_ocr_id: String,
     pub translate_profiles: Vec<TranslateProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_translate_profiles: Vec<TranslateProfile>,
     pub screenshot_default_id: String,
     pub popup_enabled_ids: Vec<String>,
 }
@@ -230,6 +236,7 @@ impl Default for AppConfig {
             general: GeneralConfig::default(),
             hotkeys: HotkeyConfig::default(),
             ocr_profiles: vec![Profile::new("youdao", OcrProviderKind::YoudaoFree)],
+            disabled_ocr_profiles: Vec::new(),
             default_ocr_id: "youdao".into(),
             translate_profiles: vec![
                 Profile::new("youdao", TranslateProviderKind::YoudaoFree),
@@ -237,6 +244,7 @@ impl Default for AppConfig {
                 Profile::new("bing", TranslateProviderKind::BingFree),
                 Profile::new("youdao_web", TranslateProviderKind::YoudaoWebFree),
             ],
+            disabled_translate_profiles: Vec::new(),
             screenshot_default_id: "youdao".into(),
             popup_enabled_ids: vec!["volcengine".into(), "bing".into()],
         }
@@ -247,6 +255,9 @@ impl Default for AppConfig {
 pub trait SecretStore {
     fn get(&self, key: &str) -> io::Result<Option<String>>;
     fn set(&mut self, key: &str, value: &str) -> io::Result<()>;
+    fn delete(&mut self, _key: &str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -283,8 +294,16 @@ impl AppConfig {
     }
 
     fn keys(&self) -> impl Iterator<Item = String> + '_ {
-        self.ocr_profiles.iter().map(|p| format!("ocr/{}", p.id))
-            .chain(self.translate_profiles.iter().map(|p| format!("translate/{}", p.id)))
+        self.ocr_profiles
+            .iter()
+            .chain(self.disabled_ocr_profiles.iter())
+            .map(|p| format!("ocr/{}", p.id))
+            .chain(
+                self.translate_profiles
+                    .iter()
+                    .chain(self.disabled_translate_profiles.iter())
+                    .map(|p| format!("translate/{}", p.id)),
+            )
     }
 
     /// Unredacted backups contain plaintext credentials.
@@ -316,6 +335,10 @@ mod tests {
         fn get(&self, key: &str) -> io::Result<Option<String>> { Ok(self.get(key).cloned()) }
         fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
             self.insert(key.into(), value.into());
+            Ok(())
+        }
+        fn delete(&mut self, key: &str) -> io::Result<()> {
+            self.remove(key);
             Ok(())
         }
     }

@@ -28,21 +28,16 @@ use scano_core::{
 };
 use std::{sync::Arc, time::{Duration, Instant}};
 
-const FLOAT_ERROR_TEXT: Color = Color {
-    r: 0xFC as f32 / 255.0,
-    g: 0xA5 as f32 / 255.0,
-    b: 0xA5 as f32 / 255.0,
-    a: 1.0,
-};
+const FLOAT_ERROR_TEXT: Color = theme::DANGER;
 
-fn toolbar_sep<'a>() -> Element<'a, Msg> {
-    container(rule::vertical(1).style(|_| rule::Style {
-        color: theme::FLOAT_BORDER,
+fn toolbar_sep_alpha<'a>(alpha: f32) -> Element<'a, Msg> {
+    container(rule::vertical(1).style(move |_| rule::Style {
+        color: theme::scale_alpha(theme::FLOAT_DIVIDER, alpha),
         radius: 0.0.into(),
         fill_mode: rule::FillMode::Full,
         snap: true,
     }))
-    .height(16)
+    .height(14)
     .into()
 }
 
@@ -54,9 +49,9 @@ fn dim_handle(i: &RgbaImage) -> Handle {
     let raw = i.as_raw();
     let mut buf = vec![0u8; raw.len()];
     for (dst, src) in buf.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
-        dst[0] = ((src[0] as u16 * 133) >> 8) as u8;
-        dst[1] = ((src[1] as u16 * 133) >> 8) as u8;
-        dst[2] = ((src[2] as u16 * 133) >> 8) as u8;
+        dst[0] = ((src[0] as u16 * 120) >> 8) as u8;
+        dst[1] = ((src[1] as u16 * 120) >> 8) as u8;
+        dst[2] = ((src[2] as u16 * 120) >> 8) as u8;
         dst[3] = 255;
     }
     Handle::from_rgba(i.width(), i.height(), buf)
@@ -258,6 +253,69 @@ pub struct DragState {
     pending_drag: Option<Point>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ToolbarAnim {
+    pub opacity: f32,
+    pub offset_y: f32,
+    pub last_tick: Option<Instant>,
+    pub stage_key: u8,
+}
+
+impl Default for ToolbarAnim {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            offset_y: 0.0,
+            last_tick: None,
+            stage_key: 0,
+        }
+    }
+}
+
+impl ToolbarAnim {
+    pub fn trigger(&mut self, initial: bool, stage_key: u8) {
+        self.stage_key = stage_key;
+        if initial {
+            self.opacity = 0.0;
+            self.offset_y = 14.0;
+        } else {
+            self.opacity = 0.38;
+            self.offset_y = 6.0;
+        }
+        self.last_tick = Some(Instant::now());
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.opacity < 0.995 || self.offset_y.abs() > 0.3
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if !self.is_animating() {
+            self.opacity = 1.0;
+            self.offset_y = 0.0;
+            self.last_tick = None;
+            return false;
+        }
+        let dt = self
+            .last_tick
+            .map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32())
+            .clamp(0.001, 0.05);
+        self.last_tick = Some(now);
+        self.opacity = (self.opacity + 5.5 * dt).min(1.0);
+        self.offset_y *= (-14.0 * dt).exp();
+        if self.opacity >= 0.995 {
+            self.opacity = 1.0;
+        }
+        if self.offset_y.abs() <= 0.3 {
+            self.offset_y = 0.0;
+        }
+        if !self.is_animating() {
+            self.last_tick = None;
+        }
+        true
+    }
+}
+
 pub struct Pane {
     pub id: window::Id,
     pub screen: Option<(Arc<RgbaImage>, Handle)>,
@@ -275,6 +333,7 @@ pub struct Pane {
     pub hovered: bool,
     pub focused: bool,
     pub engine_menu_open: bool,
+    pub toolbar_anim: ToolbarAnim,
 }
 impl Pane {
     pub fn new(id: window::Id, img: Arc<RgbaImage>, ocr: bool, index: usize)
@@ -297,6 +356,7 @@ impl Pane {
             hovered: false,
             focused: true,
             engine_menu_open: false,
+            toolbar_anim: ToolbarAnim::default(),
         }
     }
     pub fn empty_pinned(
@@ -323,7 +383,36 @@ impl Pane {
             hovered: false,
             focused: true,
             engine_menu_open: false,
+            toolbar_anim: ToolbarAnim::default(),
         }
+    }
+    pub fn trigger_toolbar_anim(&mut self, initial: bool) {
+        let stage_key = if self.loading {
+            1
+        } else if self.sheet.is_some() {
+            2
+        } else if self.error.is_some() {
+            3
+        } else {
+            0
+        };
+        if self.screen.is_none() {
+            // Pin bar slides upward gently into place below the image.
+            self.toolbar_anim = ToolbarAnim {
+                opacity: 0.0,
+                offset_y: -10.0,
+                last_tick: Some(Instant::now()),
+                stage_key,
+            };
+        } else {
+            self.toolbar_anim.trigger(initial, stage_key);
+        }
+    }
+    pub fn is_toolbar_animating(&self) -> bool {
+        self.toolbar_anim.is_animating()
+    }
+    pub fn tick_toolbar_anim(&mut self, now: Instant) -> bool {
+        self.toolbar_anim.tick(now)
     }
     pub fn clear_selection(&mut self) {
         self.anchor = None;
@@ -417,22 +506,35 @@ impl Pane {
         responsive(move |size| {
             let engines_menu = engines.clone();
             let r = self.rect(size);
+            let alpha = self.toolbar_anim.opacity.clamp(0.0, 1.0);
+            let offset_y = self.toolbar_anim.offset_y;
             let bar: Element<Msg> = if self.loading {
                 let status = if self.ocr { "识别中…" } else { "识别翻译中…" };
-                container(text(status).size(12).color(theme::FLOAT_TEXT))
-                    .padding(Padding::from([6, 14]))
-                    .style(theme::floating_capsule)
-                    .into()
+                container(
+                    text(status)
+                        .size(12)
+                        .color(theme::scale_alpha(theme::FLOAT_TEXT, alpha)),
+                )
+                .padding(Padding::from([6, 14]))
+                .style(theme::floating_capsule_alpha(alpha))
+                .into()
             } else if let Some(sheet) = &self.sheet {
                 let tb = |kind: Icon, label: &'a str, action: Action, active: bool| {
-                    let fg = if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_TEXT };
+                    let fg = theme::scale_alpha(
+                        if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_TEXT },
+                        alpha,
+                    );
+                    let ic = theme::scale_alpha(
+                        if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_GLYPH },
+                        alpha,
+                    );
                     button(
-                        row![icon(kind, 13.5, fg), text(label).size(12).color(fg)]
+                        row![icon(kind, 13.5, ic), text(label).size(12).color(fg)]
                             .spacing(5)
                             .align_y(Center),
                     )
                     .padding(Padding::from([5, 9]))
-                    .style(theme::btn_icon_capsule(active))
+                    .style(theme::btn_icon_capsule_alpha(active, alpha))
                     .on_press(Msg::Do(self.id, action))
                 };
                 let engine_name = crate::popup::source_short_label(profile);
@@ -446,11 +548,14 @@ impl Pane {
                 } else {
                     Switch
                 };
-                let sw_fg = if self.engine_menu_open {
-                    theme::FLOAT_ACTIVE_TEXT
-                } else {
-                    theme::FLOAT_TEXT
-                };
+                let sw_fg = theme::scale_alpha(
+                    if self.engine_menu_open {
+                        theme::FLOAT_ACTIVE_TEXT
+                    } else {
+                        theme::FLOAT_TEXT
+                    },
+                    alpha,
+                );
                 let switch_btn = theme::tip(
                     button(
                         row![
@@ -461,17 +566,21 @@ impl Pane {
                         .align_y(Center),
                     )
                     .padding(Padding::from([5, 9]))
-                    .style(theme::btn_icon_capsule(self.engine_menu_open))
+                    .style(theme::btn_icon_capsule_alpha(self.engine_menu_open, alpha))
                     .on_press(Msg::Do(self.id, switch_action)),
                     "选择翻译源",
                     tooltip::Position::Top,
                     6.0,
                 );
                 let close_btn = theme::tip(
-                    button(icon(Icon::Close, 13.5, theme::FLOAT_TEXT))
-                        .padding(Padding::from([5, 6]))
-                        .style(theme::btn_icon_capsule(false))
-                        .on_press(Msg::Do(self.id, Close)),
+                    button(icon(
+                        Icon::Close,
+                        13.5,
+                        theme::scale_alpha(theme::FLOAT_GLYPH, alpha),
+                    ))
+                    .padding(Padding::from([5, 7]))
+                    .style(theme::btn_icon_close_capsule_alpha(alpha))
+                    .on_press(Msg::Do(self.id, Close)),
                     "关闭 (Esc / 右键)",
                     tooltip::Position::Top,
                     6.0,
@@ -484,63 +593,72 @@ impl Pane {
                 let content = row![
                     tb(Icon::Eye, compare_label, Compare, sheet.original()),
                     switch_btn,
-                    toolbar_sep(),
+                    toolbar_sep_alpha(alpha),
                     tb(Icon::Copy, "复制译文", CopyText, false),
                     tb(Icon::FileText, "复制原文", CopySource, false),
                     tb(Icon::Save, "保存图片", Save, false),
-                    toolbar_sep(),
+                    toolbar_sep_alpha(alpha),
                     tb(Icon::Pin, "贴图", Pin, false),
                     tb(Icon::ExternalLink, "窗口", ToPopup, false),
-                    toolbar_sep(),
+                    toolbar_sep_alpha(alpha),
                     close_btn,
                 ]
-                .spacing(3)
+                .spacing(4)
                 .align_y(Center);
                 container(content)
-                    .padding(Padding::from([4, 7]))
-                    .style(theme::floating_capsule)
+                    .padding(Padding::from([5, 8]))
+                    .style(theme::floating_capsule_alpha(alpha))
                     .into()
             } else if let Some(e) = &self.error {
                 let content = row![
-                    text(e).size(13).color(FLOAT_ERROR_TEXT),
-                    toolbar_sep(),
-                    button(text("换源重试").size(12.5).color(theme::FLOAT_TEXT))
-                        .padding(Padding::from([4, 9]))
-                        .style(theme::btn_icon_capsule(false))
-                        .on_press(Msg::Do(self.id, Switch)),
-                    button(text("关闭").size(12.5).color(theme::FLOAT_TEXT))
-                        .padding(Padding::from([4, 9]))
-                        .style(theme::btn_icon_capsule(false))
-                        .on_press(Msg::Do(self.id, Close)),
+                    text(e)
+                        .size(13)
+                        .color(theme::scale_alpha(FLOAT_ERROR_TEXT, alpha)),
+                    toolbar_sep_alpha(alpha),
+                    button(
+                        text("换源重试")
+                            .size(12.5)
+                            .color(theme::scale_alpha(theme::FLOAT_TEXT, alpha)),
+                    )
+                    .padding(Padding::from([4, 9]))
+                    .style(theme::btn_icon_capsule_alpha(false, alpha))
+                    .on_press(Msg::Do(self.id, Switch)),
+                    button(
+                        text("关闭")
+                            .size(12.5)
+                            .color(theme::scale_alpha(theme::FLOAT_TEXT, alpha)),
+                    )
+                    .padding(Padding::from([4, 9]))
+                    .style(theme::btn_icon_capsule_alpha(false, alpha))
+                    .on_press(Msg::Do(self.id, Close)),
                 ]
                 .spacing(8)
                 .align_y(Center);
                 container(content)
                     .padding(Padding::from([6, 12]))
-                    .style(theme::floating_bar)
+                    .style(theme::floating_bar_alpha(alpha))
                     .into()
             } else {
                 return self.canvas().into()
             };
 
-            let x = if self.loading {
-                (r.x + (r.width - 130.).max(0.) * 0.5).clamp(8., (size.width - 160.).max(8.))
+            let est_w: f32 = if self.loading {
+                124.0
+            } else if self.sheet.is_some() {
+                596.0
             } else {
-                r.x.clamp(8., (size.width - 600.).max(8.))
+                320.0
             };
-            let y = if self.loading {
-                if r.y + r.height + 48. < size.height {
-                    r.y + r.height + 8.
-                } else if r.y > 48. {
-                    r.y - 42.
-                } else {
-                    (r.y + r.height * 0.5 - 18.).clamp(8., (size.height - 44.).max(8.))
-                }
-            } else if r.y + r.height + 52. < size.height {
-                r.y + r.height + 8.
+            let sel_cx = r.x + r.width * 0.5;
+            let x = (sel_cx - est_w * 0.5).clamp(8., (size.width - est_w - 8.).max(8.));
+            let (base_y, signed_offset) = if r.y + r.height + 52. < size.height {
+                (r.y + r.height + 8., -offset_y)
+            } else if r.y >= 52. {
+                (r.y - 46., offset_y)
             } else {
-                (r.y - 46.).max(8.)
+                ((r.y + r.height - 48.).clamp(8., (size.height - 46.).max(8.)), offset_y)
             };
+            let y = (base_y + signed_offset).clamp(4., (size.height - 42.).max(4.));
             let mut layers = stack![self.canvas(), pin(bar).x(x).y(y)];
             if self.engine_menu_open && self.sheet.is_some() && engines_menu.len() > 1 {
                 let menu_h = (engines_menu.len() as f32 * 30.0 + 12.0).min(240.0);
@@ -600,18 +718,18 @@ impl Widget<Msg, Theme, Renderer> for OverlayCanvas<'_> {
     ) -> mouse::Interaction {
         if self.0.sheet.is_none() && !self.0.loading && cursor.is_over(layout.bounds()) {
             mouse::Interaction::Crosshair
-        } else if self.0.screen.is_none()
-            && let Some(pos) = cursor.position_in(layout.bounds())
-        {
+        } else if let Some(pos) = cursor.position_in(layout.bounds()) {
             let b = layout.bounds();
             let pt = Point::new(
                 pos.x * self.0.size.width / b.width.max(1.0),
                 pos.y * self.0.size.height / b.height.max(1.0),
             );
-            if self.0.hits_text(pt) {
+            if self.0.sheet.is_some() && self.0.hits_text(pt) {
                 mouse::Interaction::Text
-            } else {
+            } else if self.0.screen.is_none() {
                 mouse::Interaction::Grab
+            } else {
+                mouse::Interaction::default()
             }
         } else {
             mouse::Interaction::default()
@@ -865,32 +983,60 @@ impl canvas::Program<Msg> for Pane {
         let r = self.rect_of(region, size);
         if self.screen.is_some() && r.area() > 0. {
             let mut mask = canvas::Frame::new(renderer, size);
-            mask.stroke_rectangle(
+            let border_r = if self.sheet.is_none() {
+                8.0_f32.min(r.width * 0.5).min(r.height * 0.5)
+            } else {
+                2.0_f32.min(r.width * 0.5).min(r.height * 0.5)
+            };
+            let border_path = canvas::Path::rounded_rectangle(
                 r.position(),
                 r.size(),
+                border_r.into(),
+            );
+            mask.stroke(
+                &border_path,
                 canvas::Stroke::default()
                     .with_color(theme::ACCENT)
-                    .with_width(1.5),
+                    .with_width(2.0),
             );
+            if state.anchor.is_some() && self.sheet.is_none() && r.width >= 16.0 && r.height >= 16.0 {
+                let corners = [
+                    Point::new(r.x, r.y),
+                    Point::new(r.x + r.width, r.y),
+                    Point::new(r.x, r.y + r.height),
+                    Point::new(r.x + r.width, r.y + r.height),
+                ];
+                for c in corners {
+                    let dot = canvas::Path::circle(c, 4.0);
+                    mask.fill(&dot, Color::WHITE);
+                    mask.stroke(
+                        &dot,
+                        canvas::Stroke::default()
+                            .with_color(theme::ACCENT)
+                            .with_width(1.8),
+                    );
+                }
+            }
             if state.anchor.is_some()
                 && self.sheet.is_none()
                 && let Some([_, _, rw, rh]) = region
             {
                 let label = format!("{rw} × {rh}");
-                let badge_w = (label.chars().count() as f32 * 7.2 + 16.).max(64.);
-                let badge_h = 22.;
-                let (bx, by) = if r.y >= badge_h + 8. {
+                let badge_w = (label.chars().count() as f32 * 7.6 + 18.).max(72.);
+                let badge_h = 26.;
+                let (bx, by) = if r.y + r.height + badge_h + 10. <= size.height {
+                    (r.x, r.y + r.height + 6.)
+                } else if r.y >= badge_h + 10. {
                     (r.x, r.y - badge_h - 6.)
-                } else if r.y + r.height + badge_h + 8. <= size.height {
-                    ((r.x + r.width - badge_w).max(4.), r.y + r.height + 6.)
                 } else {
-                    (r.x + 8., r.y + 8.)
+                    (r.x + 6., r.y + r.height - badge_h - 6.)
                 };
                 let bx = bx.clamp(4., (size.width - badge_w - 4.).max(4.));
+                let by = by.clamp(4., (size.height - badge_h - 4.).max(4.));
                 let pill = canvas::Path::rounded_rectangle(
                     Point::new(bx, by),
                     Size::new(badge_w, badge_h),
-                    6.0.into(),
+                    8.0.into(),
                 );
                 mask.fill(&pill, theme::FLOAT_BG);
                 mask.stroke(
@@ -957,5 +1103,20 @@ mod tests {
             {
             assert_eq!(crop(Point::ORIGIN,p,size),None)
         }
+    }
+    #[test]
+    fn toolbar_anim_converges_within_350ms() {
+        let mut anim = ToolbarAnim::default();
+        let start = Instant::now();
+        anim.trigger(true, 1);
+        anim.last_tick = Some(start);
+        assert!(anim.is_animating());
+        for step in 1..=22 {
+            anim.tick(start + Duration::from_millis(step * 16));
+        }
+        assert!(!anim.is_animating());
+        assert_eq!(anim.opacity, 1.0);
+        assert_eq!(anim.offset_y, 0.0);
+        assert!(anim.last_tick.is_none());
     }
 }

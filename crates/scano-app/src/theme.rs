@@ -97,12 +97,16 @@ pub const DANGER: Color = rgb(0xE9, 0x46, 0x34);
 pub const DANGER_SOFT: Color = rgb(0xFD, 0xF2, 0xF0);
 pub const DANGER_SOFT_HOVER: Color = rgb(0xFA, 0xDC, 0xD8);
 
-// ── Floating Dark Toolbar (overlay / pin on arbitrary wallpapers) ───────────
-pub const FLOAT_BG: Color = rgba(0x24, 0x24, 0x24, 0.94);
-pub const FLOAT_BORDER: Color = rgba(255, 255, 255, 0.12);
-pub const FLOAT_TEXT: Color = rgb(0xF2, 0xF2, 0xF2);
-pub const FLOAT_ACTIVE_TEXT: Color = Color::WHITE;
-pub const FLOAT_HOVER: Color = rgba(255, 255, 255, 0.10);
+// ── Floating Miuix Light Toolbar (overlay / pin on arbitrary wallpapers) ────
+pub const FLOAT_BG: Color = rgba(255, 255, 255, 0.97);
+pub const FLOAT_BORDER: Color = rgba(15, 23, 42, 0.09);
+pub const FLOAT_DIVIDER: Color = rgb(0xE5, 0xE7, 0xEB);
+pub const FLOAT_TEXT: Color = rgb(0x1F, 0x23, 0x29);
+pub const FLOAT_GLYPH: Color = rgb(0x4E, 0x59, 0x69);
+pub const FLOAT_ACTIVE_TEXT: Color = PRIMARY;
+pub const FLOAT_HOVER: Color = rgb(0xF0, 0xF2, 0xF5);
+pub const TOOLTIP_BG: Color = rgba(30, 32, 38, 0.92);
+pub const TOOLTIP_TEXT: Color = rgb(0xF7, 0xF8, 0xFA);
 
 // ── Shadows ─────────────────────────────────────────────────────────────────
 pub const SHADOW_NONE: Shadow = Shadow {
@@ -115,6 +119,12 @@ pub const SHADOW_CIRCLE: Shadow = Shadow {
     color: rgba(0, 0, 0, 0.08),
     offset: Vector::new(0.0, 1.0),
     blur_radius: 3.0,
+};
+
+pub const SHADOW_FLOAT: Shadow = Shadow {
+    color: rgba(15, 23, 42, 0.14),
+    offset: Vector::new(0.0, 3.0),
+    blur_radius: 10.0,
 };
 
 pub const SHADOW_POPUP: Shadow = Shadow {
@@ -330,42 +340,68 @@ pub fn card_muted(_: &Theme) -> container::Style {
     }
 }
 
-pub fn floating_bar(_: &Theme) -> container::Style {
-    container::Style {
-        text_color: Some(FLOAT_TEXT),
-        background: Some(Background::Color(FLOAT_BG)),
-        border: Border {
-            color: FLOAT_BORDER,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        shadow: SHADOW_NONE,
-        snap: true,
+pub fn scale_alpha(c: Color, alpha: f32) -> Color {
+    let a = alpha.clamp(0.0, 1.0);
+    Color { a: c.a * a, ..c }
+}
+
+pub fn floating_bar_alpha(alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let a = alpha.clamp(0.0, 1.0);
+        container::Style {
+            text_color: Some(scale_alpha(FLOAT_TEXT, a)),
+            background: Some(Background::Color(scale_alpha(FLOAT_BG, a))),
+            border: Border {
+                color: scale_alpha(FLOAT_BORDER, a),
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            shadow: Shadow {
+                color: scale_alpha(SHADOW_FLOAT.color, a),
+                ..SHADOW_FLOAT
+            },
+            snap: true,
+        }
     }
 }
 
-pub fn floating_capsule(_: &Theme) -> container::Style {
-    container::Style {
-        text_color: Some(FLOAT_TEXT),
-        background: Some(Background::Color(FLOAT_BG)),
-        border: Border {
-            color: FLOAT_BORDER,
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        shadow: SHADOW_NONE,
-        snap: true,
+pub fn floating_bar(theme: &Theme) -> container::Style {
+    floating_bar_alpha(1.0)(theme)
+}
+
+pub fn floating_capsule_alpha(alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let a = alpha.clamp(0.0, 1.0);
+        container::Style {
+            text_color: Some(scale_alpha(FLOAT_TEXT, a)),
+            background: Some(Background::Color(scale_alpha(FLOAT_BG, a))),
+            border: Border {
+                color: scale_alpha(FLOAT_BORDER, a),
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            shadow: Shadow {
+                color: scale_alpha(SHADOW_FLOAT.color, a),
+                ..SHADOW_FLOAT
+            },
+            snap: true,
+        }
     }
+}
+
+#[allow(dead_code)]
+pub fn floating_capsule(theme: &Theme) -> container::Style {
+    floating_capsule_alpha(1.0)(theme)
 }
 
 pub fn tooltip_box(_: &Theme) -> container::Style {
     container::Style {
-        text_color: Some(FLOAT_TEXT),
-        background: Some(Background::Color(FLOAT_BG)),
+        text_color: Some(TOOLTIP_TEXT),
+        background: Some(Background::Color(TOOLTIP_BG)),
         border: Border {
-            color: FLOAT_BORDER,
+            color: rgba(255, 255, 255, 0.10),
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 8.0.into(),
         },
         shadow: SHADOW_NONE,
         snap: true,
@@ -646,37 +682,69 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
     }
 }
 
-/// Active/idle button style for dark floating overlay and pin toolbars.
-/// Active uses HyperOS Blue (`#3482FF`) fill with crisp pure-white foreground.
-pub fn btn_icon_capsule(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Active/idle button style for Miuix Light floating overlay and pin toolbars.
+/// Active uses soft HyperOS Blue (`#EAF2FF`) fill with crisp `#3482FF` foreground.
+pub fn btn_icon_capsule_alpha(active: bool, alpha: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
+        let a = alpha.clamp(0.0, 1.0);
         let (bg, text_color) = if active {
             match status {
-                button::Status::Hovered => (Some(Background::Color(ACCENT_HOVER)), FLOAT_ACTIVE_TEXT),
-                button::Status::Pressed => (Some(Background::Color(ACCENT_PRESSED)), FLOAT_ACTIVE_TEXT),
-                _ => (Some(Background::Color(PRIMARY)), FLOAT_ACTIVE_TEXT),
+                button::Status::Hovered => (Some(ACCENT_SOFT_HOVER), ACCENT_HOVER),
+                button::Status::Pressed => (Some(ACCENT_SOFT_PRESSED), ACCENT_PRESSED),
+                _ => (Some(ACCENT_SOFT), FLOAT_ACTIVE_TEXT),
             }
         } else {
             match status {
-                button::Status::Hovered => (Some(Background::Color(FLOAT_HOVER)), Color::WHITE),
-                button::Status::Pressed => {
-                    (Some(Background::Color(rgba(255, 255, 255, 0.18))), Color::WHITE)
-                }
+                button::Status::Hovered => (Some(FLOAT_HOVER), INK),
+                button::Status::Pressed => (Some(CONTROL_HOVER), INK),
                 _ => (None, FLOAT_TEXT),
             }
         };
         button::Style {
-            background: bg,
-            text_color,
+            background: bg.map(|c| Background::Color(scale_alpha(c, a))),
+            text_color: scale_alpha(text_color, a),
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
-                radius: 999.0.into(),
+                radius: 8.0.into(),
             },
             shadow: SHADOW_NONE,
             snap: true,
         }
     }
+}
+
+pub fn btn_icon_capsule(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    btn_icon_capsule_alpha(active, 1.0)
+}
+
+/// Close button style for Miuix Light floating overlay and pin toolbars.
+/// Highlights soft red on hover for unambiguous destructive/dismiss feedback.
+pub fn btn_icon_close_capsule_alpha(alpha: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let a = alpha.clamp(0.0, 1.0);
+        let (bg, text_color) = match status {
+            button::Status::Hovered => (Some(DANGER_SOFT), DANGER),
+            button::Status::Pressed => (Some(DANGER_SOFT_HOVER), DANGER),
+            _ => (None, FLOAT_GLYPH),
+        };
+        button::Style {
+            background: bg.map(|c| Background::Color(scale_alpha(c, a))),
+            text_color: scale_alpha(text_color, a),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 8.0.into(),
+            },
+            shadow: SHADOW_NONE,
+            snap: true,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn btn_icon_close_capsule(theme: &Theme, status: button::Status) -> button::Style {
+    btn_icon_close_capsule_alpha(1.0)(theme, status)
 }
 
 // ── Input / PickList / Scrollable Styles ────────────────────────────────────
@@ -1015,8 +1083,8 @@ pub fn tip<'a, M: 'a>(
 ) -> Element<'a, M> {
     tooltip(
         content,
-        container(text(label.into()).size(11).color(FLOAT_TEXT))
-            .padding(Padding::from([3, 7]))
+        container(text(label.into()).size(11).color(TOOLTIP_TEXT))
+            .padding(Padding::from([4, 8]))
             .style(tooltip_box),
         position,
     )

@@ -3,9 +3,9 @@ use crate::{
     theme,
 };
 use iced::{
-    Center, Element, Fill, Font, Length, Padding, Task,
+    Center, Element, Fill, Font, Length, Padding, Task, mouse,
     widget::{
-        Space, button, column, container, pick_list, row, scrollable,
+        Space, button, column, container, mouse_area, pick_list, row, scrollable,
         text, text_input,
     },
 };
@@ -64,6 +64,7 @@ pub enum Event {
     Limit(String),
     SaveLimit,
     FontSize(u8),
+    UiScale(u8),
     PinShadowPreset(&'static str),
     PinShadowInput(String),
     SavePinShadow,
@@ -95,6 +96,10 @@ pub enum Event {
     Search(String),
     Clear,
     Action(usize, Op),
+    EnableDisabled(usize),
+    DeleteDisabled(usize),
+    StartDragRow(usize),
+    ToggleShowKey,
     New,
     TranslateCategory(bool),
     Provider(String),
@@ -106,10 +111,21 @@ pub enum Event {
     OcrDownloaded(std::result::Result<scano_ocr::LocalOcrStatus, String>),
     ClearOcr,
     AddLocalOcr,
+    AddBuiltinYoudaoOcr,
     AddQuickFree(&'static str, T),
 }
 #[derive(Clone,Copy,Debug)]
-pub enum Op { Up, Down, Default, Popup, Delete, Edit, Probe, }
+pub enum Op {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Up,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Down,
+    Default,
+    Popup,
+    Delete,
+    Edit,
+    Probe,
+}
 #[derive(Clone,Copy,Debug)]
 pub enum Field { Name, Url, Model, Prompt, Key, }
 use Event::*;
@@ -124,6 +140,14 @@ struct Form {
     model: String,
     prompt: String,
     key: String,
+    show_key: bool,
+}
+#[derive(Clone, Copy, Debug)]
+struct DragReorder {
+    ocr: bool,
+    index: usize,
+    anchor_y: Option<f32>,
+    moved: bool,
 }
 pub struct SettingsState {
     page: usize,
@@ -140,6 +164,7 @@ pub struct SettingsState {
     pub cleared: bool,
     pub hotkeys_changed: bool,
     recording_hotkey: Option<usize>,
+    dragging: Option<DragReorder>,
     local_ocr: scano_ocr::LocalOcrStatus,
     downloading_ocr: bool,
 }
@@ -420,13 +445,13 @@ fn modify<K>(list: &mut Vec<Profile<K>>, default: &mut String, i: usize,
     Ok(())
 }
 fn upsert<K: Copy + std::fmt::Debug +
-    PartialEq>(list: &mut Vec<Profile<K>>, default: &mut String, kinds: &[K],
+    PartialEq>(list: &mut Vec<Profile<K>>, disabled_list: &[Profile<K>], default: &mut String, kinds: &[K],
     f: &Form, scope: &str, store: &mut dyn SecretStore) -> Result<()> {
     let name = f.name.trim();
     if name.is_empty() { return Err("请输入名称".into()) }
     let old = f.editing.as_deref();
-    if old != Some(name) && list.iter().any(|p| p.id == name) {
-        return Err("名称已存在".into())
+    if old != Some(name) && list.iter().chain(disabled_list.iter()).any(|p| p.id == name) {
+        return Err("名称已存在（含已停用列表）".into())
     }
     let kind =
         *kinds.iter().find(|k|
@@ -505,30 +530,17 @@ fn padded_card<'a>(content: impl Into<Element<'a, Event>>) -> Element<'a, Event>
         .into()
 }
 
-fn icon_op_btn<'a>(
-    kind: Icon,
-    tip_label: &'static str,
-    on_press: Option<Event>,
-) -> Element<'a, Event> {
-    let color = if on_press.is_some() {
-        theme::GLYPH
-    } else {
-        theme::TERTIARY
-    };
-    let btn = button(
-        container(icon(kind, 13.0, color))
-            .width(Fill)
-            .height(Fill)
-            .center_x(Fill)
-            .center_y(Fill),
-    )
-    .width(Length::Fixed(26.0))
-    .height(Length::Fixed(26.0))
-    .padding(0)
-    .style(theme::btn_icon_ghost)
-    .on_press_maybe(on_press);
-    theme::tip(btn, tip_label, iced::widget::tooltip::Position::Top, 4.0)
+fn is_builtin_translate_free(p: &TranslateProfile) -> bool {
+    BUILTIN_FREE_TRANSLATORS
+        .iter()
+        .any(|&(id, kind)| p.id == id && p.provider == kind)
 }
+
+fn is_builtin_ocr_free(p: &OcrProfile) -> bool {
+    (p.id == "youdao" && p.provider == O::YoudaoFree)
+        || (matches!(p.id.as_str(), "local-ocr" | "local-oar") && p.provider == O::LocalOar)
+}
+
 
 impl SettingsState {
     pub fn new(cfg: &AppConfig) -> Self {
@@ -547,8 +559,75 @@ impl SettingsState {
             cleared: false,
             hotkeys_changed: false,
             recording_hotkey: None,
+            dragging: None,
             local_ocr: scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()),
             downloading_ocr: false,
+        }
+    }
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+    pub fn drag_move(&mut self, cursor_y: f32, cfg: &mut Arc<AppConfig>) {
+        let Some(drag) = self.dragging.as_mut() else {
+            return;
+        };
+        let anchor = match drag.anchor_y {
+            Some(y) => y,
+            None => {
+                drag.anchor_y = Some(cursor_y);
+                return;
+            }
+        };
+        let step = 48.0_f32;
+        let threshold = 28.0_f32;
+        let delta = cursor_y - anchor;
+        let len = if drag.ocr {
+            cfg.ocr_profiles.len()
+        } else {
+            cfg.translate_profiles.len()
+        };
+        if len < 2 {
+            return;
+        }
+        let mut c = (**cfg).clone();
+        let mut changed = false;
+        let mut cur_idx = drag.index;
+        let mut cur_anchor = anchor;
+        if delta >= threshold && cur_idx + 1 < len {
+            if drag.ocr {
+                c.ocr_profiles.swap(cur_idx, cur_idx + 1);
+            } else {
+                c.translate_profiles.swap(cur_idx, cur_idx + 1);
+            }
+            cur_idx += 1;
+            cur_anchor += step;
+            changed = true;
+        } else if delta <= -threshold && cur_idx > 0 {
+            if drag.ocr {
+                c.ocr_profiles.swap(cur_idx, cur_idx - 1);
+            } else {
+                c.translate_profiles.swap(cur_idx, cur_idx - 1);
+            }
+            cur_idx -= 1;
+            cur_anchor -= step;
+            changed = true;
+        }
+        if changed {
+            drag.index = cur_idx;
+            drag.anchor_y = Some(cur_anchor);
+            drag.moved = true;
+            *cfg = Arc::new(c);
+        }
+    }
+    pub fn drag_end(&mut self, cfg: &Arc<AppConfig>, path: io::Result<PathBuf>) {
+        let Some(drag) = self.dragging.take() else {
+            return;
+        };
+        if drag.moved {
+            match path.and_then(|p| cfg.save(p)) {
+                Ok(()) => self.status = "排序已更新".into(),
+                Err(e) => self.status = format!("保存排序失败：{e}"),
+            }
         }
     }
     fn refresh_offline(&mut self) {
@@ -577,12 +656,13 @@ impl SettingsState {
         let mut c = (**cfg).clone();
         let mut save = false;
         let keep_status = matches!(event, OcrDownloaded(_));
-        let reset_after = matches!(event,Save|Import|Action(_,Op::Delete));
+        let reset_after = matches!(event, Save | Import | Action(_, Op::Delete) | DeleteDisabled(_));
         c.general.autostart = self.auto;
         match event {
             Page(i) => {
                 self.page = i;
                 self.recording_hotkey = None;
+                self.dragging = None;
                 self.reset();
                 self.status.clear();
                 if i == 4 {
@@ -626,6 +706,11 @@ impl SettingsState {
                 c.general.font_size = sz.clamp(14, 24);
                 save = true;
                 self.status = format!("字号已设为 {}px", c.general.font_size);
+            }
+            UiScale(pct) => {
+                c.general.ui_scale = pct.clamp(75, 150);
+                save = true;
+                self.status = format!("界面缩放已设为 {}%", c.general.ui_scale);
             }
             PinShadowPreset(hex) => {
                 c.general.pin_shadow_color = hex.into();
@@ -880,6 +965,15 @@ impl SettingsState {
                     self.status = "已启用并设为默认本地极速识别".into();
                 }
             }
+            AddBuiltinYoudaoOcr => {
+                if !c.ocr_profiles.iter().any(|p| p.provider == O::YoudaoFree) {
+                    c.ocr_profiles.push(Profile::new("youdao", O::YoudaoFree));
+                    if c.default_ocr_id.is_empty() {
+                        c.default_ocr_id = "youdao".into();
+                    }
+                    save = true;
+                }
+            }
             AddQuickFree(id, kind) => {
                 let kind_name = format!("{kind:?}");
                 let label = translate_provider_label(&kind_name);
@@ -931,6 +1025,67 @@ impl SettingsState {
                             Field::Prompt => &mut f.prompt,
                             Field::Key => &mut f.key,
                         } = s,
+            StartDragRow(i) => {
+                let len = if ocr { c.ocr_profiles.len() } else { c.translate_profiles.len() };
+                if len > 1 && i < len {
+                    self.dragging = Some(DragReorder {
+                        ocr,
+                        index: i,
+                        anchor_y: None,
+                        moved: false,
+                    });
+                }
+            }
+            ToggleShowKey => {
+                f.show_key = !f.show_key;
+            }
+            EnableDisabled(di) => {
+                if ocr {
+                    if di >= c.disabled_ocr_profiles.len() {
+                        return Err("配置不存在".into());
+                    }
+                    let prof = c.disabled_ocr_profiles.remove(di);
+                    if !c.ocr_profiles.iter().any(|p| p.id == prof.id) {
+                        c.ocr_profiles.push(prof);
+                    }
+                    if c.default_ocr_id.is_empty() {
+                        c.default_ocr_id = c.ocr_profiles.first().map(|p| p.id.clone()).unwrap_or_default();
+                    }
+                } else {
+                    if di >= c.disabled_translate_profiles.len() {
+                        return Err("配置不存在".into());
+                    }
+                    let prof = c.disabled_translate_profiles.remove(di);
+                    if !c.translate_profiles.iter().any(|p| p.id == prof.id) {
+                        c.translate_profiles.push(prof);
+                    }
+                    if c.screenshot_default_id.is_empty() {
+                        c.screenshot_default_id = c.translate_profiles.first().map(|p| p.id.clone()).unwrap_or_default();
+                    }
+                    if c.popup_enabled_ids.is_empty() {
+                        if let Some(first) = c.translate_profiles.iter().find(|p| p.provider != T::YoudaoFree) {
+                            c.popup_enabled_ids.push(first.id.clone());
+                        }
+                    }
+                }
+                save = true;
+            }
+            DeleteDisabled(di) => {
+                if ocr {
+                    if di >= c.disabled_ocr_profiles.len() {
+                        return Err("配置不存在".into());
+                    }
+                    let removed = c.disabled_ocr_profiles.remove(di);
+                    let _ = store.delete(&format!("ocr/{}", removed.id));
+                } else {
+                    if di >= c.disabled_translate_profiles.len() {
+                        return Err("配置不存在".into());
+                    }
+                    let removed = c.disabled_translate_profiles.remove(di);
+                    let _ = store.delete(&format!("translate/{}", removed.id));
+                }
+                save = true;
+            }
             Action(i, Op::Edit) => {
                 let (name, kind, url, model, prompt) =
                     if ocr {
@@ -942,6 +1097,12 @@ impl SettingsState {
                         (p.id, format!("{:?}",p.provider), p.endpoint, p.model,
                             prompt)
                     };
+                let scope = if ocr { "ocr" } else { "translate" };
+                let saved_key = if !kind.ends_with("Free") && !kind.starts_with("Local") {
+                    store.get(&format!("{scope}/{name}"))?.unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 *f =
                     Form {
                         is_llm: is_llm(&kind),
@@ -955,7 +1116,8 @@ impl SettingsState {
                         } else {
                             prompt
                         },
-                        key: String::new(),
+                        key: saved_key,
+                        show_key: false,
                     };
             }
             Action(i, Op::Probe) => {
@@ -984,27 +1146,64 @@ impl SettingsState {
             }
             Action(i, op) => {
                 if ocr {
-                    modify(&mut c.ocr_profiles, &mut c.default_ocr_id, i, op)?
+                    if matches!(op, Op::Delete) {
+                        if c.ocr_profiles.len() <= 1 {
+                            return Err("至少需要保留一个已启用的识别引擎".into());
+                        }
+                        let removed = c.ocr_profiles.get(i).ok_or("配置不存在")?.clone();
+                        c.ocr_profiles.remove(i);
+                        if removed.id == c.default_ocr_id {
+                            c.default_ocr_id = c.ocr_profiles.first().map(|p| p.id.clone()).unwrap_or_default();
+                        }
+                        if !is_builtin_ocr_free(&removed)
+                            && !c.disabled_ocr_profiles.iter().any(|p| p.id == removed.id)
+                        {
+                            c.disabled_ocr_profiles.push(removed);
+                        }
+                    } else {
+                        modify(&mut c.ocr_profiles, &mut c.default_ocr_id, i, op)?
+                    }
                 } else {
-                    let id = c.translate_profiles[i].id.clone();
+                    let id = c.translate_profiles.get(i).ok_or("配置不存在")?.id.clone();
                     match op {
                         Op::Popup => {
                             c.popup_enabled_ids = vec![id];
                         }
                         Op::Delete => {
+                            if c.translate_profiles.len() <= 1 {
+                                return Err("至少需要保留一个已启用的翻译源".into());
+                            }
+                            let removed = c.translate_profiles.remove(i);
                             c.popup_enabled_ids.retain(|v| v != &id);
+                            if id == c.screenshot_default_id {
+                                c.screenshot_default_id = c
+                                    .translate_profiles
+                                    .first()
+                                    .map(|p| p.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            if !is_builtin_translate_free(&removed)
+                                && !c.disabled_translate_profiles.iter().any(|p| p.id == removed.id)
+                            {
+                                c.disabled_translate_profiles.push(removed);
+                            }
+                            if c.popup_enabled_ids.is_empty() {
+                                if let Some(first) = c
+                                    .translate_profiles
+                                    .iter()
+                                    .find(|p| p.provider != T::YoudaoFree)
+                                {
+                                    c.popup_enabled_ids.push(first.id.clone());
+                                }
+                            }
                         }
-                        _ => {}
-                    }
-                    modify(&mut c.translate_profiles,
-                            &mut c.screenshot_default_id, i, op)?;
-                    if matches!(op, Op::Delete) && c.popup_enabled_ids.is_empty() {
-                        if let Some(first) = c
-                            .translate_profiles
-                            .iter()
-                            .find(|p| p.provider != T::YoudaoFree)
-                        {
-                            c.popup_enabled_ids.push(first.id.clone());
+                        _ => {
+                            modify(
+                                &mut c.translate_profiles,
+                                &mut c.screenshot_default_id,
+                                i,
+                                op,
+                            )?;
                         }
                     }
                 }
@@ -1012,12 +1211,25 @@ impl SettingsState {
             }
             Save => {
                 if ocr {
-                    upsert(&mut c.ocr_profiles, &mut c.default_ocr_id, &OCR, f,
-                            "ocr", store)?
+                    upsert(
+                        &mut c.ocr_profiles,
+                        &c.disabled_ocr_profiles,
+                        &mut c.default_ocr_id,
+                        &OCR,
+                        f,
+                        "ocr",
+                        store,
+                    )?
                 } else {
-                    upsert(&mut c.translate_profiles,
-                            &mut c.screenshot_default_id, &TRANS, f, "translate",
-                            store)?;
+                    upsert(
+                        &mut c.translate_profiles,
+                        &c.disabled_translate_profiles,
+                        &mut c.screenshot_default_id,
+                        &TRANS,
+                        f,
+                        "translate",
+                        store,
+                    )?;
                     for id in &mut c.popup_enabled_ids {
                         if Some(&*id) == f.editing.as_ref() {
                             *id = f.name.trim().into()
@@ -1285,6 +1497,22 @@ impl SettingsState {
                 ),
                 theme::card_divider(),
                 theme::pref_row(
+                    "界面缩放",
+                    Some("调整主窗口与设置页整体尺寸，适合小屏幕笔记本".into()),
+                    theme::segmented_control(
+                        &[
+                            ("80%", 80u8),
+                            ("90%", 90),
+                            ("100%", 100),
+                            ("110%", 110),
+                            ("125%", 125),
+                        ],
+                        c.general.ui_scale.clamp(75, 150),
+                        UiScale,
+                    ),
+                ),
+                theme::card_divider(),
+                theme::pref_row(
                     "正文字号",
                     Some("主翻译窗与识字窗的默认阅读字号".into()),
                     theme::segmented_control(
@@ -1410,7 +1638,7 @@ impl SettingsState {
 
         let dir_dirty = self.pin_save_dir_input.trim() != c.general.pin_save_dir.trim();
         let mut dir_ctrl = row![
-            text_input("默认图片目录", &self.pin_save_dir_input)
+            text_input("默认图片目录/Scano", &self.pin_save_dir_input)
                 .style(theme::input)
                 .size(13)
                 .padding(Padding::from([6, 10]))
@@ -1448,7 +1676,7 @@ impl SettingsState {
                 theme::card_divider(),
                 theme::pref_row(
                     "默认保存位置",
-                    Some("留空则保存到系统图片目录".into()),
+                    Some("留空则保存到系统图片目录下的 Scano 文件夹".into()),
                     dir_ctrl,
                 ),
             ]
@@ -1847,16 +2075,16 @@ impl SettingsState {
         let last_idx = total.saturating_sub(1);
 
         let mut list_col = column![].width(Fill);
+        let can_disable = total > 1;
+        let can_drag = total > 1;
+        let active_drag_idx = self.dragging.filter(|d| d.ocr == ocr).map(|d| d.index);
         for (pos, (i, name, kind)) in items.into_iter().enumerate() {
-            let builtin = !ocr
-                && BUILTIN_FREE_TRANSLATORS
-                    .iter()
-                    .any(|&(_, k)| k == c.translate_profiles[i].provider);
             let is_builtin_free = if ocr {
-                matches!(c.ocr_profiles[i].provider, O::YoudaoFree | O::LocalOar)
+                is_builtin_ocr_free(&c.ocr_profiles[i])
             } else {
-                builtin
+                is_builtin_translate_free(&c.translate_profiles[i])
             };
+            let is_dragged = active_drag_idx == Some(i);
             let (title, subtitle) = profile_display_title(name, &kind, ocr);
 
             let mut info = column![text(title).size(14).color(theme::TEXT_PRIMARY)]
@@ -1865,6 +2093,29 @@ impl SettingsState {
             if let Some(sub) = subtitle {
                 info = info.push(text(sub).size(12).color(theme::TEXT_MUTED));
             }
+            let grip_color = if is_dragged {
+                theme::PRIMARY
+            } else if can_drag {
+                theme::GLYPH
+            } else {
+                theme::TERTIARY
+            };
+            let drag_handle_row = row![icon(Icon::Grip, 14.0, grip_color), info]
+                .spacing(10)
+                .align_y(Center)
+                .width(Fill);
+            let left_area: Element<'a, Event> = if can_drag {
+                mouse_area(drag_handle_row)
+                    .on_press(StartDragRow(i))
+                    .interaction(if self.dragging.is_some() {
+                        mouse::Interaction::Grabbing
+                    } else {
+                        mouse::Interaction::Grab
+                    })
+                    .into()
+            } else {
+                drag_handle_row.into()
+            };
 
             let mut ops = row![].spacing(4).align_y(Center);
             if !ocr && kind != "YoudaoFree" {
@@ -1875,17 +2126,6 @@ impl SettingsState {
                         .on_press(Action(i, Op::Probe)),
                 );
             }
-            ops = ops
-                .push(icon_op_btn(
-                    Icon::ChevronUp,
-                    "上移",
-                    (i > 0).then_some(Action(i, Op::Up)),
-                ))
-                .push(icon_op_btn(
-                    Icon::ChevronDown,
-                    "下移",
-                    (i < last_idx).then_some(Action(i, Op::Down)),
-                ));
             if !is_builtin_free {
                 ops = ops.push(
                     button(text("编辑").size(12))
@@ -1895,37 +2135,54 @@ impl SettingsState {
                 );
             }
             ops = ops.push(
-                button(text(if builtin { "停用" } else { "删除" }).size(12))
+                button(text("停用").size(12))
                     .padding(Padding::from([4, 9]))
                     .style(theme::btn_danger)
-                    .on_press(Action(i, Op::Delete)),
+                    .on_press_maybe(can_disable.then_some(Action(i, Op::Delete))),
             );
 
-            list_col = list_col.push(
-                container(
-                    row![info, ops]
-                        .spacing(12)
-                        .align_y(Center)
-                        .width(Fill),
-                )
-                .width(Fill)
-                .padding(Padding::from([10, 0])),
-            );
+            let row_box = container(
+                row![left_area, ops]
+                    .spacing(12)
+                    .align_y(Center)
+                    .width(Fill),
+            )
+            .width(Fill)
+            .padding(if is_dragged {
+                Padding::from([10, 8])
+            } else {
+                Padding::from([10, 0])
+            });
+            let row_el: Element<'a, Event> = if is_dragged {
+                row_box
+                    .style(|_| container::Style {
+                        background: Some(iced::Background::Color(theme::ACCENT_SOFT)),
+                        border: iced::Border {
+                            color: theme::PRIMARY,
+                            width: 1.0,
+                            radius: 8.0.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+            } else {
+                row_box.into()
+            };
+
+            list_col = list_col.push(row_el);
             if pos < last_idx {
                 list_col = list_col.push(theme::card_divider());
             }
         }
 
-        let mut list_section = column![
-            theme::small_title(if ocr {
-                "识别引擎顺序（失败自动回落）"
-            } else {
-                "已启用翻译源（失败按序回落）"
-            }),
-            theme::group_card(list_col),
-        ]
-        .spacing(8)
-        .width(Fill);
+        let list_title = if ocr {
+            "识别引擎顺序（按住左侧拖动排序，失败自动回落）"
+        } else {
+            "已启用翻译源（按住左侧拖动排序，失败按序回落）"
+        };
+        let mut list_section = column![theme::small_title(list_title), theme::group_card(list_col)]
+            .spacing(8)
+            .width(Fill);
 
         if ocr && !crate::pipeline::prefer_local_ocr(c) {
             let tip = if self.local_ocr.ready {
@@ -1942,31 +2199,111 @@ impl SettingsState {
         }
 
         col = col.push(list_section);
-        if !ocr {
-            let disabled_items: Vec<_> = BUILTIN_FREE_TRANSLATORS
-                .into_iter()
-                .filter(|&(_, kind)| !c.translate_profiles.iter().any(|p| p.provider == kind))
-                .collect();
-            if !disabled_items.is_empty() {
-                let d_last = disabled_items.len().saturating_sub(1);
-                let mut disabled_col = column![].width(Fill);
-                for (pos, (id, kind)) in disabled_items.into_iter().enumerate() {
-                    let clean = translate_provider_label(&format!("{kind:?}"))
-                        .trim_end_matches(" (免 Key)")
-                        .to_owned();
-                    disabled_col = disabled_col.push(theme::pref_row(
-                        clean,
-                        None,
+        if ocr {
+            let mut d_rows: Vec<(String, Option<String>, Element<'a, Event>)> = c
+                .disabled_ocr_profiles
+                .iter()
+                .enumerate()
+                .map(|(di, p)| {
+                    let (title, sub) =
+                        profile_display_title(&p.id, &format!("{:?}", p.provider), true);
+                    let actions = row![
                         button(text("启用").size(12))
                             .padding(Padding::from([5, 12]))
                             .style(theme::btn_primary_soft)
-                            .on_press(AddQuickFree(id, kind)),
-                    ));
+                            .on_press(EnableDisabled(di)),
+                        button(text("删除").size(12))
+                            .padding(Padding::from([5, 12]))
+                            .style(theme::btn_danger)
+                            .on_press(DeleteDisabled(di)),
+                    ]
+                    .spacing(6)
+                    .align_y(Center);
+                    (title, sub, actions.into())
+                })
+                .collect();
+            if !c.ocr_profiles.iter().any(|p| p.provider == O::YoudaoFree) {
+                d_rows.push((
+                    "有道在线识别".into(),
+                    Some("免 Key 内置".into()),
+                    button(text("启用").size(12))
+                        .padding(Padding::from([5, 12]))
+                        .style(theme::btn_primary_soft)
+                        .on_press(AddBuiltinYoudaoOcr)
+                        .into(),
+                ));
+            }
+            if self.local_ocr.ready && !c.ocr_profiles.iter().any(|p| p.provider == O::LocalOar) {
+                d_rows.push((
+                    "本地极速识别".into(),
+                    Some("本地离线 · 已下载".into()),
+                    button(text("启用").size(12))
+                        .padding(Padding::from([5, 12]))
+                        .style(theme::btn_primary_soft)
+                        .on_press(AddLocalOcr)
+                        .into(),
+                ));
+            }
+            if !d_rows.is_empty() {
+                let d_last = d_rows.len().saturating_sub(1);
+                let mut disabled_col = column![].width(Fill);
+                for (pos, (title, sub, actions)) in d_rows.into_iter().enumerate() {
+                    disabled_col = disabled_col.push(theme::pref_row(title, sub, actions));
                     if pos < d_last {
                         disabled_col = disabled_col.push(theme::card_divider());
                     }
                 }
-                col = col.push(group_section("未启用的内置免费源", disabled_col));
+                col = col.push(group_section("已停用识别引擎", disabled_col));
+            }
+        } else {
+            let mut d_rows: Vec<(String, Option<String>, Element<'a, Event>)> = c
+                .disabled_translate_profiles
+                .iter()
+                .enumerate()
+                .map(|(di, p)| {
+                    let (title, sub) =
+                        profile_display_title(&p.id, &format!("{:?}", p.provider), false);
+                    let actions = row![
+                        button(text("启用").size(12))
+                            .padding(Padding::from([5, 12]))
+                            .style(theme::btn_primary_soft)
+                            .on_press(EnableDisabled(di)),
+                        button(text("删除").size(12))
+                            .padding(Padding::from([5, 12]))
+                            .style(theme::btn_danger)
+                            .on_press(DeleteDisabled(di)),
+                    ]
+                    .spacing(6)
+                    .align_y(Center);
+                    (title, sub, actions.into())
+                })
+                .collect();
+            for (id, kind) in BUILTIN_FREE_TRANSLATORS {
+                if !c.translate_profiles.iter().any(|p| p.provider == kind) {
+                    let clean = translate_provider_label(&format!("{kind:?}"))
+                        .trim_end_matches(" (免 Key)")
+                        .to_owned();
+                    d_rows.push((
+                        clean,
+                        Some("免 Key 内置".into()),
+                        button(text("启用").size(12))
+                            .padding(Padding::from([5, 12]))
+                            .style(theme::btn_primary_soft)
+                            .on_press(AddQuickFree(id, kind))
+                            .into(),
+                    ));
+                }
+            }
+            if !d_rows.is_empty() {
+                let d_last = d_rows.len().saturating_sub(1);
+                let mut disabled_col = column![].width(Fill);
+                for (pos, (title, sub, actions)) in d_rows.into_iter().enumerate() {
+                    disabled_col = disabled_col.push(theme::pref_row(title, sub, actions));
+                    if pos < d_last {
+                        disabled_col = disabled_col.push(theme::card_divider());
+                    }
+                }
+                col = col.push(group_section("已停用翻译源", disabled_col));
             }
         }
 
@@ -2092,17 +2429,42 @@ impl SettingsState {
         }
 
         if !f.kind.ends_with("Free") && !f.kind.starts_with("Local") {
+            let eye_icon = if f.show_key { Icon::EyeOff } else { Icon::Eye };
+            let eye_tip = if f.show_key { "隐藏密钥" } else { "显示密钥" };
+            let toggle_btn = theme::tip(
+                button(
+                    container(icon(eye_icon, 15.0, theme::GLYPH))
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
+                )
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .padding(0)
+                .style(theme::btn_secondary)
+                .on_press(ToggleShowKey),
+                eye_tip,
+                iced::widget::tooltip::Position::Top,
+                4.0,
+            );
             form_col = form_col.push(
                 column![
-                    text("API 密钥（双凭据填 ID:Secret，编辑时留空保留原密钥）")
+                    text("API 密钥（双凭据填 ID:Secret）")
                         .size(12.5)
                         .color(theme::TEXT_SECONDARY),
-                    text_input("请输入密钥", &f.key)
-                        .style(theme::input)
-                        .size(13)
-                        .padding(Padding::from([8, 12]))
-                        .secure(true)
-                        .on_input(|s| Input(Field::Key, s)),
+                    row![
+                        text_input("请输入密钥", &f.key)
+                            .style(theme::input)
+                            .size(13)
+                            .padding(Padding::from([8, 12]))
+                            .secure(!f.show_key)
+                            .on_input(|s| Input(Field::Key, s))
+                            .width(Fill),
+                        toggle_btn,
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
                 ]
                 .spacing(6),
             );
@@ -2413,6 +2775,10 @@ mod tests {
             self.0.insert(k.into(), v.into());
             Ok(())
         }
+        fn delete(&mut self, k: &str) -> io::Result<()> {
+            self.0.remove(k);
+            Ok(())
+        }
     }
 
     #[test]
@@ -2484,6 +2850,10 @@ mod tests {
         let _ = s.apply(Action(i, Op::Edit), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         assert!(s.form.is_llm);
         assert_eq!(s.form.prompt, "custom");
+        assert_eq!(s.form.key, "sk-test");
+        assert!(!s.form.show_key);
+        let _ = s.apply(ToggleShowKey, &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert!(s.form.show_key);
         let _ = s.apply(TranslateCategory(false), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
         assert!(s.form.url.is_empty() && s.form.model.is_empty() && s.form.prompt.is_empty());
         fs::remove_file(path).unwrap();
@@ -2550,13 +2920,23 @@ mod tests {
         send(Save);
         send(Action(base, Op::Down));
         send(Action(base, Op::Delete));
+        drop(send);
         assert_eq!(app.cfg.screenshot_default_id,"renamed");
         assert_eq!(app.cfg.popup_enabled_ids.last().unwrap(),"renamed");
         assert_eq!(app.cfg.translate_profiles.len(), base + 1);
+        assert_eq!(app.cfg.disabled_translate_profiles.len(), 1);
+        assert_eq!(app.cfg.disabled_translate_profiles[0].id, "one");
         assert_eq!(split_prompt(&app.cfg.translate_profiles[base]).1,"custom");
         assert_eq!(keys.0["translate/renamed"],"private-two");
         assert_eq!(keys.0["translate/one"],"private-one");
         assert!(!fs::read_to_string(&path).unwrap().contains("private-"));
+        let _ = s.apply(EnableDisabled(0), &mut app.cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert_eq!(app.cfg.translate_profiles.len(), base + 2);
+        assert!(app.cfg.disabled_translate_profiles.is_empty());
+        let _ = s.apply(Action(base + 1, Op::Delete), &mut app.cfg, Ok(path.clone()), &mut keys).unwrap();
+        let _ = s.apply(DeleteDisabled(0), &mut app.cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert!(app.cfg.disabled_translate_profiles.is_empty());
+        assert!(!keys.0.contains_key("translate/one"));
         fs::remove_file(path).unwrap()
     }
     #[test]
@@ -2571,8 +2951,9 @@ mod tests {
                 ..Default::default()
             };
         let list = &mut cfg.ocr_profiles;
+        let disabled = &cfg.disabled_ocr_profiles;
         let default = &mut cfg.default_ocr_id;
-        upsert(list, default, &OCR, &form, "ocr", &mut keys).unwrap();
+        upsert(list, disabled, default, &OCR, &form, "ocr", &mut keys).unwrap();
         assert_eq!(keys.0["ocr/cloud"],"id:secret");
         modify(list, default, 1, Op::Up).unwrap();
         modify(list, default, 0, Op::Default).unwrap();
@@ -2589,14 +2970,15 @@ mod tests {
             ..Default::default()
         };
         let list = &mut cfg.translate_profiles;
+        let disabled = &cfg.disabled_translate_profiles;
         let default = &mut cfg.screenshot_default_id;
-        upsert(list, default, &TRANS, &form, "translate", &mut keys).unwrap();
+        upsert(list, disabled, default, &TRANS, &form, "translate", &mut keys).unwrap();
         form.editing = Some(form.name.clone());
         form.kind = "OpenAiCompat".into();
         form.url = "https://example.com".into();
         form.model = "test".into();
         form.key.clear();
-        assert!(upsert(list, default, &TRANS, &form, "translate", &mut keys).is_err());
+        assert!(upsert(list, disabled, default, &TRANS, &form, "translate", &mut keys).is_err());
         assert_eq!(list.last().unwrap().provider, T::DeepL);
     }
 
@@ -2682,6 +3064,19 @@ mod tests {
         assert_eq!(cfg.translate_profiles.len(), count);
         assert!(s.status.contains("已添加"));
 
+        // Drag-to-reorder swaps adjacent entries live and resets state on release.
+        let before_first = cfg.translate_profiles[0].id.clone();
+        let before_second = cfg.translate_profiles[1].id.clone();
+        let _ = s.apply(StartDragRow(0), &mut cfg, Ok(path.clone()), &mut keys).unwrap();
+        assert!(s.is_dragging());
+        s.drag_move(100.0, &mut cfg);
+        s.drag_move(132.0, &mut cfg);
+        assert_eq!(cfg.translate_profiles[0].id, before_second);
+        assert_eq!(cfg.translate_profiles[1].id, before_first);
+        s.drag_end(&cfg, Ok(path.clone()));
+        assert!(!s.is_dragging());
+        assert_eq!(AppConfig::load(&path).unwrap().translate_profiles[0].id, before_second);
+
         // BilibiliFree allows optional model and requires no API key.
         let mut list = cfg.translate_profiles.clone();
         let mut default = cfg.screenshot_default_id.clone();
@@ -2691,7 +3086,7 @@ mod tests {
             model: "index-mt-9b".into(),
             ..Default::default()
         };
-        upsert(&mut list, &mut default, &TRANS, &form, "translate", &mut keys).unwrap();
+        upsert(&mut list, &cfg.disabled_translate_profiles, &mut default, &TRANS, &form, "translate", &mut keys).unwrap();
         let bili = list.iter().find(|p| p.id == "bili-9b").unwrap();
         assert_eq!(bili.provider, T::BilibiliFree);
         assert_eq!(bili.model.as_deref(), Some("index-mt-9b"));

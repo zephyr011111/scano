@@ -22,8 +22,9 @@ use std::{
 /// clips sharply against the transparent Wayland/Win32 window bounds.
 const SHADOW_PAD: f32 = 16.;
 const BAR_GAP: f32 = 8.;
-const BAR_H: f32 = 34.;
-const BAR_SLOT: f32 = BAR_GAP + BAR_H;
+const BAR_H: f32 = 36.;
+const BAR_SHADOW_PAD: f32 = 12.;
+const BAR_SLOT: f32 = BAR_GAP + BAR_H + BAR_SHADOW_PAD;
 const MIN_BAR_W: f32 = 348.;
 
 /// PixPin-style borderless pin frame:
@@ -68,21 +69,35 @@ fn pin_icon_btn<'a>(
     label: &'static str,
     action: Action,
     active: bool,
+    alpha: f32,
 ) -> Element<'a, Msg> {
-    let fg = if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_TEXT };
-    let btn = button(icon(kind, 13.5, fg))
-        .padding(Padding::from([5, 6]))
-        .style(theme::btn_icon_capsule(active))
-        .on_press(Msg::Do(id, action));
+    let fg = theme::scale_alpha(
+        if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_GLYPH },
+        alpha,
+    );
+    let btn = if matches!(action, Close) {
+        button(icon(kind, 13.5, fg))
+            .padding(Padding::from([6, 7]))
+            .style(theme::btn_icon_close_capsule_alpha(alpha))
+            .on_press(Msg::Do(id, action))
+    } else {
+        button(icon(kind, 13.5, fg))
+            .padding(Padding::from([6, 7]))
+            .style(theme::btn_icon_capsule_alpha(active, alpha))
+            .on_press(Msg::Do(id, action))
+    };
     theme::tip(btn, label, tooltip::Position::Top, 6.0)
 }
 
-fn capsule_sep<'a>() -> Element<'a, Msg> {
+fn capsule_sep<'a>(alpha: f32) -> Element<'a, Msg> {
     container(text(""))
         .width(1)
-        .height(12)
-        .style(|_| container::Style {
-            background: Some(Background::Color(theme::FLOAT_BORDER)),
+        .height(14)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(theme::scale_alpha(
+                theme::FLOAT_DIVIDER,
+                alpha,
+            ))),
             ..Default::default()
         })
         .into()
@@ -135,6 +150,9 @@ impl Pane {
     }
 
     pub fn set_hovered(&mut self, hovered: bool) -> Task<Msg> {
+        if hovered && !self.hovered && !self.engine_menu_open && !self.loading {
+            self.trigger_toolbar_anim(true);
+        }
         self.hovered = hovered;
         Task::none()
     }
@@ -261,13 +279,10 @@ impl Pane {
 
         let show_bar = self.hovered || self.engine_menu_open || self.loading;
         let bar_slot: Element<'_, Msg> = if show_bar {
+            let alpha = self.toolbar_anim.opacity.clamp(0.0, 1.0);
+            let offset_y = self.toolbar_anim.offset_y;
             let is_original = self.sheet.as_ref().is_some_and(Sheet::original);
-            let muted = Color::from_rgba(
-                theme::FLOAT_TEXT.r,
-                theme::FLOAT_TEXT.g,
-                theme::FLOAT_TEXT.b,
-                0.72,
-            );
+            let muted = theme::scale_alpha(theme::TEXT_MUTED, alpha);
             let grip = mouse_area(
                 container(icon(Icon::Grip, 13.0, muted)).padding(Padding::from([4, 4])),
             )
@@ -289,11 +304,14 @@ impl Pane {
             } else {
                 Switch
             };
-            let sw_fg = if self.engine_menu_open {
-                theme::FLOAT_ACTIVE_TEXT
-            } else {
-                theme::FLOAT_TEXT
-            };
+            let sw_fg = theme::scale_alpha(
+                if self.engine_menu_open {
+                    theme::FLOAT_ACTIVE_TEXT
+                } else {
+                    theme::FLOAT_TEXT
+                },
+                alpha,
+            );
             let switch_btn = theme::tip(
                 button(
                     row![
@@ -304,7 +322,7 @@ impl Pane {
                     .align_y(Center),
                 )
                 .padding(Padding::from([4, 7]))
-                .style(theme::btn_icon_capsule(self.engine_menu_open))
+                .style(theme::btn_icon_capsule_alpha(self.engine_menu_open, alpha))
                 .on_press(Msg::Do(self.id, switch_action)),
                 "切换翻译源",
                 tooltip::Position::Top,
@@ -319,48 +337,53 @@ impl Pane {
                     "切换原文/译文 (Space / 右键)",
                     Compare,
                     is_original,
+                    alpha,
                 ),
                 switch_btn,
-                capsule_sep(),
+                capsule_sep(alpha),
                 pin_icon_btn(
                     self.id,
                     Icon::Copy,
                     if is_original { "复制原文" } else { "复制译文" },
                     if is_original { CopySource } else { CopyText },
                     false,
+                    alpha,
                 ),
-                pin_icon_btn(self.id, Icon::Image, "复制图片", CopyImage, false),
-                pin_icon_btn(self.id, Icon::Save, "另存为 PNG", Save, false),
-                pin_icon_btn(self.id, Icon::ExternalLink, "打开主窗口", ToPopup, false),
+                pin_icon_btn(self.id, Icon::Image, "复制图片", CopyImage, false, alpha),
+                pin_icon_btn(self.id, Icon::Save, "另存为 PNG", Save, false, alpha),
+                pin_icon_btn(self.id, Icon::ExternalLink, "打开主窗口", ToPopup, false, alpha),
             ]
             .spacing(2)
             .align_y(Center);
 
             if (self.zoom - 1.0).abs() >= 0.01 {
                 let pct = format!("{}%", (self.zoom * 100.0).round() as u32);
-                items = items.push(capsule_sep()).push(
+                items = items.push(capsule_sep(alpha)).push(
                     container(text(pct).size(11).color(muted)).padding(Padding::from([0, 4])),
                 );
             }
-            items = items.push(capsule_sep()).push(pin_icon_btn(
+            items = items.push(capsule_sep(alpha)).push(pin_icon_btn(
                 self.id,
                 Icon::Close,
                 "关闭 (Esc / 双击)",
                 Close,
                 false,
+                alpha,
             ));
 
             let capsule = container(items)
-                .padding(Padding::from([3, 8]))
-                .style(theme::floating_capsule);
+                .padding(Padding::from([4, 8]))
+                .style(theme::floating_capsule_alpha(alpha));
 
+            let top_pad = (BAR_GAP + offset_y).max(0.0);
+            let bot_pad = (BAR_SHADOW_PAD - offset_y).max(0.0);
             container(capsule)
                 .width(Fill)
                 .height(BAR_SLOT)
                 .padding(Padding {
-                    top: BAR_GAP,
+                    top: top_pad,
                     right: 0.0,
-                    bottom: 0.0,
+                    bottom: bot_pad,
                     left: 0.0,
                 })
                 .align_x(Center)
@@ -408,16 +431,21 @@ pub fn default_save_dir() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default();
+    if home.as_os_str().is_empty() {
+        return home;
+    }
     let pictures = home.join("Pictures");
-    if pictures.is_dir() { pictures } else { home }
+    if pictures.is_dir() {
+        pictures.join("Scano")
+    } else {
+        home.join("Scano")
+    }
 }
 
 pub fn save(image: &RgbaImage, custom_dir: &str) -> Result<PathBuf, String> {
     let trimmed = custom_dir.trim();
     let dir = if !trimmed.is_empty() {
-        let custom = PathBuf::from(trimmed);
-        std::fs::create_dir_all(&custom).map_err(|e| format!("无法创建保存目录：{e}"))?;
-        custom
+        PathBuf::from(trimmed)
     } else {
         let d = default_save_dir();
         if d.as_os_str().is_empty() {
@@ -425,6 +453,7 @@ pub fn save(image: &RgbaImage, custom_dir: &str) -> Result<PathBuf, String> {
         }
         d
     };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建保存目录：{e}"))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?

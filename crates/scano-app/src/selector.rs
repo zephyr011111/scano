@@ -14,8 +14,49 @@ use winit::{
     window::{CursorIcon, Fullscreen, Window, WindowId, WindowLevel},
 };
 
-const BORDER_COLOR: u32 = 0x0025_63EB;
-const BORDER_W: u32 = 2;
+const BORDER_W: f32 = 2.0;
+const CORNER_R: f32 = 8.0;
+const HANDLE_R: f32 = 4.0;
+const HANDLE_RING_W: f32 = 1.8;
+const DIM_SCALE: u32 = 120;
+const LABEL_H: u32 = 26;
+const LABEL_GAP: u32 = 6;
+const LABEL_PAD_X: u32 = 9;
+const LABEL_MAX_W: u32 = 160;
+const DIRTY_PAD: u32 = 48;
+
+#[inline]
+fn blend_px(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.002 {
+        return dst;
+    }
+    if a >= 0.998 {
+        return (r << 16) | (g << 8) | b;
+    }
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let inv = 1.0 - a;
+    let nr = (r as f32 * a + dr as f32 * inv).round().clamp(0.0, 255.0) as u32;
+    let ng = (g as f32 * a + dg as f32 * inv).round().clamp(0.0, 255.0) as u32;
+    let nb = (b as f32 * a + db as f32 * inv).round().clamp(0.0, 255.0) as u32;
+    (nr << 16) | (ng << 8) | nb
+}
+
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hw = (x1 - x0) * 0.5;
+    let hh = (y1 - y0) * 0.5;
+    let r = r.min(hw).min(hh).max(0.0);
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BoxRect {
@@ -101,7 +142,7 @@ fn build_buffers(rgba: &[u8], iw: u32, ih: u32, ww: u32, wh: u32) -> (Vec<u32>, 
         for (i, px) in rgba.chunks_exact(4).take(len).enumerate() {
             let (r, g, b) = (px[0] as u32, px[1] as u32, px[2] as u32);
             orig[i] = (r << 16) | (g << 8) | b;
-            let (dr, dg, db) = ((r * 133) >> 8, (g * 133) >> 8, (b * 133) >> 8);
+            let (dr, dg, db) = ((r * DIM_SCALE) >> 8, (g * DIM_SCALE) >> 8, (b * DIM_SCALE) >> 8);
             dim[i] = (dr << 16) | (dg << 8) | db;
         }
     } else {
@@ -114,7 +155,7 @@ fn build_buffers(rgba: &[u8], iw: u32, ih: u32, ww: u32, wh: u32) -> (Vec<u32>, 
                 let off = (src_row + sx) * 4;
                 let (r, g, b) = (rgba[off] as u32, rgba[off + 1] as u32, rgba[off + 2] as u32);
                 orig[dst_row + x as usize] = (r << 16) | (g << 8) | b;
-                let (dr, dg, db) = ((r * 133) >> 8, (g * 133) >> 8, (b * 133) >> 8);
+                let (dr, dg, db) = ((r * DIM_SCALE) >> 8, (g * DIM_SCALE) >> 8, (b * DIM_SCALE) >> 8);
                 dim[dst_row + x as usize] = (dr << 16) | (dg << 8) | db;
             }
         }
@@ -132,29 +173,215 @@ fn blit_rect(dst: &mut [u32], src: &[u32], stride: u32, r: BoxRect) {
     }
 }
 
-fn stroke_rect(dst: &mut [u32], stride: u32, h: u32, r: BoxRect, clip: BoxRect) {
-    let s = stride as usize;
-    let paint = |dst: &mut [u32], bx0: u32, by0: u32, bx1: u32, by1: u32| {
-        let band = BoxRect {
-            x0: bx0.min(stride),
-            y0: by0.min(h),
-            x1: bx1.min(stride),
-            y1: by1.min(h),
-        };
-        if let Some(c) = band.intersect(clip) {
-            for y in c.y0 as usize..c.y1 as usize {
-                dst[y * s + c.x0 as usize..y * s + c.x1 as usize].fill(BORDER_COLOR);
+/// Draw LumineCapture-style rounded bright cutout corners, anti-aliased `#3482FF` border,
+/// and crisp white-filled / blue-ringed corner anchors during active drag selection.
+fn paint_selection_chrome(
+    dst: &mut [u32],
+    dim: &[u32],
+    w: u32,
+    h: u32,
+    r: BoxRect,
+    clip: BoxRect,
+    show_handles: bool,
+) {
+    let s = w as usize;
+    let x0 = r.x0 as f32;
+    let y0 = r.y0 as f32;
+    let x1 = r.x1 as f32;
+    let y1 = r.y1 as f32;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    let radius = CORNER_R.min(rw * 0.5).min(rh * 0.5);
+    let inner_r = (radius - BORDER_W * 0.5).max(0.0);
+
+    // 1. Round the bright cutout corners (matching LumineCapture dim_hole_corners).
+    if inner_r > 0.5 {
+        let side = inner_r.ceil() as u32 + 1;
+        let corners = [
+            (r.x0, r.y0, (r.x0 + side).min(r.x1), (r.y0 + side).min(r.y1)),
+            (r.x1.saturating_sub(side).max(r.x0), r.y0, r.x1, (r.y0 + side).min(r.y1)),
+            (r.x0, r.y1.saturating_sub(side).max(r.y0), (r.x0 + side).min(r.x1), r.y1),
+            (r.x1.saturating_sub(side).max(r.x0), r.y1.saturating_sub(side).max(r.y0), r.x1, r.y1),
+        ];
+        for (cx0, cy0, cx1, cy1) in corners {
+            let box_c = BoxRect { x0: cx0, y0: cy0, x1: cx1, y1: cy1 };
+            if let Some(c) = box_c.intersect(clip) {
+                for y in c.y0..c.y1 {
+                    let row = y as usize * s;
+                    for x in c.x0..c.x1 {
+                        let d = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1, inner_r);
+                        if d > -0.5 {
+                            let a = (d + 0.5).clamp(0.0, 1.0);
+                            let idx = row + x as usize;
+                            let dm = dim[idx];
+                            dst[idx] = blend_px(dst[idx], (dm >> 16) & 0xFF, (dm >> 8) & 0xFF, dm & 0xFF, a);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // 2. Anti-aliased `#3482FF` rounded border straddling the selection edge.
+    let half_w = BORDER_W * 0.5;
+    let bx0 = x0 - half_w;
+    let by0 = y0 - half_w;
+    let bx1 = x1 + half_w;
+    let by1 = y1 + half_w;
+    let stroke_box = r.expand(BORDER_W.ceil() as u32 + 1, w, h);
+    if let Some(c) = stroke_box.intersect(clip) {
+        let mid_r = radius;
+        for y in c.y0..c.y1 {
+            let py = y as f32 + 0.5;
+            let row = y as usize * s;
+            let in_vert_band = py < y0 + radius + 3.0 || py > y1 - radius - 3.0;
+            for x in c.x0..c.x1 {
+                let px = x as f32 + 0.5;
+                if !in_vert_band && px > x0 + 3.0 && px < x1 - 3.0 {
+                    continue;
+                }
+                let d_outer = rounded_rect_sdf(px, py, bx0, by0, bx1, by1, mid_r);
+                let dist_center = (d_outer + half_w).abs();
+                let cov = (half_w + 0.5 - dist_center).clamp(0.0, 1.0);
+                if cov > 0.004 {
+                    dst[row + x as usize] = blend_px(dst[row + x as usize], 0x34, 0x82, 0xFF, cov);
+                }
+            }
+        }
+    }
+
+    // 3. Four corner anchor circles (white fill + `#3482FF` ring) when box is large enough.
+    if show_handles && rw >= 16.0 && rh >= 16.0 {
+        let pts = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+        let outer_r = HANDLE_R + HANDLE_RING_W * 0.5;
+        let inner_fill_r = HANDLE_R - HANDLE_RING_W * 0.5;
+        let pad = outer_r.ceil() as i32 + 1;
+        for (hx, hy) in pts {
+            let hbox = BoxRect {
+                x0: (hx.floor() as i32 - pad).max(0) as u32,
+                y0: (hy.floor() as i32 - pad).max(0) as u32,
+                x1: (hx.ceil() as i32 + pad).min(w as i32).max(0) as u32,
+                y1: (hy.ceil() as i32 + pad).min(h as i32).max(0) as u32,
+            };
+            if let Some(c) = hbox.intersect(clip) {
+                for y in c.y0..c.y1 {
+                    let dy = (y as f32 + 0.5) - hy;
+                    let row = y as usize * s;
+                    for x in c.x0..c.x1 {
+                        let dx = (x as f32 + 0.5) - hx;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let ring_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
+                        if ring_cov > 0.004 {
+                            let idx = row + x as usize;
+                            if dist < inner_fill_r + 0.5 {
+                                let fill_a = (inner_fill_r + 0.5 - dist).clamp(0.0, 1.0);
+                                let with_ring = blend_px(dst[idx], 0x34, 0x82, 0xFF, ring_cov);
+                                dst[idx] = blend_px(with_ring, 0xFF, 0xFF, 0xFF, fill_a);
+                            } else {
+                                dst[idx] = blend_px(dst[idx], 0x34, 0x82, 0xFF, ring_cov);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '×' => [0b00000, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b00000],
+        _ => [0; 7],
+    }
+}
+
+fn size_label_rect(sel: BoxRect, win_w: u32, win_h: u32, text: &str) -> BoxRect {
+    let char_count = text.chars().count() as u32;
+    let glyph_step = 7u32;
+    let pill_w = (char_count * glyph_step + LABEL_PAD_X * 2 + 2).min(LABEL_MAX_W).min(win_w.saturating_sub(8));
+    let x_max = win_w.saturating_sub(pill_w + 4);
+    let below_y = sel.y1 + LABEL_GAP;
+    let above_y = sel.y0.saturating_sub(LABEL_GAP + LABEL_H);
+    let (cx, y) = if below_y + LABEL_H + 4 <= win_h {
+        (sel.x0, below_y)
+    } else if sel.y0 >= LABEL_GAP + LABEL_H + 4 {
+        (sel.x0, above_y)
+    } else {
+        (sel.x0 + LABEL_GAP, sel.y1.saturating_sub(LABEL_GAP + LABEL_H))
     };
-    let x0 = r.x0.saturating_sub(BORDER_W);
-    let y0 = r.y0.saturating_sub(BORDER_W);
-    let x1 = (r.x1 + BORDER_W).min(stride);
-    let y1 = (r.y1 + BORDER_W).min(h);
-    paint(dst, x0, y0, x1, r.y0);
-    paint(dst, x0, r.y1, x1, y1);
-    paint(dst, x0, r.y0, r.x0, r.y1);
-    paint(dst, r.x1, r.y0, x1, r.y1);
+    let x = cx.clamp(4, x_max.max(4));
+    BoxRect {
+        x0: x,
+        y0: y.clamp(4, win_h.saturating_sub(LABEL_H + 4).max(4)),
+        x1: (x + pill_w).min(win_w),
+        y1: (y.clamp(4, win_h.saturating_sub(LABEL_H + 4).max(4)) + LABEL_H).min(win_h),
+    }
+}
+
+fn draw_size_pill(dst: &mut [u32], w: u32, h: u32, pill: BoxRect, text: &str, clip: BoxRect) {
+    let s = w as usize;
+    let x0 = pill.x0 as f32;
+    let y0 = pill.y0 as f32;
+    let x1 = pill.x1 as f32;
+    let y1 = pill.y1 as f32;
+    let radius = 8.0_f32.min((y1 - y0) * 0.5);
+    let shadow_area = pill.expand(8, w, h);
+    if let Some(c) = shadow_area.intersect(clip) {
+        for y in c.y0..c.y1 {
+            let py = y as f32 + 0.5;
+            let row = y as usize * s;
+            for x in c.x0..c.x1 {
+                let px = x as f32 + 0.5;
+                let ds = rounded_rect_sdf(px, py - 2.0, x0, y0, x1, y1, radius);
+                let idx = row + x as usize;
+                if ds > -0.5 && ds < 6.0 {
+                    let sh = ((1.0 - (ds + 0.5) / 6.5).max(0.0)).powi(2) * 0.14;
+                    dst[idx] = blend_px(dst[idx], 0x0F, 0x17, 0x2A, sh);
+                }
+                let d = rounded_rect_sdf(px, py, x0, y0, x1, y1, radius);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.004 {
+                    dst[idx] = blend_px(dst[idx], 0xFF, 0xFF, 0xFF, cov * 0.96);
+                }
+                let b_cov = (0.5 - (d + 0.5).abs()).clamp(0.0, 1.0);
+                if b_cov > 0.004 {
+                    dst[idx] = blend_px(dst[idx], 0x0F, 0x17, 0x2A, b_cov * 0.10);
+                }
+            }
+        }
+    }
+    let char_count = text.chars().count() as u32;
+    let text_w = char_count * 7;
+    let mut tx = pill.x0 + (pill.x1.saturating_sub(pill.x0).saturating_sub(text_w)) / 2 + 1;
+    let ty = pill.y0 + (pill.y1.saturating_sub(pill.y0).saturating_sub(7)) / 2;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            let py = ty + ry as u32;
+            if py < clip.y0 || py >= clip.y1 || py >= h {
+                continue;
+            }
+            for rx in 0..5u32 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    let px = tx + rx;
+                    if px >= clip.x0 && px < clip.x1 && px < w {
+                        dst[py as usize * s + px as usize] = 0x001F_2329;
+                    }
+                }
+            }
+        }
+        tx += 7;
+    }
 }
 
 struct SelectorApp {
@@ -212,19 +439,35 @@ impl SelectorApp {
                 .zip(self.current)
                 .and_then(|(a, b)| BoxRect::from_points(a, b, self.win_w, self.win_h))
         });
+        let label_info = if self.frozen.is_none() && self.anchor.is_some() {
+            curr.map(|r| {
+                let txt = format!(
+                    "{}×{}",
+                    r.x1.saturating_sub(r.x0),
+                    r.y1.saturating_sub(r.y0)
+                );
+                let pill = size_label_rect(r, self.win_w, self.win_h, &txt);
+                (pill, txt)
+            })
+        } else {
+            None
+        };
+        let whole = BoxRect {
+            x0: 0,
+            y0: 0,
+            x1: self.win_w,
+            y1: self.win_h,
+        };
         let age = buf.age();
         let full = self.needs_full || age == 0 || age > 2;
         if full {
             buf.copy_from_slice(&self.dim);
             if let Some(r) = curr {
-                let whole = BoxRect {
-                    x0: 0,
-                    y0: 0,
-                    x1: self.win_w,
-                    y1: self.win_h,
-                };
                 blit_rect(&mut buf, &self.orig, self.win_w, r);
-                stroke_rect(&mut buf, self.win_w, self.win_h, r, whole);
+                paint_selection_chrome(&mut buf, &self.dim, self.win_w, self.win_h, r, whole, self.frozen.is_none());
+            }
+            if let Some((pill, ref txt)) = label_info {
+                draw_size_pill(&mut buf, self.win_w, self.win_h, pill, txt, whole);
             }
             self.needs_full = false;
             self.history = [curr, self.history[0]];
@@ -232,10 +475,13 @@ impl SelectorApp {
             return;
         }
         let mut dirty = curr;
+        if let Some((pill, _)) = &label_info {
+            dirty = Some(dirty.map_or(*pill, |d| d.union(*pill)));
+        }
         for past in self.history.iter().take(age as usize).flatten().copied() {
             dirty = Some(dirty.map_or(past, |d| d.union(past)));
         }
-        let Some(dirty) = dirty.map(|d| d.expand(BORDER_W + 2, self.win_w, self.win_h)) else {
+        let Some(dirty) = dirty.map(|d| d.expand(DIRTY_PAD, self.win_w, self.win_h)) else {
             return;
         };
         if self.history[0] == curr && age == 1 {
@@ -246,7 +492,10 @@ impl SelectorApp {
             if let Some(inter) = r.intersect(dirty) {
                 blit_rect(&mut buf, &self.orig, self.win_w, inter);
             }
-            stroke_rect(&mut buf, self.win_w, self.win_h, r, dirty);
+            paint_selection_chrome(&mut buf, &self.dim, self.win_w, self.win_h, r, dirty, self.frozen.is_none());
+        }
+        if let Some((pill, ref txt)) = label_info {
+            draw_size_pill(&mut buf, self.win_w, self.win_h, pill, txt, dirty);
         }
         self.history = [curr, self.history[0]];
         if let Some(rect) = dirty.to_softbuffer() {

@@ -16,6 +16,7 @@ pub enum Icon {
     Image,
     Save,
     Eye,
+    EyeOff,
     Pin,
     PinFilled,
     ExternalLink,
@@ -30,6 +31,7 @@ pub enum Icon {
     Refresh,
     Trash,
     ChevronDown,
+    #[allow(dead_code)]
     ChevronUp,
     ChevronLeft,
 }
@@ -165,6 +167,15 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 frame.stroke(&b.build(), stroke);
                 frame.stroke(&Path::circle(p(8.0, 8.0), 2.0 * s), stroke);
             }
+            Icon::EyeOff => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(p(1.5, 8.0));
+                b.quadratic_curve_to(p(8.0, 2.2), p(14.5, 8.0));
+                b.quadratic_curve_to(p(8.0, 13.8), p(1.5, 8.0));
+                frame.stroke(&b.build(), stroke);
+                frame.stroke(&Path::circle(p(8.0, 8.0), 2.0 * s), stroke);
+                line(&mut frame, 2.5, 2.5, 13.5, 13.5);
+            }
             Icon::Pin => {
                 let mut b = canvas::path::Builder::new();
                 b.move_to(p(9.6, 2.4));
@@ -244,20 +255,31 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 line(&mut frame, 8.2, 8.4, 10.6, 9.8);
             }
             Icon::Settings => {
-                // Classic 8-tooth gear: inner bore + outer rim + 8 evenly spaced radial teeth
-                frame.stroke(&Path::circle(p(8.0, 8.0), 2.1 * s), stroke);
-                frame.stroke(&Path::circle(p(8.0, 8.0), 4.5 * s), stroke);
-                for i in 0..8 {
-                    let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
-                    let (sin_a, cos_a) = angle.sin_cos();
-                    line(
-                        &mut frame,
-                        8.0 + 4.7 * cos_a,
-                        8.0 + 4.7 * sin_a,
-                        8.0 + 6.4 * cos_a,
-                        8.0 + 6.4 * sin_a,
-                    );
+                // Smooth closed-contour 6-tooth Lucide-style gear outline + center bore
+                let mut b = canvas::path::Builder::new();
+                let n = 6usize;
+                let r_out = 6.3_f32;
+                let r_in = 4.55_f32;
+                let step = std::f32::consts::TAU / (n as f32);
+                for i in 0..n {
+                    let base = (i as f32) * step - std::f32::consts::FRAC_PI_2;
+                    let a0 = base - 0.22;
+                    let a1 = base + 0.22;
+                    let a2 = base + 0.36;
+                    let a3 = base + step - 0.36;
+                    let pt = |r: f32, a: f32| p(8.0 + r * a.cos(), 8.0 + r * a.sin());
+                    if i == 0 {
+                        b.move_to(pt(r_out, a0));
+                    } else {
+                        b.line_to(pt(r_out, a0));
+                    }
+                    b.line_to(pt(r_out, a1));
+                    b.line_to(pt(r_in, a2));
+                    b.line_to(pt(r_in, a3));
                 }
+                b.close();
+                frame.stroke(&b.build(), stroke);
+                frame.stroke(&Path::circle(p(8.0, 8.0), 2.0 * s), stroke);
             }
             Icon::Grip => {
                 let r = 1.05 * s;

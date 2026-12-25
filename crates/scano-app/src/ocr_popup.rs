@@ -76,7 +76,7 @@ impl OcrState {
             text_editor(&self.content)
                 .id("ocr-output")
                 .size(body_sz)
-                .line_height(1.5)
+                .line_height(1.65)
                 .padding(Padding {
                     top: 14.0,
                     right: 14.0,

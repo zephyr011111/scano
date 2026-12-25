@@ -140,6 +140,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => theme::app_theme(),
         })
+        .scale_factor(|app: &App, id: window::Id| match app.windows.get(&id) {
+            Some(WindowKind::Settings(_) | WindowKind::Popup(_) | WindowKind::Ocr(_)) => {
+                (app.cfg.general.ui_scale.clamp(75, 150) as f32) / 100.0
+            }
+            _ => 1.0,
+        })
         .subscription(App::subscription)
         .run()?;
     Ok(())
@@ -185,6 +191,9 @@ enum Msg {
     ResizeDrag(window::Id, window::Direction),
     SplitCursor(window::Id, f32),
     SplitRelease(window::Id),
+    SettingsDragMove(window::Id, f32),
+    SettingsDragRelease(window::Id),
+    AnimTick(std::time::Instant),
     Rescaled(window::Id, f32),
     WindowResized(window::Id, iced::Size),
     WindowMaximized(window::Id, bool),
@@ -518,6 +527,18 @@ fn split_drag_events() -> Subscription<Msg> {
     })
 }
 
+fn settings_drag_events() -> Subscription<Msg> {
+    iced::event::listen_with(|event, _, id| match event {
+        Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Msg::SettingsDragMove(id, position.y))
+        }
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Some(Msg::SettingsDragRelease(id))
+        }
+        _ => None,
+    })
+}
+
 pub(crate) fn app_window_icon() -> Option<window::Icon> {
     let (rgba, w, h) = scano_platform::tray::app_icon_rgba(64)?;
     window::icon::from_rgba(rgba, w, h).ok()
@@ -573,12 +594,15 @@ fn sanitize_boot_config(cfg: &mut AppConfig) {
     {
         cfg.screenshot_default_id = first.id.clone();
     }
-    // Ensure active built-in keyless providers are available on existing configs.
+    // Ensure active built-in keyless providers are available on existing configs
+    // unless explicitly disabled by the user.
     for (id, kind) in [
         ("volcengine", scano_core::config::TranslateProviderKind::VolcengineFree),
         ("youdao_web", scano_core::config::TranslateProviderKind::YoudaoWebFree),
     ] {
-        if !cfg.translate_profiles.iter().any(|p| p.provider == kind) {
+        let already_present = cfg.translate_profiles.iter().any(|p| p.provider == kind)
+            || cfg.disabled_translate_profiles.iter().any(|p| p.provider == kind);
+        if !already_present {
             cfg.translate_profiles.push(scano_core::config::Profile::new(id, kind));
         }
     }
@@ -784,15 +808,29 @@ fn window_shell<'a>(
 
 impl App {
     fn subscription(&self) -> Subscription<Msg> {
+        let mut subs = vec![events()];
         let dragging_split = self
             .windows
             .values()
             .any(|w| matches!(w, WindowKind::Popup(p) if p.dragging_split));
         if dragging_split {
-            Subscription::batch([events(), split_drag_events()])
-        } else {
-            events()
+            subs.push(split_drag_events());
         }
+        let dragging_settings = self
+            .windows
+            .values()
+            .any(|w| matches!(w, WindowKind::Settings(s) if s.is_dragging()));
+        if dragging_settings {
+            subs.push(settings_drag_events());
+        }
+        let animating = self
+            .windows
+            .values()
+            .any(|w| matches!(w, WindowKind::Pane(p) if p.is_toolbar_animating()));
+        if animating {
+            subs.push(window::frames().map(Msg::AnimTick));
+        }
+        Subscription::batch(subs)
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
@@ -933,6 +971,7 @@ impl App {
 
     fn apply_pane_doc(&mut self, id: window::Id, doc: Box<pipeline::Document>) {
         if let Some(WindowKind::Pane(p)) = self.windows.get_mut(&id) {
+            let was_none = p.sheet.is_none();
             if let Some(actual_idx) = self
                 .cfg
                 .translate_profiles
@@ -942,6 +981,9 @@ impl App {
                 p.index = actual_idx;
             }
             p.sheet = Some(Sheet::new(doc));
+            if was_none && p.screen.is_some() {
+                p.trigger_toolbar_anim(false);
+            }
             if p.screen.is_none() {
                 p.refresh_scaled();
             }
@@ -1301,6 +1343,23 @@ impl App {
                     s.dragging_split = false;
                 }
             }
+            Msg::SettingsDragMove(id, y) => {
+                if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
+                    s.drag_move(y, &mut self.cfg);
+                }
+            }
+            Msg::SettingsDragRelease(id) => {
+                if let Some(WindowKind::Settings(s)) = self.windows.get_mut(&id) {
+                    s.drag_end(&self.cfg, AppConfig::default_path());
+                }
+            }
+            Msg::AnimTick(now) => {
+                for w in self.windows.values_mut() {
+                    if let WindowKind::Pane(p) = w {
+                        p.tick_toolbar_anim(now);
+                    }
+                }
+            }
             Msg::Captured(ocr, result) => {
                 self.capturing = false;
                 self.capturing_since = None;
@@ -1333,6 +1392,7 @@ impl App {
                         let task = if let Some(region) = region {
                             pane.region = Some(region);
                             pane.loading = true;
+                            pane.trigger_toolbar_anim(true);
                             self.start_stream_task(img, region, ocr, index, move |ev| match ev {
                                 pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
                                 pipeline::StreamEvent::Done(r) => Msg::Done(id, r),
@@ -1702,7 +1762,13 @@ impl App {
                         return self.open_ocr_popup(&t, close_old);
                     }
                     Ok(Output::Image(doc)) => self.apply_pane_doc(id, doc),
-                    Err(e) => { eprintln!("{e}"); p.error = Some(e) }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        p.error = Some(e);
+                        if p.screen.is_some() {
+                            p.trigger_toolbar_anim(false);
+                        }
+                    }
                 }
             }
             Msg::Do(id, Close) => return self.close_window(id),
@@ -1727,10 +1793,11 @@ impl App {
                     Zoom(d) if pinned => return p.zoom(d),
                     Select(region) if !p.loading && p.sheet.is_none() => {
                         if let Some((screen, _)) = &p.screen {
+                            let (screen, ocr, index) = (screen.clone(), p.ocr, p.index);
                             p.region = Some(region);
                             p.error = None;
                             p.loading = true;
-                            let (screen, ocr, index) = (screen.clone(), p.ocr, p.index);
+                            p.trigger_toolbar_anim(true);
                             return self.start_stream_task(screen, region, ocr, index, move |ev| match ev {
                                 pipeline::StreamEvent::Partial(doc) => Msg::Partial(id, doc),
                                 pipeline::StreamEvent::Done(r) => Msg::Done(id, r),

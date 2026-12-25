@@ -117,7 +117,12 @@ pub fn source_short_label(id: &str) -> &str {
         "youdao" => "有道截图",
         "youdao_web" => "有道网页",
         "bilibili" => "B站",
+        "microsoft" => "微软",
+        "yandex" => "Yandex",
         "deepl" => "DeepL",
+        "baidu" => "百度",
+        "tencent" => "腾讯",
+        "aliyun" => "阿里云",
         other if !other.is_empty() => other,
         _ => "自动",
     }
@@ -129,9 +134,29 @@ fn source_display_name(profile: &scano_core::config::TranslateProfile) -> String
         ("volcengine", K::VolcengineFree) => "火山翻译".into(),
         ("bing", K::BingFree) => "必应翻译".into(),
         ("google", K::GoogleFree) => "Google 翻译".into(),
-        ("youdao_web", K::YoudaoWebFree) => "有道翻译".into(),
-        ("bilibili", K::BilibiliFree) => "哔哩哔哩".into(),
+        ("youdao", K::YoudaoFree) => "有道截图".into(),
+        ("youdao_web", K::YoudaoWebFree) => "有道网页翻译".into(),
+        ("bilibili", K::BilibiliFree) => "哔哩哔哩翻译".into(),
+        ("microsoft", K::MicrosoftFree) => "微软翻译".into(),
+        ("yandex", K::YandexFree) => "Yandex 翻译".into(),
         (id, _) => id.to_string(),
+    }
+}
+
+fn format_source_paragraphs(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    if !normalized.contains('\n') || normalized.contains("\n\n") {
+        return normalized;
+    }
+    let lines: Vec<&str> = normalized
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() <= 1 {
+        normalized
+    } else {
+        lines.join("\n\n")
     }
 }
 
@@ -394,7 +419,13 @@ impl PopupState {
     fn start_inner(&mut self, cfg: &AppConfig, include_dict: bool) -> Task<Event> {
         let t_seq = self.translation_seq;
         let d_seq = self.dictionary_seq;
-        let input = self.editor.text().trim().to_owned();
+        let raw_input = self.editor.text();
+        let input = raw_input
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         if input.is_empty() { return Task::none() }
         let request = TranslateRequest {
             from: self.source.clone().unwrap_or_else(|| "auto".into()),
@@ -494,6 +525,13 @@ impl PopupState {
         use Event::*;
         match event {
             Edit(action) => {
+                let action = match action {
+                    text_editor::Action::Edit(text_editor::Edit::Paste(s)) => {
+                        let formatted = format_source_paragraphs(&s);
+                        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(formatted)))
+                    }
+                    other => other,
+                };
                 let edit = action.is_edit();
                 self.editor.perform(action);
                 if edit {
@@ -506,7 +544,7 @@ impl PopupState {
             FocusInput => return iced::widget::operation::focus("popup-input"),
             Start(seq) if seq == self.translation_seq => return self.start(cfg),
             Prefill(value) => {
-                self.editor = text_editor::Content::with_text(&value);
+                self.editor = text_editor::Content::with_text(&format_source_paragraphs(&value));
                 self.show_history = false;
                 self.invalidate();
                 return self.start(cfg)
@@ -1694,7 +1732,7 @@ mod tests {
         assert_eq!(app.windows.len(),1);
         let (&popup_id,WindowKind::Popup(p)) = app.windows.iter().next().unwrap() else { panic!() };
         assert!(p.pinned);
-        assert_eq!(p.editor.text(),"first\nsecond");
+        assert_eq!(p.editor.text(),"first\n\nsecond");
         assert_eq!(p.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),["volcengine"]);
         assert!(p.cards.iter().all(|c| matches!(c.status,Status::Loading)));
         let _ = app.update(Msg::Popup(popup_id,Event::Blur));

@@ -6,6 +6,7 @@
 
 pub mod color;
 pub mod geometry;
+pub mod ui_paint;
 
 #[cfg(windows)]
 pub mod capture;

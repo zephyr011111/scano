@@ -12,6 +12,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc, Arc, Once,
 };
+use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -19,12 +20,11 @@ use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HBITMAP,
-    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode, SetTextColor, UpdateWindow,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+    FW_BOLD, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,22 +34,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetMessageW, GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    MF_CHECKED, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, MF_CHECKED, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::color::dim_bgra;
 use crate::geometry::PhysicalRect;
+use crate::ui_paint::{
+    draw_sdf_capsule_bgra, draw_sdf_shadow_rect_bgra, paint_lumine_selection_bgra,
+    place_size_label, ToolbarAnimState, ACCENT_SOFT_RGB, DANGER_SOFT_RGB, FLOAT_BG_RGB,
+    FLOAT_BORDER_RGB, FLOAT_DIVIDER_RGB, FLOAT_HOVER_RGB,
+};
 
 const CLASS_NAME: PCWSTR = w!("Scano.Win32OverlayHost");
 const WM_SCANO_CMD: u32 = WM_APP + 2;
-const BORDER_W: i32 = 2;
-/// Selection border color in BGRA (`#2563EB`).
-const BORDER_BGRA: [u8; 4] = [0xEB, 0x63, 0x25, 0xFF];
+const ANIM_TIMER_ID: usize = 1;
+const ANIM_INTERVAL_MS: u32 = 10;
 
 static REGISTER_ONCE: Once = Once::new();
 
@@ -279,11 +284,17 @@ struct HostState {
     anchor: Option<(i32, i32)>,
     current: Option<(i32, i32)>,
     prev_rect: Option<PhysicalRect>,
+    prev_label: Option<PhysicalRect>,
     selected_rect: Option<PhysicalRect>,
     stage: Stage,
     buttons: Vec<ToolButton>,
+    separators: Vec<i32>,
     hovered_btn: Option<usize>,
     bar_rect: Option<PhysicalRect>,
+    bar_anim: ToolbarAnimState,
+    anim_last_tick: Option<Instant>,
+    anim_timer_active: bool,
+    bar_below: bool,
     font_regular: HFONT,
     font_bold: HFONT,
     event_tx: mpsc::Sender<OverlayEvent>,
@@ -366,61 +377,6 @@ fn blit_region_bgra(
     }
 }
 
-fn stroke_bgra(
-    dst: &mut [u8],
-    stride: usize,
-    max_h: i32,
-    max_w: i32,
-    r: PhysicalRect,
-    clip: PhysicalRect,
-) {
-    let mut fill = |x0: i32, y0: i32, x1: i32, y1: i32| {
-        let band = PhysicalRect::from_ltrb(
-            x0.clamp(0, max_w),
-            y0.clamp(0, max_h),
-            x1.clamp(0, max_w),
-            y1.clamp(0, max_h),
-        );
-        if let Some(c) = band.intersect(&clip) {
-            for y in c.y as usize..c.bottom() as usize {
-                let row = y * stride;
-                for x in c.x as usize..c.right() as usize {
-                    let off = row + x * 4;
-                    dst[off..off + 4].copy_from_slice(&BORDER_BGRA);
-                }
-            }
-        }
-    };
-    let x0 = r.x - BORDER_W;
-    let y0 = r.y - BORDER_W;
-    let x1 = r.right() + BORDER_W;
-    let y1 = r.bottom() + BORDER_W;
-    fill(x0, y0, x1, r.y);
-    fill(x0, r.bottom(), x1, y1);
-    fill(x0, r.y, r.x, r.bottom());
-    fill(r.right(), r.y, x1, r.bottom());
-}
-
-fn draw_round_box(
-    hdc: HDC,
-    r: PhysicalRect,
-    radius: i32,
-    fill: COLORREF,
-    border: COLORREF,
-) {
-    unsafe {
-        let brush: HBRUSH = CreateSolidBrush(fill);
-        let pen: HPEN = CreatePen(PS_SOLID, 1, border);
-        let old_b = SelectObject(hdc, brush);
-        let old_p = SelectObject(hdc, pen);
-        let _ = RoundRect(hdc, r.x, r.y, r.right(), r.bottom(), radius, radius);
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(brush);
-        let _ = DeleteObject(pen);
-    }
-}
-
 fn draw_centered_text(hdc: HDC, font: HFONT, r: PhysicalRect, text: &str, color: COLORREF) {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     let mut rc = RECT {
@@ -440,6 +396,58 @@ fn draw_centered_text(hdc: HDC, font: HFONT, r: PhysicalRect, text: &str, color:
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         SelectObject(hdc, old_f);
+    }
+}
+
+fn copy_region_snapshot(src: &[u8], buf_w: u32, buf_h: u32, rect: PhysicalRect) -> (PhysicalRect, Vec<u8>) {
+    let full = PhysicalRect::from_ltrb(0, 0, buf_w as i32, buf_h as i32);
+    let r = rect.intersect(&full).unwrap_or(full);
+    let stride = buf_w as usize * 4;
+    let row_bytes = r.width as usize * 4;
+    let mut out = vec![0u8; row_bytes * r.height as usize];
+    for dy in 0..r.height as usize {
+        let s_off = (r.y as usize + dy) * stride + r.x as usize * 4;
+        let d_off = dy * row_bytes;
+        out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+    (r, out)
+}
+
+fn blend_snapshot_opacity(
+    dst: &mut [u8],
+    snap_rect: PhysicalRect,
+    snap: &[u8],
+    buf_w: u32,
+    buf_h: u32,
+    opacity: f32,
+) {
+    let a = opacity.clamp(0.0, 1.0);
+    if a >= 0.998 {
+        return;
+    }
+    let _ = buf_h;
+    let stride = buf_w as usize * 4;
+    let snap_stride = snap_rect.width as usize * 4;
+    if a <= 0.002 {
+        for dy in 0..snap_rect.height as usize {
+            let d_off = (snap_rect.y as usize + dy) * stride + snap_rect.x as usize * 4;
+            let s_off = dy * snap_stride;
+            dst[d_off..d_off + snap_stride].copy_from_slice(&snap[s_off..s_off + snap_stride]);
+        }
+        return;
+    }
+    let inv = 1.0 - a;
+    for dy in 0..snap_rect.height as usize {
+        let d_row = (snap_rect.y as usize + dy) * stride + snap_rect.x as usize * 4;
+        let s_row = dy * snap_stride;
+        for dx in 0..snap_rect.width as usize {
+            let d = d_row + dx * 4;
+            let s = s_row + dx * 4;
+            dst[d] = (dst[d] as f32 * a + snap[s] as f32 * inv).round() as u8;
+            dst[d + 1] = (dst[d + 1] as f32 * a + snap[s + 1] as f32 * inv).round() as u8;
+            dst[d + 2] = (dst[d + 2] as f32 * a + snap[s + 2] as f32 * inv).round() as u8;
+            dst[d + 3] = 255;
+        }
     }
 }
 
@@ -463,26 +471,97 @@ impl HostState {
 
     fn update_selection_dirty(&mut self, hwnd: HWND) {
         let curr = self.current_rect();
-        let dirty = match (self.prev_rect, curr) {
-            (None, None) => return,
-            (Some(p), None) => p,
-            (None, Some(c)) => c,
-            (Some(p), Some(c)) => p.union(&c),
-        }
-        .expand_clamped(BORDER_W + 2, self.width, self.height);
+        let curr_label = if self.anchor.is_some() {
+            curr.map(|r| {
+                let text = format!("{} × {}", r.width, r.height);
+                let pill_w = self.sp((text.chars().count() as f32 * 7.6 + 18.0).max(72.0));
+                let pill_h = self.sp(26.0);
+                let gap = self.sp(6.0);
+                (
+                    place_size_label(r, self.width as i32, self.height as i32, pill_w, pill_h, gap),
+                    text,
+                )
+            })
+        } else {
+            None
+        };
 
-        let stride = self.width as usize * 4;
-        let dst = self.buf.pixels_mut();
-        blit_bgra(dst, &self.dim, stride, dirty);
-        if let Some(r) = curr {
-            if let Some(inter) = r.intersect(&dirty) {
-                blit_bgra(dst, &self.orig, stride, inter);
+        let pad = self.sp(18.0);
+        let mut dirty: Option<PhysicalRect> = None;
+        let mut merge = |r: PhysicalRect| {
+            let expanded = r.expand_clamped(pad, self.width, self.height);
+            dirty = Some(match dirty {
+                Some(d) => d.union(&expanded),
+                None => expanded,
+            });
+        };
+        if let Some(p) = self.prev_rect {
+            merge(p);
+        }
+        if let Some(c) = curr {
+            merge(c);
+        }
+        if let Some(pl) = self.prev_label {
+            merge(pl);
+        }
+        if let Some((cl, _)) = curr_label.as_ref() {
+            merge(*cl);
+        }
+
+        if let Some(d) = dirty {
+            let stride = self.width as usize * 4;
+            {
+                let dst = self.buf.pixels_mut();
+                blit_bgra(dst, &self.dim, stride, d);
+                if let Some(r) = curr {
+                    if let Some(inter) = r.intersect(&d) {
+                        blit_bgra(dst, &self.orig, stride, inter);
+                    }
+                    paint_lumine_selection_bgra(
+                        dst,
+                        &self.dim,
+                        self.width,
+                        self.height,
+                        r,
+                        d,
+                        self.scale,
+                        true,
+                    );
+                }
+                if let Some((pill, _)) = curr_label.as_ref() {
+                    let r = (8.0 * self.scale).min(pill.height as f32 * 0.5);
+                    draw_sdf_shadow_rect_bgra(
+                        dst,
+                        self.width,
+                        self.height,
+                        *pill,
+                        r,
+                        2.0 * self.scale,
+                        6.0 * self.scale,
+                        0.14,
+                    );
+                    draw_sdf_capsule_bgra(
+                        dst,
+                        self.width,
+                        self.height,
+                        *pill,
+                        r,
+                        FLOAT_BG_RGB,
+                        0.96,
+                        Some((FLOAT_BORDER_RGB, 0.10)),
+                    );
+                }
             }
-            stroke_bgra(dst, stride, self.height as i32, self.width as i32, r, dirty);
+            if let Some((pill, ref text)) = curr_label {
+                draw_centered_text(self.buf.mem_dc, self.font_regular, pill, text, rgb(0x1F, 0x23, 0x29));
+            }
+            self.prev_rect = curr;
+            self.prev_label = curr_label.as_ref().map(|(r, _)| *r);
+            self.present_dirty(hwnd, d);
+        } else {
+            self.prev_rect = curr;
+            self.prev_label = None;
         }
-        self.prev_rect = curr;
-
-        self.present_dirty(hwnd, dirty);
     }
 
     fn present_dirty(&self, hwnd: HWND, dirty: PhysicalRect) {
@@ -498,30 +577,79 @@ impl HostState {
         }
     }
 
+    fn ensure_anim_timer(&mut self, hwnd: HWND) {
+        let need = self.bar_anim.is_animating();
+        if need && !self.anim_timer_active {
+            self.anim_last_tick = Some(Instant::now());
+            unsafe {
+                SetTimer(hwnd, ANIM_TIMER_ID, ANIM_INTERVAL_MS, None);
+            }
+            self.anim_timer_active = true;
+        } else if !need && self.anim_timer_active {
+            unsafe {
+                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            }
+            self.anim_timer_active = false;
+            self.anim_last_tick = None;
+        }
+    }
+
+    fn trigger_bar_anim(&mut self, hwnd: HWND, initial: bool) {
+        if let Some(bar) = self.bar_rect {
+            let offset = if self.bar_below {
+                -self.sp(if initial { 14.0 } else { 6.0 }) as f32
+            } else {
+                self.sp(if initial { 14.0 } else { 6.0 }) as f32
+            };
+            if initial {
+                self.bar_anim
+                    .start_emergence(bar.x as f32, bar.y as f32, offset);
+            } else {
+                self.bar_anim
+                    .retarget_glide(bar.x as f32, bar.y as f32, 0.38, offset);
+            }
+            self.ensure_anim_timer(hwnd);
+        }
+    }
+
+    fn place_bar_rect(&mut self, sel: PhysicalRect, total_w: i32, bar_h: i32) -> (i32, i32) {
+        let margin = self.sp(8.0);
+        let sel_cx = sel.x + sel.width as i32 / 2;
+        let x = (sel_cx - total_w / 2)
+            .clamp(margin, (self.width as i32 - total_w - margin).max(margin));
+        let (y, below) = if sel.bottom() + bar_h + margin <= self.height as i32 {
+            (sel.bottom() + margin, true)
+        } else if sel.y >= bar_h + margin {
+            (sel.y - bar_h - margin, false)
+        } else {
+            (
+                (sel.bottom() - bar_h - self.sp(12.0))
+                    .clamp(margin, (self.height as i32 - bar_h - margin).max(margin)),
+                false,
+            )
+        };
+        self.bar_below = below;
+        (x, y)
+    }
+
     fn recompute_bar(&mut self, sel: PhysicalRect) {
         self.buttons.clear();
+        self.separators.clear();
         self.bar_rect = None;
         let pad_x = self.sp(8.0);
         let pad_y = self.sp(5.0);
         let gap = self.sp(4.0);
+        let sep_w = self.sp(9.0);
         let btn_h = self.sp(28.0);
         let bar_h = btn_h + pad_y * 2;
-        let margin = self.sp(8.0);
 
         match &self.stage {
             Stage::Selecting => {}
             Stage::Loading(msg) => {
-                let w = self.sp((msg.chars().count().max(4) as f32) * 14.0 + 36.0)
-                    .min(self.width as i32 - margin * 2);
-                let x = (sel.x + (sel.width as i32 - w) / 2)
-                    .clamp(margin, (self.width as i32 - w - margin).max(margin));
-                let y = if sel.bottom() + bar_h + margin <= self.height as i32 {
-                    sel.bottom() + margin
-                } else if sel.y >= bar_h + margin {
-                    sel.y - bar_h - margin
-                } else {
-                    (sel.y + (sel.height as i32 - bar_h) / 2).clamp(margin, self.height as i32 - bar_h - margin)
-                };
+                let w = self
+                    .sp((msg.chars().count().max(4) as f32) * 14.0 + 36.0)
+                    .min(self.width as i32 - self.sp(16.0));
+                let (x, y) = self.place_bar_rect(sel, w, bar_h);
                 self.bar_rect = Some(PhysicalRect::from_ltrb(x, y, x + w, y + bar_h));
             }
             Stage::Error(_) => {
@@ -532,14 +660,7 @@ impl HostState {
                 let total_w = pad_x * 2
                     + specs.iter().map(|s| self.sp(s.3)).sum::<i32>()
                     + gap * (specs.len() as i32 - 1);
-                let x = sel
-                    .x
-                    .clamp(margin, (self.width as i32 - total_w - margin).max(margin));
-                let y = if sel.bottom() + bar_h + margin <= self.height as i32 {
-                    sel.bottom() + margin
-                } else {
-                    (sel.y - bar_h - margin).max(margin)
-                };
+                let (x, y) = self.place_bar_rect(sel, total_w, bar_h);
                 self.bar_rect = Some(PhysicalRect::from_ltrb(x, y, x + total_w, y + bar_h));
                 let mut cx = x + pad_x;
                 for (label, action, active, w_log) in specs {
@@ -569,57 +690,83 @@ impl HostState {
                     "查看原文"
                 };
                 let switch_w = (switch_label.chars().count() as f32 * 11.5 + 24.0).clamp(66.0, 140.0);
-                let specs: Vec<(String, OverlayAction, bool, f32)> = vec![
-                    (compare_label.into(), OverlayAction::ToggleCompare, *show_original, 68.0),
-                    (switch_label, OverlayAction::SwitchEngine, false, switch_w),
-                    ("复制译文".into(), OverlayAction::CopyText, false, 68.0),
-                    ("复制原文".into(), OverlayAction::CopySource, false, 68.0),
-                    ("保存图片".into(), OverlayAction::Save, false, 68.0),
-                    ("贴图".into(), OverlayAction::Pin, false, 48.0),
-                    ("窗口".into(), OverlayAction::ToPopup, false, 48.0),
-                    ("×".into(), OverlayAction::Close, false, 34.0),
+                enum Item {
+                    Btn(String, OverlayAction, bool, f32),
+                    Sep,
+                }
+                let items = vec![
+                    Item::Btn(compare_label.into(), OverlayAction::ToggleCompare, *show_original, 68.0),
+                    Item::Btn(switch_label, OverlayAction::SwitchEngine, false, switch_w),
+                    Item::Sep,
+                    Item::Btn("复制译文".into(), OverlayAction::CopyText, false, 68.0),
+                    Item::Btn("复制原文".into(), OverlayAction::CopySource, false, 68.0),
+                    Item::Btn("保存图片".into(), OverlayAction::Save, false, 68.0),
+                    Item::Sep,
+                    Item::Btn("贴图".into(), OverlayAction::Pin, false, 48.0),
+                    Item::Btn("窗口".into(), OverlayAction::ToPopup, false, 48.0),
+                    Item::Sep,
+                    Item::Btn("×".into(), OverlayAction::Close, false, 30.0),
                 ];
-                let total_w = pad_x * 2
-                    + specs.iter().map(|s| self.sp(s.3)).sum::<i32>()
-                    + gap * (specs.len() as i32 - 1);
-                let x = sel
-                    .x
-                    .clamp(margin, (self.width as i32 - total_w - margin).max(margin));
-                let y = if sel.bottom() + bar_h + margin <= self.height as i32 {
-                    sel.bottom() + margin
-                } else {
-                    (sel.y - bar_h - margin).max(margin)
-                };
+                let mut total_w = pad_x * 2;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        total_w += gap;
+                    }
+                    match item {
+                        Item::Btn(_, _, _, w_log) => total_w += self.sp(*w_log),
+                        Item::Sep => total_w += sep_w,
+                    }
+                }
+                let (x, y) = self.place_bar_rect(sel, total_w, bar_h);
                 self.bar_rect = Some(PhysicalRect::from_ltrb(x, y, x + total_w, y + bar_h));
                 let mut cx = x + pad_x;
-                for (label, action, active, w_log) in specs {
-                    let bw = self.sp(w_log);
-                    self.buttons.push(ToolButton {
-                        rect: PhysicalRect::from_ltrb(cx, y + pad_y, cx + bw, y + pad_y + btn_h),
-                        label,
-                        action,
-                        active,
-                    });
-                    cx += bw + gap;
+                for (i, item) in items.into_iter().enumerate() {
+                    if i > 0 {
+                        cx += gap;
+                    }
+                    match item {
+                        Item::Btn(label, action, active, w_log) => {
+                            let bw = self.sp(w_log);
+                            self.buttons.push(ToolButton {
+                                rect: PhysicalRect::from_ltrb(cx, y + pad_y, cx + bw, y + pad_y + btn_h),
+                                label,
+                                action,
+                                active,
+                            });
+                            cx += bw;
+                        }
+                        Item::Sep => {
+                            self.separators.push(cx + sep_w / 2);
+                            cx += sep_w;
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn redraw_stage(&mut self, hwnd: HWND) {
+    fn redraw_stage(&mut self, hwnd: HWND, trigger_anim: Option<bool>) {
         let Some(sel) = self.selected_rect else {
             return;
         };
         let old_bar = self.bar_rect;
+        let old_render_pad = self.sp(48.0);
         self.recompute_bar(sel);
+        if let Some(initial) = trigger_anim {
+            self.trigger_bar_anim(hwnd, initial);
+        }
 
         let full = PhysicalRect::from_ltrb(0, 0, self.width as i32, self.height as i32);
-        let mut dirty = sel.expand_clamped(BORDER_W + 2, self.width, self.height);
+        let mut dirty = sel.expand_clamped(self.sp(20.0), self.width, self.height);
+        if let Some(pl) = self.prev_label {
+            dirty = dirty.union(&pl.expand_clamped(self.sp(12.0), self.width, self.height));
+            self.prev_label = None;
+        }
         if let Some(b) = old_bar {
-            dirty = dirty.union(&b.expand_clamped(self.sp(40.0), self.width, self.height));
+            dirty = dirty.union(&b.expand_clamped(old_render_pad, self.width, self.height));
         }
         if let Some(b) = self.bar_rect {
-            dirty = dirty.union(&b.expand_clamped(self.sp(40.0), self.width, self.height));
+            dirty = dirty.union(&b.expand_clamped(old_render_pad, self.width, self.height));
         }
         dirty = dirty.intersect(&full).unwrap_or(full);
 
@@ -652,78 +799,216 @@ impl HostState {
                     }
                 }
             }
-            stroke_bgra(dst, stride, self.height as i32, self.width as i32, sel, dirty);
+            paint_lumine_selection_bgra(
+                dst,
+                &self.dim,
+                self.width,
+                self.height,
+                sel,
+                dirty,
+                self.scale,
+                false,
+            );
         }
 
-        // Paint Ivory Tide floating bar onto the offscreen DIB DC before single BitBlt.
-        let hdc = self.buf.mem_dc;
-        let radius = self.sp(14.0);
-        let btn_radius = self.sp(10.0);
-        let bar_bg = rgb(0x1F, 0x1E, 0x1B);
-        let bar_border = rgb(0x3D, 0x3A, 0x34);
-        let btn_hover = rgb(0x33, 0x31, 0x2C);
-        let btn_active = rgb(0xFA, 0xF8, 0xF3);
-        let text_light = rgb(0xFA, 0xF8, 0xF3);
-        let text_dark = rgb(0x1F, 0x1E, 0x1B);
-        let err_text = rgb(0xFC, 0xA5, 0xA5);
+        // Paint Miuix Light floating capsule onto DIB before single BitBlt.
+        let text_ink = rgb(0x1F, 0x23, 0x29);
+        let text_active = rgb(0x34, 0x82, 0xFF);
+        let text_danger = rgb(0xE9, 0x46, 0x34);
+        let text_glyph = rgb(0x4E, 0x59, 0x69);
 
-        if let Some(bar) = self.bar_rect {
-            draw_round_box(hdc, bar, radius, bar_bg, bar_border);
+        if let Some(target_bar) = self.bar_rect {
+            let dy = if self.bar_anim.initialized {
+                (self.bar_anim.render_y - self.bar_anim.target_y).round() as i32
+            } else {
+                0
+            };
+            let opacity = if self.bar_anim.initialized {
+                self.bar_anim.opacity
+            } else {
+                1.0
+            };
+            let bar = PhysicalRect::from_ltrb(
+                target_bar.x,
+                target_bar.y + dy,
+                target_bar.right(),
+                target_bar.bottom() + dy,
+            );
+            let bar_r = (12.0 * self.scale).min(bar.height as f32 * 0.5);
+            let snap_pad = self.sp(18.0);
+            let snap_bounds = bar.expand_clamped(snap_pad, self.width, self.height);
+            let (snap_rc, snap_buf) = if opacity < 0.998 {
+                copy_region_snapshot(self.buf.pixels_mut(), self.width, self.height, snap_bounds)
+            } else {
+                (snap_bounds, Vec::new())
+            };
+
+            {
+                let dst = self.buf.pixels_mut();
+                draw_sdf_shadow_rect_bgra(
+                    dst,
+                    self.width,
+                    self.height,
+                    bar,
+                    bar_r,
+                    3.0 * self.scale,
+                    10.0 * self.scale,
+                    0.14,
+                );
+                draw_sdf_capsule_bgra(
+                    dst,
+                    self.width,
+                    self.height,
+                    bar,
+                    bar_r,
+                    FLOAT_BG_RGB,
+                    0.97,
+                    Some((FLOAT_BORDER_RGB, 0.09)),
+                );
+                if matches!(self.stage, Stage::Ready { .. }) {
+                    let sep_h = self.sp(14.0);
+                    let sep_y = bar.y + (bar.height as i32 - sep_h) / 2;
+                    for &sx in &self.separators {
+                        let sep_rc = PhysicalRect::from_ltrb(sx, sep_y, sx + 1, sep_y + sep_h);
+                        draw_sdf_capsule_bgra(
+                            dst,
+                            self.width,
+                            self.height,
+                            sep_rc,
+                            0.0,
+                            FLOAT_DIVIDER_RGB,
+                            1.0,
+                            None,
+                        );
+                    }
+                }
+                for (idx, btn) in self.buttons.iter().enumerate() {
+                    let brc = PhysicalRect::from_ltrb(
+                        btn.rect.x,
+                        btn.rect.y + dy,
+                        btn.rect.right(),
+                        btn.rect.bottom() + dy,
+                    );
+                    let br = (8.0 * self.scale).min(brc.height as f32 * 0.5);
+                    let is_close = matches!(btn.action, OverlayAction::Close);
+                    if btn.active {
+                        draw_sdf_capsule_bgra(
+                            dst,
+                            self.width,
+                            self.height,
+                            brc,
+                            br,
+                            ACCENT_SOFT_RGB,
+                            1.0,
+                            None,
+                        );
+                    } else if self.hovered_btn == Some(idx) {
+                        let fill = if is_close { DANGER_SOFT_RGB } else { FLOAT_HOVER_RGB };
+                        draw_sdf_capsule_bgra(
+                            dst,
+                            self.width,
+                            self.height,
+                            brc,
+                            br,
+                            fill,
+                            1.0,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            let hdc = self.buf.mem_dc;
             match &self.stage {
                 Stage::Loading(msg) => {
-                    draw_centered_text(hdc, self.font_bold, bar, msg, text_light);
+                    draw_centered_text(hdc, self.font_regular, bar, msg, text_ink);
                 }
                 Stage::Ready { status, .. } => {
                     for (idx, btn) in self.buttons.iter().enumerate() {
-                        if btn.active {
-                            draw_round_box(hdc, btn.rect, btn_radius, btn_active, btn_active);
-                            draw_centered_text(hdc, self.font_bold, btn.rect, &btn.label, text_dark);
+                        let brc = PhysicalRect::from_ltrb(
+                            btn.rect.x,
+                            btn.rect.y + dy,
+                            btn.rect.right(),
+                            btn.rect.bottom() + dy,
+                        );
+                        let is_close = matches!(btn.action, OverlayAction::Close);
+                        let color = if btn.active {
+                            text_active
+                        } else if is_close && self.hovered_btn == Some(idx) {
+                            text_danger
+                        } else if is_close {
+                            text_glyph
                         } else {
-                            if self.hovered_btn == Some(idx) {
-                                draw_round_box(hdc, btn.rect, btn_radius, btn_hover, btn_hover);
-                            }
-                            draw_centered_text(hdc, self.font_regular, btn.rect, &btn.label, text_light);
-                        }
+                            text_ink
+                        };
+                        let font = if btn.active { self.font_bold } else { self.font_regular };
+                        draw_centered_text(hdc, font, brc, &btn.label, color);
                     }
                     if let Some(st) = status {
                         let st_h = self.sp(26.0);
                         let st_w = self.sp((st.chars().count().max(4) as f32) * 12.0 + 24.0);
-                        let st_y = if bar.y > st_h + self.sp(6.0) {
-                            bar.y - st_h - self.sp(6.0)
+                        let st_y = if target_bar.y > st_h + self.sp(8.0) {
+                            target_bar.y - st_h - self.sp(8.0)
                         } else {
-                            bar.bottom() + self.sp(6.0)
+                            target_bar.bottom() + self.sp(8.0)
                         };
-                        let st_rc = PhysicalRect::from_ltrb(bar.x, st_y, (bar.x + st_w).min(self.width as i32 - 8), st_y + st_h);
-                        draw_round_box(hdc, st_rc, self.sp(10.0), bar_bg, bar_border);
-                        draw_centered_text(hdc, self.font_regular, st_rc, st, text_light);
+                        let st_rc = PhysicalRect::from_ltrb(
+                            target_bar.x,
+                            st_y,
+                            (target_bar.x + st_w).min(self.width as i32 - 8),
+                            st_y + st_h,
+                        );
+                        let dst = self.buf.pixels_mut();
+                        let sr = (8.0 * self.scale).min(st_rc.height as f32 * 0.5);
+                        draw_sdf_shadow_rect_bgra(dst, self.width, self.height, st_rc, sr, 2.0 * self.scale, 8.0 * self.scale, 0.14);
+                        draw_sdf_capsule_bgra(dst, self.width, self.height, st_rc, sr, FLOAT_BG_RGB, 0.97, Some((FLOAT_BORDER_RGB, 0.09)));
+                        draw_centered_text(hdc, self.font_regular, st_rc, st, text_ink);
                     }
                 }
                 Stage::Error(err) => {
-                    for (idx, btn) in self.buttons.iter().enumerate() {
-                        if self.hovered_btn == Some(idx) {
-                            draw_round_box(hdc, btn.rect, btn_radius, btn_hover, btn_hover);
-                        }
-                        draw_centered_text(hdc, self.font_regular, btn.rect, &btn.label, text_light);
+                    for btn in &self.buttons {
+                        let brc = PhysicalRect::from_ltrb(
+                            btn.rect.x,
+                            btn.rect.y + dy,
+                            btn.rect.right(),
+                            btn.rect.bottom() + dy,
+                        );
+                        draw_centered_text(hdc, self.font_regular, brc, &btn.label, text_ink);
                     }
                     let msg: String = err.chars().take(48).collect();
                     let err_h = self.sp(28.0);
-                    let err_w = self.sp((msg.chars().count().max(6) as f32) * 11.0 + 28.0)
+                    let err_w = self
+                        .sp((msg.chars().count().max(6) as f32) * 11.0 + 28.0)
                         .min(self.width as i32 - 16);
-                    let err_y = if bar.y > err_h + self.sp(6.0) {
-                        bar.y - err_h - self.sp(6.0)
+                    let err_y = if target_bar.y > err_h + self.sp(8.0) {
+                        target_bar.y - err_h - self.sp(8.0)
                     } else {
-                        bar.bottom() + self.sp(6.0)
+                        target_bar.bottom() + self.sp(8.0)
                     };
                     let err_rc = PhysicalRect::from_ltrb(
-                        bar.x,
+                        target_bar.x,
                         err_y,
-                        (bar.x + err_w).min(self.width as i32 - 8),
+                        (target_bar.x + err_w).min(self.width as i32 - 8),
                         err_y + err_h,
                     );
-                    draw_round_box(hdc, err_rc, self.sp(10.0), bar_bg, bar_border);
-                    draw_centered_text(hdc, self.font_regular, err_rc, &msg, err_text);
+                    let dst = self.buf.pixels_mut();
+                    let er = (8.0 * self.scale).min(err_rc.height as f32 * 0.5);
+                    draw_sdf_shadow_rect_bgra(dst, self.width, self.height, err_rc, er, 2.0 * self.scale, 8.0 * self.scale, 0.14);
+                    draw_sdf_capsule_bgra(dst, self.width, self.height, err_rc, er, FLOAT_BG_RGB, 0.97, Some((FLOAT_BORDER_RGB, 0.09)));
+                    draw_centered_text(hdc, self.font_regular, err_rc, &msg, text_danger);
                 }
                 Stage::Selecting => {}
+            }
+
+            if !snap_buf.is_empty() {
+                blend_snapshot_opacity(
+                    self.buf.pixels_mut(),
+                    snap_rc,
+                    &snap_buf,
+                    self.width,
+                    self.height,
+                    opacity,
+                );
             }
         }
 
@@ -737,6 +1022,12 @@ impl HostState {
     }
 
     fn emit_close(&mut self, hwnd: HWND) {
+        if self.anim_timer_active {
+            unsafe {
+                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            }
+            self.anim_timer_active = false;
+        }
         if !self.closed_emitted {
             self.closed_emitted = true;
             let _ = self.event_tx.send(OverlayEvent::Closed);
@@ -746,11 +1037,14 @@ impl HostState {
 
     fn process_commands(&mut self, hwnd: HWND) {
         let mut need_redraw = false;
+        let mut trigger_anim: Option<bool> = None;
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 OverlayCommand::SetLoading(msg) => {
+                    let initial = matches!(self.stage, Stage::Selecting);
                     self.stage = Stage::Loading(msg);
                     self.hovered_btn = None;
+                    trigger_anim = Some(initial);
                     need_redraw = true;
                 }
                 OverlayCommand::SetRendered {
@@ -760,6 +1054,7 @@ impl HostState {
                     engine_label,
                     engines,
                 } => {
+                    let was_ready = matches!(self.stage, Stage::Ready { .. });
                     self.stage = Stage::Ready {
                         translated_bgra: bgra,
                         width,
@@ -770,11 +1065,15 @@ impl HostState {
                         status: None,
                     };
                     self.hovered_btn = None;
+                    if !was_ready {
+                        trigger_anim = Some(false);
+                    }
                     need_redraw = true;
                 }
                 OverlayCommand::SetError(err) => {
                     self.stage = Stage::Error(err);
                     self.hovered_btn = None;
+                    trigger_anim = Some(false);
                     need_redraw = true;
                 }
                 OverlayCommand::SetStatus(msg) => {
@@ -790,7 +1089,7 @@ impl HostState {
             }
         }
         if need_redraw {
-            self.redraw_stage(hwnd);
+            self.redraw_stage(hwnd, trigger_anim);
         }
     }
 }
@@ -841,6 +1140,21 @@ unsafe extern "system" fn wnd_proc(
     };
 
     match msg {
+        WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+            let now = Instant::now();
+            let dt = state
+                .anim_last_tick
+                .map_or(0.016, |t| now.duration_since(t).as_secs_f32());
+            state.anim_last_tick = Some(now);
+            let moved = state.bar_anim.step(dt);
+            if moved {
+                state.redraw_stage(hwnd, None);
+            }
+            if !state.bar_anim.is_animating() {
+                state.ensure_anim_timer(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_SCANO_CMD => {
             state.process_commands(hwnd);
             LRESULT(0)
@@ -891,7 +1205,7 @@ unsafe extern "system" fn wnd_proc(
                     OverlayAction::ToggleCompare => {
                         if let Stage::Ready { show_original, .. } = &mut state.stage {
                             *show_original = !*show_original;
-                            state.redraw_stage(hwnd);
+                            state.redraw_stage(hwnd, None);
                         }
                         let _ = state.event_tx.send(OverlayEvent::Action(action));
                     }
@@ -962,7 +1276,7 @@ unsafe extern "system" fn wnd_proc(
                 let next_hover = state.hit_button(pt.0, pt.1);
                 if next_hover != state.hovered_btn {
                     state.hovered_btn = next_hover;
-                    state.redraw_stage(hwnd);
+                    state.redraw_stage(hwnd, None);
                 }
             }
             LRESULT(0)
@@ -974,7 +1288,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(r) = rect.filter(|r| r.width >= 4 && r.height >= 4) {
                 state.selected_rect = Some(r);
                 state.stage = Stage::Loading(state.loading_label.clone());
-                state.redraw_stage(hwnd);
+                state.redraw_stage(hwnd, Some(true));
                 let _ = state.event_tx.send(OverlayEvent::Selected {
                     region: [r.x as u32, r.y as u32, r.width, r.height],
                 });
@@ -998,7 +1312,7 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN if wparam.0 as u16 == VK_SPACE.0 => {
             if let Stage::Ready { show_original, .. } = &mut state.stage {
                 *show_original = !*show_original;
-                state.redraw_stage(hwnd);
+                state.redraw_stage(hwnd, None);
                 let _ = state
                     .event_tx
                     .send(OverlayEvent::Action(OverlayAction::ToggleCompare));
@@ -1140,11 +1454,17 @@ fn run_host_thread(
         anchor: None,
         current: None,
         prev_rect: None,
+        prev_label: None,
         selected_rect: None,
         stage: Stage::Selecting,
         buttons: Vec::new(),
+        separators: Vec::new(),
         hovered_btn: None,
         bar_rect: None,
+        bar_anim: ToolbarAnimState::default(),
+        anim_last_tick: None,
+        anim_timer_active: false,
+        bar_below: true,
         font_regular: create_ui_font(font_px, false),
         font_bold: create_ui_font(font_px, true),
         event_tx,
