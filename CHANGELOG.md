@@ -2,6 +2,15 @@
 
 所有重要版本变更记录均按时间倒序整理于此。
 
+## [1.1.5] - 2026-12-25
+
+### 关键修复（Windows 本地极速识别）
+- **根治 Windows x64 误解压 ARM64 `onnxruntime.dll` 导致本地识别完全无法加载的严重 Bug**：`Microsoft.ML.OnnxRuntime.DirectML` NuGet 包内 `runtimes/win-arm64/native/onnxruntime.dll` 排在 `win-x64` 之前，原先解压条件误匹配了第一个 `/onnxruntime.dll`，导致 x64 Windows 加载 DLL 报 `os error 193` 并静默回退云端 OCR。现改为严格按目标架构路径精确匹配。
+- **PE 架构自动自检**：Windows 下自动校验磁盘上 `onnxruntime.dll` 的 PE Machine 头是否匹配当前系统架构；若残留旧版错误架构 DLL，设置页自动标为「有新版可更新」引导一键替换。
+- **消除加载失败黑盒**：`load_with_ep` 任意早期失败（含 DLL 加载失败）都会写入设置页实时运行状态，不再静默吞错。
+
+---
+
 ## [1.1.4] - 2026-12-25
 
 ### 修复与体验优化

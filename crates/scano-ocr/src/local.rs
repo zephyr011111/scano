@@ -99,11 +99,49 @@ fn system_lib() -> Option<PathBuf> {
     dirs.map(|p|p.join(LIB)).find(|p|size(p) > 0)
 }
 
+fn pe_machine_from_bytes(header: &[u8]) -> Option<u16> {
+    if header.len() < 0x40 || &header[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(header[0x3C..0x40].try_into().ok()?) as usize;
+    if header.len() < pe_off + 6 || &header[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes(header[pe_off + 4..pe_off + 6].try_into().ok()?))
+}
+
+fn expected_pe_machine(arch: &str) -> Option<u16> {
+    match arch {
+        "x86_64" => Some(0x8664),
+        "aarch64" => Some(0xAA64),
+        "x86" => Some(0x014C),
+        _ => None,
+    }
+}
+
+/// Verifies that a Windows PE DLL matches the host CPU architecture so a stale
+/// wrong-arch DLL (e.g. win-arm64 extracted on win-x64) is automatically flagged for update.
+fn pe_dll_matches_host_arch(path: &Path) -> bool {
+    use std::io::Read;
+    let Some(expected) = expected_pe_machine(std::env::consts::ARCH) else {
+        return true;
+    };
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    pe_machine_from_bytes(&buf[..n]) == Some(expected)
+}
+
 pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
     let sizes = FILES.map(|name|size(&dir.join(name)));
     let [has_det, has_rec, has_dict, local] = sizes.map(|n|n > 0);
     let dylib_path = local.then(||dir.join(LIB)).or_else(system_lib);
     let ready = has_det && has_rec && has_dict && dylib_path.is_some();
+    let arch_mismatch = cfg!(windows) && local && !pe_dll_matches_host_arch(&dir.join(LIB));
     let version_tag = fs::read_to_string(dir.join(VERSION_FILE))
         .ok()
         .map(|s| s.trim().to_string());
@@ -125,7 +163,8 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
     .to_string();
     let webgpu_bytes = if cfg!(target_os = "linux") { size(&dir.join(WEBGPU_LIB)) } else { 0 };
     let layout_bytes = size(&dir.join(LAYOUT_MODEL));
-    let needs_update = ready && (version_tag.as_deref() != Some(PPOCRV6_TAG) || layout_bytes == 0);
+    let needs_update =
+        ready && (arch_mismatch || version_tag.as_deref() != Some(PPOCRV6_TAG) || layout_bytes == 0);
     LocalOcrStatus {
         models_dir: dir.into(),
         has_det,
@@ -578,6 +617,14 @@ fn load_layout_predictor(dir: &Path, threads: usize) -> Option<LayoutDetectionPr
 }
 
 pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> {
+    let res = load_with_ep_inner(dir);
+    if let Err(ref e) = res {
+        record_active_backend(format!("本地识别加载失败（已回退云端）：{e}"), false);
+    }
+    res
+}
+
+fn load_with_ep_inner(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> {
     let status = inspect_local_ocr(dir);
     let Some(dylib) = status.dylib_path.filter(|_|status.ready) else {
         return Err(provider(format!("本地 OCR 资源缺失或为空，请下载 det.onnx、rec.onnx、dict.txt 和 {LIB} 到 {}", dir.display())))
@@ -1430,8 +1477,7 @@ fn extract_runtime(data: &[u8], package: &str, out: &mut fs::File) -> io::Result
     Err(io::Error::new(io::ErrorKind::InvalidData, "missing libonnxruntime.so"))
 }
 
-#[cfg(windows)]
-fn extract_runtime(data: &[u8], target_entry: &str, out: &mut fs::File) -> io::Result<()> {
+fn extract_zip_exact_entry(data: &[u8], target_entry: &str, out: &mut impl io::Write) -> io::Result<()> {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(data))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     for i in 0..archive.len() {
@@ -1439,12 +1485,20 @@ fn extract_runtime(data: &[u8], target_entry: &str, out: &mut fs::File) -> io::R
             .by_index(i)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let name = entry.name().replace('\\', "/");
-        if name.eq_ignore_ascii_case(target_entry) || name.ends_with(&format!("/{LIB}")) {
+        if name.eq_ignore_ascii_case(target_entry) {
             io::copy(&mut entry, out)?;
             return Ok(());
         }
     }
-    Err(io::Error::new(io::ErrorKind::InvalidData, "missing onnxruntime.dll in archive"))
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("missing {target_entry} in archive"),
+    ))
+}
+
+#[cfg(windows)]
+fn extract_runtime(data: &[u8], target_entry: &str, out: &mut fs::File) -> io::Result<()> {
+    extract_zip_exact_entry(data, target_entry, out)
 }
 
 const ARGMAX_CACHE_FILES: [&str; 4] = [
@@ -1748,5 +1802,40 @@ mod tests {
         assert_eq!(fs::read(dir.join(LIB)).unwrap(), b"abc");
         assert!(!dir.join(format!("{LIB}.part")).exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_nupkg_extracts_exact_arch_not_first_arm64() {
+        use std::io::Write;
+        let mut buf = io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("runtimes/win-arm64/native/onnxruntime.dll", opts).unwrap();
+            zw.write_all(b"ARM64_DLL").unwrap();
+            zw.start_file("runtimes/win-x64/native/onnxruntime.dll", opts).unwrap();
+            zw.write_all(b"X64_DLL").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut out = Vec::new();
+        extract_zip_exact_entry(
+            buf.get_ref(),
+            "runtimes/win-x64/native/onnxruntime.dll",
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, b"X64_DLL");
+    }
+
+    #[test]
+    fn pe_machine_header_detects_arch() {
+        let mut pe = vec![0u8; 0x80];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&(0x40u32).to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert_eq!(pe_machine_from_bytes(&pe), Some(0x8664));
+        pe[0x44..0x46].copy_from_slice(&0xAA64u16.to_le_bytes());
+        assert_eq!(pe_machine_from_bytes(&pe), Some(0xAA64));
     }
 }
