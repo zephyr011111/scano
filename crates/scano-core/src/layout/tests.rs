@@ -614,11 +614,15 @@ fn structured_headings_and_bracketed_prefixes() {
         assert!(is_explicit_heading_line(h), "expected heading: {h}");
     }
 
-    // Inline bracketed prefix with body prose (bold_prefix = true, not whole-paragraph heading)
+    // Inline bracketed prefix with body prose (bold_prefix = true, not whole-paragraph heading),
+    // including OCR full/half-width mixed brackets and longer English product bullet labels.
     for p in [
         "【核心优势】使用本地识别模型可显著加快截图识别速度，并且无需联网即可使用。",
         "[Tip] Press Ctrl+Q to trigger screenshot translation immediately.",
         "「注意」：请先保存配置后再切换引擎。",
+        "【Extra Loud Twin Bell] Wake up reliably every morning with this loud alarm clock.",
+        "[Silent Non-Ticking】 Enjoy uninterrupted peaceful sleep with a silent sweep movement.",
+        "【Waterproof & Dustproof Outdoor Design】 Built to handle harsh environments effortlessly.",
     ] {
         assert!(!is_explicit_heading_line(p), "body paragraph should not be whole heading: {p}");
         assert!(has_strong_bold_prefix(p), "expected bold_prefix: {p}");

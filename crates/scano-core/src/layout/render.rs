@@ -31,6 +31,17 @@ fn translated_bold_prefix_end(text: &str) -> Option<usize> {
     Some(end)
 }
 
+/// Fallback check for explicit CJK bracketed heading tags (`【...】` / `「...」` / `『...』`)
+/// directly in the translated text, recovering bolding when source OCR misreads a bracket.
+fn translated_explicit_bracket_end(text: &str) -> Option<usize> {
+    let first = text.trim_start().chars().next()?;
+    if !matches!(first, '【' | '「' | '『') {
+        return None;
+    }
+    let end = super::bracket_prefix_end(text)?;
+    (text[end..].trim().chars().count() >= 3).then_some(end)
+}
+
 fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,f32) {
     let ratio = (size/p.style.orig_font_size-0.62)/0.13;
     let pitch = p.style.source_line_pitch;
@@ -51,9 +62,11 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
             Shaping::Advanced,
             None,
         );
-    } else if p.style.bold_prefix
-        && let Some(end) = translated_bold_prefix_end(&p.translated_text)
-    {
+    } else if let Some(end) = if p.style.bold_prefix {
+        translated_bold_prefix_end(&p.translated_text)
+    } else {
+        translated_explicit_bracket_end(&p.translated_text)
+    } {
         let spans = [
             (&p.translated_text[..end], Attrs::new().weight(Weight::BOLD)),
             (&p.translated_text[end..], Attrs::new()),

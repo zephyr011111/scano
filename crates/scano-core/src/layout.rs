@@ -161,26 +161,26 @@ fn starts_continuation(text: &str) -> bool {
 
 /// Matches a leading paired bracket tag such as `【标题】`, `[Tip]`, `「注意」`, `『核心』`
 /// (with an optional trailing colon `:` / `：`), returning the byte end offset in `text`.
-/// Rejects numeric citation markers like `[1]` or `[12]` and multi-sentence content.
+/// Tolerates OCR full-width/half-width bracket mixing (`【...]` / `[...】`) and rejects
+/// numeric citation markers like `[1]` or `[12]` and multi-sentence content.
 pub(crate) fn bracket_prefix_end(text: &str) -> Option<usize> {
     let trimmed = text.trim_start();
     let lead_ws = text.len() - trimmed.len();
     let mut chars = trimmed.char_indices();
     let (_, open) = chars.next()?;
-    let close = match open {
-        '【' => '】',
-        '[' => ']',
-        '「' => '」',
-        '『' => '』',
+    let is_close = match open {
+        '【' | '[' => |c: char| matches!(c, '】' | ']'),
+        '「' | '『' => |c: char| matches!(c, '」' | '』'),
         _ => return None,
     };
     let open_len = open.len_utf8();
-    let (close_idx, _) = trimmed[open_len..]
+    let (close_idx, close_ch) = trimmed[open_len..]
         .char_indices()
-        .find(|&(_, c)| c == close)?;
+        .find(|&(_, c)| is_close(c))?;
     let inner = trimmed[open_len..open_len + close_idx].trim();
     let inner_chars = inner.chars().count();
-    if !(1..=22).contains(&inner_chars) {
+    let max_chars = if inner.chars().any(is_cjk_char) { 22 } else { 48 };
+    if !(1..=max_chars).contains(&inner_chars) {
         return None;
     }
     // Reject citation numbers like `[1]` / `[12]` / `[1,2]` and nested/sentence punctuation.
@@ -190,7 +190,7 @@ pub(crate) fn bracket_prefix_end(text: &str) -> Option<usize> {
     if inner.chars().any(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n' | '\r') || c == open) {
         return None;
     }
-    let mut end = open_len + close_idx + close.len_utf8();
+    let mut end = open_len + close_idx + close_ch.len_utf8();
     if let Some(next_ch) = trimmed[end..].chars().next()
         && matches!(next_ch, ':' | '：')
     {
