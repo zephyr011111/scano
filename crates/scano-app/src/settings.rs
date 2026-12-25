@@ -774,8 +774,14 @@ impl SettingsState {
             }
             DownloadOcr => {
                 if !self.downloading_ocr {
+                    let updating = self.local_ocr.needs_update;
                     self.downloading_ocr = true;
-                    self.status = "正在下载本地识别模型与加速组件（国内高速源，无需代理）…".into();
+                    crate::pipeline::unload_local_ocr();
+                    self.status = if updating {
+                        "正在更新本地识别模型与加速组件（国内高速源，无需代理）…".into()
+                    } else {
+                        "正在下载本地识别模型与加速组件（国内高速源，无需代理）…".into()
+                    };
                     let dir = scano_ocr::default_ocr_models_dir();
                     return Ok(Task::perform(
                         async move {
@@ -1839,7 +1845,9 @@ impl SettingsState {
         let local_is_default = crate::pipeline::prefer_local_ocr(c);
         let ocr_badge = if self.local_ocr.ready {
             let size_mb = self.local_ocr.total_bytes as f64 / (1024.0 * 1024.0);
-            if local_is_default {
+            if self.local_ocr.needs_update {
+                badge(format!("有新版可更新 · {size_mb:.1} MB"), theme::badge_warn)
+            } else if local_is_default {
                 badge(format!("已启用 · {size_mb:.1} MB"), theme::badge_success)
             } else {
                 badge(format!("已下载 · {size_mb:.1} MB"), theme::badge_accent)
@@ -1855,6 +1863,13 @@ impl SettingsState {
         ]
         .spacing(6);
         if self.local_ocr.ready {
+            if self.local_ocr.needs_update {
+                ocr_meta = ocr_meta.push(
+                    text("检测到旧版识别模型，更新至最新版可显著提升识别速度与排版精度。")
+                        .size(12.5)
+                        .color(theme::TEXT_PRIMARY),
+                );
+            }
             ocr_meta = ocr_meta.push(
                 text(format!("加速方式：{}", friendly_accelerator_label(&self.local_ocr.accelerator)))
                     .size(12.5)
@@ -1877,27 +1892,40 @@ impl SettingsState {
                     .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
             );
         } else {
+            if self.local_ocr.needs_update {
+                ocr_actions = ocr_actions.push(
+                    button(text(if self.downloading_ocr { "更新中…" } else { "更新本地识别模型" }).size(13))
+                        .padding(Padding::from([7, 14]))
+                        .style(theme::btn_primary)
+                        .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
+                );
+            }
             if !local_is_default {
                 ocr_actions = ocr_actions.push(
                     button(text("设为默认识别").size(13))
                         .padding(Padding::from([7, 14]))
-                        .style(theme::btn_primary)
+                        .style(if self.local_ocr.needs_update {
+                            theme::btn_secondary
+                        } else {
+                            theme::btn_primary
+                        })
                         .on_press(AddLocalOcr),
                 );
             }
-            ocr_actions = ocr_actions
-                .push(
+            if !self.local_ocr.needs_update {
+                ocr_actions = ocr_actions.push(
                     button(text(if self.downloading_ocr { "下载中…" } else { "重新下载" }).size(13))
                         .padding(Padding::from([7, 14]))
                         .style(theme::btn_secondary)
                         .on_press_maybe((!self.downloading_ocr).then_some(DownloadOcr)),
-                )
-                .push(
-                    button(text("清理模型").size(13))
-                        .padding(Padding::from([7, 14]))
-                        .style(theme::btn_danger)
-                        .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
                 );
+            }
+            ocr_actions = ocr_actions.push(
+                button(text("清理模型").size(13))
+                    .padding(Padding::from([7, 14]))
+                    .style(theme::btn_danger)
+                    .on_press_maybe((!self.downloading_ocr).then_some(ClearOcr)),
+            );
         }
 
         let ocr_card = card_wrap(

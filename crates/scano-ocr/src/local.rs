@@ -41,6 +41,7 @@ pub struct LocalOcrStatus {
     pub dylib_path: Option<PathBuf>,
     pub total_bytes: u64,
     pub ready: bool,
+    pub needs_update: bool,
     pub model_tag: String,
     pub accelerator: String,
 }
@@ -62,14 +63,13 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
     let [has_det, has_rec, has_dict, local] = sizes.map(|n|n > 0);
     let dylib_path = local.then(||dir.join(LIB)).or_else(system_lib);
     let ready = has_det && has_rec && has_dict && dylib_path.is_some();
-    let model_tag = match fs::read_to_string(dir.join(VERSION_FILE))
+    let version_tag = fs::read_to_string(dir.join(VERSION_FILE))
         .ok()
-        .map(|s| s.trim().to_string())
-        .as_deref()
-    {
+        .map(|s| s.trim().to_string());
+    let model_tag = match version_tag.as_deref() {
         Some(PPOCRV6_TAG) => "PP-OCRv6 Small".to_string(),
         Some(other) if !other.is_empty() => other.to_string(),
-        _ if has_det && has_rec => "PP-OCRv5 (建议重新下载升级至 v6)".to_string(),
+        _ if has_det && has_rec => "PP-OCRv5 (建议升级至新版)".to_string(),
         _ => "未安装".to_string(),
     };
     let accelerator = if cfg!(windows) {
@@ -84,6 +84,7 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
     .to_string();
     let webgpu_bytes = if cfg!(target_os = "linux") { size(&dir.join(WEBGPU_LIB)) } else { 0 };
     let layout_bytes = size(&dir.join(LAYOUT_MODEL));
+    let needs_update = ready && (version_tag.as_deref() != Some(PPOCRV6_TAG) || layout_bytes == 0);
     LocalOcrStatus {
         models_dir: dir.into(),
         has_det,
@@ -91,6 +92,7 @@ pub fn inspect_local_ocr(dir: &Path) -> LocalOcrStatus {
         has_dict,
         total_bytes: sizes.iter().sum::<u64>() + webgpu_bytes + layout_bytes,
         ready,
+        needs_update,
         dylib_path,
         model_tag,
         accelerator,
@@ -1387,6 +1389,71 @@ fn extract_runtime(data: &[u8], target_entry: &str, out: &mut fs::File) -> io::R
     Err(io::Error::new(io::ErrorKind::InvalidData, "missing onnxruntime.dll in archive"))
 }
 
+const ARGMAX_CACHE_FILES: [&str; 4] = [
+    "rec.argmax.v1.onnx",
+    "rec.argmax.v1.meta",
+    "rec.argmax.v2.onnx",
+    "rec.argmax.v2.meta",
+];
+
+fn cleanup_old_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.contains(".old.") || name.ends_with(".old") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn move_locked_aside(target: &Path) -> io::Result<PathBuf> {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    let pid = std::process::id();
+    for attempt in 0..8u32 {
+        let suffix = if attempt == 0 {
+            format!("{name}.old.{pid}")
+        } else {
+            format!("{name}.old.{pid}.{attempt}")
+        };
+        let backup = target.with_file_name(suffix);
+        let _ = fs::remove_file(&backup);
+        match fs::rename(target, &backup) {
+            Ok(()) => return Ok(backup),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "unable to rename locked asset aside",
+    ))
+}
+
+fn replace_file(part: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(part, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && target.exists() => {
+            // On Windows, overwriting a loaded DLL (e.g. onnxruntime.dll) fails with
+            // ERROR_ACCESS_DENIED (os error 5), whereas renaming the in-use DLL aside
+            // and moving the replacement into place succeeds atomically.
+            let backup = move_locked_aside(target)?;
+            if let Err(rename_err) = fs::rename(part, target) {
+                let _ = fs::rename(&backup, target);
+                return Err(rename_err);
+            }
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn install(dir: &Path, name: &str, data: &[u8], package: Option<&str>) -> io::Result<()> {
     use std::io::Write;
     let part = dir.join(format!("{name}.part"));
@@ -1404,7 +1471,7 @@ fn install(dir: &Path, name: &str, data: &[u8], package: Option<&str>) -> io::Re
         file.sync_all()?;
         drop(file);
         Ok(())
-    })().and_then(|()|fs::rename(&part, dir.join(name)));
+    })().and_then(|()| replace_file(&part, &dir.join(name)));
     if result.is_err() {
         let _ = fs::remove_file(part);
     }
@@ -1442,6 +1509,7 @@ async fn fetch_first_ok(
 pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, OcrError> {
     let package = runtime_package()?;
     tokio::fs::create_dir_all(dir).await.map_err(provider)?;
+    cleanup_old_files(dir);
     let client = crate::apply_proxy(
         reqwest::Client::builder()
             .user_agent(DOWNLOAD_UA)
@@ -1514,24 +1582,30 @@ pub async fn download_local_ocr_assets(dir: &Path) -> Result<LocalOcrStatus, Ocr
         },
         Err(e) => eprintln!("[scano-ocr] optional PP-DocLayout-M fetch failed: {e}"),
     }
+    for cache in ARGMAX_CACHE_FILES {
+        let _ = fs::remove_file(dir.join(cache));
+    }
     let _ = tokio::fs::write(dir.join(VERSION_FILE), PPOCRV6_TAG).await;
     Ok(inspect_local_ocr(dir))
 }
 
 pub fn clear_local_ocr_assets(dir: &Path) -> io::Result<()> {
-    for name in FILES.into_iter().chain([
-        VERSION_FILE,
-        WEBGPU_LIB,
-        LAYOUT_MODEL,
-        "rec.argmax.v1.onnx",
-        "rec.argmax.v1.meta",
-        "rec.argmax.v2.onnx",
-        "rec.argmax.v2.meta",
-    ]) {
-        for path in [dir.join(name), dir.join(format!("{name}.part"))]{
-            match fs::remove_file(path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+    cleanup_old_files(dir);
+    for name in FILES
+        .into_iter()
+        .chain([VERSION_FILE, WEBGPU_LIB, LAYOUT_MODEL])
+        .chain(ARGMAX_CACHE_FILES)
+    {
+        for path in [dir.join(name), dir.join(format!("{name}.part"))] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.exists() => {
+                    // On Windows a loaded onnxruntime.dll cannot be unlinked in-place;
+                    // rename it aside so the model directory is immediately clean.
+                    let _ = move_locked_aside(&path)?;
+                }
+                Err(e) => return Err(e),
+                Ok(()) => {}
             }
         }
     }
@@ -1554,8 +1628,16 @@ mod tests {
         }
         let s = inspect_local_ocr(&dir);
         assert!(s.ready && s.has_det && s.has_rec && s.has_dict);
+        assert!(s.needs_update, "missing version.txt and layout.onnx should flag needs_update");
         assert_eq!(s.total_bytes, 12);
         assert_eq!(s.dylib_path, Some(dir.join(LIB)));
+        fs::write(dir.join(VERSION_FILE), PPOCRV6_TAG).unwrap();
+        assert!(inspect_local_ocr(&dir).needs_update, "missing layout.onnx should still flag needs_update");
+        install(&dir, LAYOUT_MODEL, b"lay", None).unwrap();
+        assert!(!inspect_local_ocr(&dir).needs_update);
+        fs::write(dir.join(format!("{LIB}.old.1234")), b"stale").unwrap();
+        cleanup_old_files(&dir);
+        assert!(!dir.join(format!("{LIB}.old.1234")).exists());
         fs::write(dir.join("keep"), b"other").unwrap();
         clear_local_ocr_assets(&dir).unwrap();
         assert_eq!(inspect_local_ocr(&dir).total_bytes, 0);
