@@ -2,6 +2,15 @@
 
 所有重要版本变更记录均按时间倒序整理于此。
 
+## [1.1.6] - 2026-12-25
+
+### 关键修复（彻底解决 Windows DirectML 加载与加速）
+- **修复 `graph_optimization_level is not valid` 加载失败**：`ort 2.0.0-rc.15` 将 `GraphOptimizationLevel::Level3` 映射为 `ORT_ENABLE_LAYOUT (= 3)`（ONNX Runtime 1.23+ 新增），导致在 1.22.1 运行时上报错失败。现双保险修复：`FastRecognizer` 改为全版本通用的 `GraphOptimizationLevel::All`（`99`），同时在 `patches/ort` 中按 `api-23` 门控 `Level3` 映射（`api-22` 下映射为 `ORT_ENABLE_ALL`），确保已下载 1.22.1 DLL 的机器升级即用、无需重下模型。
+- **Windows DirectML 运行时升级至 `1.24.4`**：与 Linux 端保持一致并完整匹配 `ort-sys` 8 槽位 `OrtDmlApi`；Windows 下改为显式 DirectML 配置（禁用 `parallel_execution` 与 `memory_pattern`）与单次探测，消除静默吞错；禁止回退到系统旧版 `System32\onnxruntime.dll`。
+- **预热与更新体验优化**：`warmup_network` 并发执行 Bing 与本地 OCR 预热（不再串行等待联网）；存在待更新模型时跳过启动预热避免提前锁 DLL；Windows 更新已加载 DLL 后明确提示重启生效且不再被保存提示覆盖；本地 OCR 失败回退云端时不再重复重试一次本地 OCR。
+
+---
+
 ## [1.1.5] - 2026-12-25
 
 ### 关键修复（Windows 本地极速识别）

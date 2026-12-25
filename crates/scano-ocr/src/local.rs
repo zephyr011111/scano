@@ -93,10 +93,17 @@ fn size(path: &Path) -> u64 {
 
 fn system_lib() -> Option<PathBuf> {
     #[cfg(windows)]
-    let dirs = std::env::var_os("SystemRoot").map(|p|PathBuf::from(p).join("System32")).into_iter();
+    {
+        // Never fall back to Windows inbox System32\onnxruntime.dll (older API without DirectML EP).
+        None
+    }
     #[cfg(not(windows))]
-    let dirs = ["/usr/lib64", "/usr/lib", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"].into_iter().map(PathBuf::from);
-    dirs.map(|p|p.join(LIB)).find(|p|size(p) > 0)
+    {
+        let dirs = ["/usr/lib64", "/usr/lib", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"]
+            .into_iter()
+            .map(PathBuf::from);
+        dirs.map(|p| p.join(LIB)).find(|p| size(p) > 0)
+    }
 }
 
 fn pe_machine_from_bytes(header: &[u8]) -> Option<u16> {
@@ -251,7 +258,7 @@ impl FastRecognizer {
     ) -> Result<Session, OcrError> {
         let mut builder = Session::builder(env)
             .map_err(provider)?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(GraphOptimizationLevel::All)
             .map_err(provider)?
             .with_intra_threads(threads)
             .map_err(provider)?
@@ -624,6 +631,13 @@ pub(crate) fn load_with_ep(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrEr
     res
 }
 
+static ORT_ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+
+/// Returns `true` if ONNX Runtime has already been dynamically loaded into this process.
+pub fn ort_runtime_loaded() -> bool {
+    ORT_ENV.lock().is_ok_and(|g| g.is_some())
+}
+
 fn load_with_ep_inner(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> {
     let status = inspect_local_ocr(dir);
     let Some(dylib) = status.dylib_path.filter(|_|status.ready) else {
@@ -633,7 +647,6 @@ fn load_with_ep_inner(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> 
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("cpu"));
     // Serialize first initialization, allowing a retry after a failed library load.
-    static ORT_ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
     let env = {
         let mut guard = ORT_ENV.lock().map_err(provider)?;
         if let Some(existing) = guard.as_ref() {
@@ -712,28 +725,24 @@ fn load_with_ep_inner(dir: &Path) -> Result<(LoadedLocalOcr, String), OcrError> 
                 (cpu_cfg(), RecEp::Cpu, "CPU")
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         {
-            let cfg = oar_ocr::core::config::OrtSessionConfig::auto()
+            // Explicitly configure DirectML with sequential execution and disabled memory
+            // patterns so verify_execution_providers() probes once and surfaces real errors.
+            let cfg = oar_ocr::core::config::OrtSessionConfig::new()
+                .with_execution_providers(vec![
+                    oar_ocr::core::config::OrtExecutionProvider::DirectML { device_id: Some(0) },
+                    oar_ocr::core::config::OrtExecutionProvider::CPU,
+                ])
                 .with_intra_threads(physical)
                 .with_inter_threads(1)
-                .resolve_auto();
-            let is_dml = cfg
-                .get_execution_providers()
-                .iter()
-                .any(|p| matches!(p, oar_ocr::core::config::OrtExecutionProvider::DirectML { .. }));
-            #[cfg(windows)]
-            let (ep, label) = if is_dml {
-                (RecEp::DirectMl, "DirectML")
-            } else {
-                (RecEp::Cpu, "CPU")
-            };
-            #[cfg(not(windows))]
-            let (ep, label) = {
-                let _ = is_dml;
-                (RecEp::Cpu, "CPU")
-            };
-            (cfg, ep, label)
+                .with_parallel_execution(false)
+                .with_memory_pattern(false);
+            (cfg, RecEp::DirectMl, "DirectML")
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            (cpu_cfg(), RecEp::Cpu, "CPU")
         }
     };
     let uses_gpu = ep_label != "CPU";
@@ -857,7 +866,8 @@ impl LocalOarOcrEngine {
     /// and ONNX sessions are already warm before the user's first screenshot.
     pub async fn warmup(&self) {
         let dir = self.models_dir.clone();
-        if !inspect_local_ocr(&dir).ready {
+        let status = inspect_local_ocr(&dir);
+        if !status.ready || status.needs_update {
             return;
         }
         let inner = self.inner.clone();
@@ -1357,7 +1367,7 @@ const DOWNLOAD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 const MIRROR_UA: &str = "pip/24.0";
 const ORT_VERSION: &str = "1.24.4";
 #[cfg(windows)]
-const ORT_DIRECTML_VERSION: &str = "1.22.1";
+const ORT_DIRECTML_VERSION: &str = "1.24.4";
 
 #[cfg(target_os = "linux")]
 fn webgpu_wheel_urls() -> Vec<String> {
@@ -1407,7 +1417,6 @@ fn runtime_package() -> Result<String, OcrError> {
     let rid = match std::env::consts::ARCH {
         "x86_64" => "win-x64",
         "aarch64" => "win-arm64",
-        "x86" => "win-x86",
         _ => return Err(provider("当前架构不支持自动下载 DirectML ONNX Runtime")),
     };
     Ok(format!("runtimes/{rid}/native/{LIB}"))

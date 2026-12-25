@@ -114,17 +114,25 @@ fn cache_put(provider: &str, text: &str, translated: &str) {
 }
 
 pub async fn warmup_network() {
-    if let Ok(bing) = cached_bing_raw() {
-        bing.warmup().await;
-    }
-    // On Windows, pre-warming DirectML does not wake an isolated Linux dGPU;
-    // on Linux, keep dGPU asleep until the user actually invokes local OCR.
+    let bing_fut = async {
+        if let Ok(bing) = cached_bing_raw() {
+            bing.warmup().await;
+        }
+    };
     #[cfg(not(target_os = "linux"))]
-    if let Ok(cfg) = AppConfig::default_path().and_then(AppConfig::load)
-        && prefer_local_ocr(&cfg)
-    {
-        local_ocr_engine().warmup().await;
-    }
+    let ocr_fut = async {
+        // On Windows, pre-warming DirectML does not wake an isolated Linux dGPU;
+        // run concurrently with Bing warmup so local OCR isn't blocked by network latency.
+        if let Ok(cfg) = AppConfig::default_path().and_then(AppConfig::load)
+            && prefer_local_ocr(&cfg)
+        {
+            local_ocr_engine().warmup().await;
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    tokio::join!(bing_fut, ocr_fut);
+    #[cfg(target_os = "linux")]
+    bing_fut.await;
 }
 
 fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
@@ -400,14 +408,15 @@ pub fn process_stream(
                 eprintln!("OCR local-oar: {e}");
                 final_sent.store(true, std::sync::atomic::Ordering::Release);
                 partial_task.abort();
-                // Fall back to standard pipeline (cloud OCR fallback).
-                let res = process_with_race(
+                // Fall back directly to cloud OCR (skip retrying the just-failed local OCR).
+                let res = process_with_race_inner(
                     original,
                     [0, 0, w, h],
                     ocr_only,
                     cfg,
                     index,
                     allow_race,
+                    true,
                 )
                 .await
                 .map_err(|e| e.to_string());
@@ -462,8 +471,14 @@ pub fn process_stream(
     rx
 }
 
-pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
+pub async fn process_with_race(screen: Arc<RgbaImage>, region: [u32; 4],
     ocr_only: bool, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
+    -> Result<Output, Error> {
+    process_with_race_inner(screen, region, ocr_only, cfg, index, allow_race, false).await
+}
+
+async fn process_with_race_inner(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
+    ocr_only: bool, cfg: Arc<AppConfig>, index: usize, allow_race: bool, skip_local: bool)
     -> Result<Output, Error> {
     let t0 = Instant::now();
     let original = tokio::task::spawn_blocking(move || {
@@ -472,9 +487,9 @@ pub async fn process_with_race(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     .await?;
 
     let ocr_start = Instant::now();
-    // Only prefer local CPU OCR when explicitly selected as default; otherwise use fast online
+    // Only prefer local OCR when explicitly selected as default; otherwise use fast online
     // integrated OCR first and silently fall back to local OCR when offline/failing.
-    let prefer_local = prefer_local_ocr(&cfg);
+    let prefer_local = !skip_local && prefer_local_ocr(&cfg);
 
     let mut local_out = None;
     if prefer_local {

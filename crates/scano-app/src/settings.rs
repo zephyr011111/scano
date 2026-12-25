@@ -544,6 +544,7 @@ impl SettingsState {
         let f = &mut self.form;
         let mut c = (**cfg).clone();
         let mut save = false;
+        let keep_status = matches!(event, OcrDownloaded(_));
         let reset_after = matches!(event,Save|Import|Action(_,Op::Delete));
         c.general.autostart = self.auto;
         match event {
@@ -803,7 +804,11 @@ impl SettingsState {
                             c.ocr_profiles.push(Profile::new("local-oar", O::LocalOar));
                             save = true;
                         }
-                        self.status = "本地识别模型已就绪，可设为默认以显著加快识别速度".into();
+                        self.status = if cfg!(windows) && scano_ocr::ort_runtime_loaded() {
+                            "本地识别模型与加速组件已更新，请重启 Scano 使新组件生效".into()
+                        } else {
+                            "本地识别模型已就绪，可设为默认以显著加快识别速度".into()
+                        };
                     }
                     Err(e) => {
                         self.refresh_offline();
@@ -1004,7 +1009,9 @@ impl SettingsState {
             self.auto = on;
             *cfg = Arc::new(c);
             if reset_after { self.reset() }
-            self.status = "配置已保存并生效".into()
+            if !keep_status {
+                self.status = "配置已保存并生效".into();
+            }
         }
         Ok(Task::none())
     }

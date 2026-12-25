@@ -181,6 +181,7 @@ enum Msg {
     Ocr(window::Id, ocr_popup::Event),
     Key(window::Id, keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
     OverlayReady,
+    WarmupDone,
     ResizeDrag(window::Id, window::Direction),
     SplitCursor(window::Id, f32),
     SplitRelease(window::Id),
@@ -654,7 +655,7 @@ fn boot(
     #[cfg(not(target_os = "linux"))]
     let portal_hotkeys = Task::none();
 
-    let warmup_task = Task::future(pipeline::warmup_network()).discard();
+    let warmup_task = Task::perform(pipeline::warmup_network(), |()| Msg::WarmupDone);
 
     let commands =
         iced::futures::stream::unfold(rx,
@@ -1241,6 +1242,7 @@ impl App {
                 return self.update(Msg::Do(id, a));
             }
             Msg::OverlayReady => release_selector(),
+            Msg::WarmupDone => {}
             Msg::ResizeDrag(id, dir) => return window::drag_resize(id, dir),
             Msg::SplitCursor(id, x) => {
                 if let Some(WindowKind::Popup(s)) = self.windows.get_mut(&id)
