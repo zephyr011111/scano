@@ -425,7 +425,7 @@ impl Pane {
                     .into()
             } else if let Some(sheet) = &self.sheet {
                 let tb = |kind: Icon, label: &'a str, action: Action, active: bool| {
-                    let fg = if active { theme::INK } else { theme::FLOAT_TEXT };
+                    let fg = if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_TEXT };
                     button(
                         row![icon(kind, 13.5, fg), text(label).size(12).color(fg)]
                             .spacing(5)
@@ -447,7 +447,7 @@ impl Pane {
                     Switch
                 };
                 let sw_fg = if self.engine_menu_open {
-                    theme::INK
+                    theme::FLOAT_ACTIVE_TEXT
                 } else {
                     theme::FLOAT_TEXT
                 };

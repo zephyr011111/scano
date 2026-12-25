@@ -724,7 +724,7 @@ impl PopupState {
         let primary_text = self.primary().map(|r| r.translations.join("\n"));
 
         let h_divider = || container(text("")).width(Fill).height(1).style(theme::divider);
-        let v_divider = || container(text("")).width(1).height(Fill).style(theme::v_divider_fade);
+        let v_divider = || container(text("")).width(1).height(Fill).style(theme::divider);
         fn tip_bot<'a>(el: Element<'a, Event>, label: &'static str) -> Element<'a, Event> {
             theme::tip(el, label, tooltip::Position::Bottom, 6.0)
         }
@@ -733,14 +733,38 @@ impl PopupState {
             window_controls(MinimizeWindow, MaximizeWindow, Close, with_sep)
         };
 
-        // ── History View (Ivory Tide browsing surface) ──────────────────────
+        // ── History View (Miuix browsing surface) ───────────────────────────
         if self.show_history {
             return self.view_history(title_sz, sub_sz);
         }
 
-        // ── Main Translator Surface (Ivory Tide + Desktop Dual-Pane) ────────
-        // Row 1: Pure integrated titlebar (no business controls mixed with window buttons).
+        // ── Main Translator Surface (Miuix Desktop Dual-Pane Card) ──────────
+        // Row 1: Flat integrated titlebar on `#F7F7F7` with compact capture pills.
         let on_wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let capture_pill = button(
+            row![
+                icon(Icon::Camera, 13.5, theme::PRIMARY),
+                text("截图翻译").size(12.5).color(theme::PRIMARY),
+            ]
+            .spacing(5)
+            .align_y(Center),
+        )
+        .padding(Padding::from([5, 11]))
+        .style(theme::btn_primary_soft)
+        .on_press(CaptureTranslate);
+
+        let ocr_pill = button(
+            row![
+                icon(Icon::ScanText, 13.5, theme::GLYPH),
+                text("识字").size(12.5).color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(5)
+            .align_y(Center),
+        )
+        .padding(Padding::from([5, 10]))
+        .style(theme::btn_ghost)
+        .on_press(CaptureOcr);
+
         let mut titlebar = row![
             mouse_area(
                 container(
@@ -749,21 +773,28 @@ impl PopupState {
                         .font(theme::ui_semibold())
                         .color(theme::INK),
                 )
-                .padding(Padding::from([0, 6])),
+                .padding(Padding {
+                    top: 0.0,
+                    right: 10.0,
+                    bottom: 0.0,
+                    left: 4.0,
+                }),
             )
             .on_press(DragWindow)
             .on_double_click(MaximizeWindow)
             .on_right_press(ShowWindowMenu),
+            capture_pill,
+            ocr_pill,
             drag_space(),
-            tip_bot(bar_btn(Icon::History, 17.5, theme::GLYPH, Some(History)).into(), "历史记录"),
+            tip_bot(bar_btn(Icon::History, 16.5, theme::GLYPH, Some(History)).into(), "历史记录"),
         ]
-        .spacing(2)
-        .height(46)
+        .spacing(4)
+        .height(42)
         .padding(Padding {
-            top: 8.0,
-            right: 12.0,
+            top: 6.0,
+            right: 10.0,
             bottom: 0.0,
-            left: 22.0,
+            left: 14.0,
         })
         .align_y(Center);
         if !on_wayland {
@@ -772,21 +803,25 @@ impl PopupState {
             } else {
                 Icon::Pin
             };
-            let pin_color = if self.pinned { theme::INK } else { theme::GLYPH };
+            let pin_color = if self.pinned {
+                theme::PRIMARY
+            } else {
+                theme::GLYPH
+            };
             titlebar = titlebar.push(tip_bot(
-                bar_btn(pin_icon, 16.5, pin_color, Some(Pin)).into(),
+                bar_btn(pin_icon, 16.0, pin_color, Some(Pin)).into(),
                 if self.pinned { "取消置顶" } else { "窗口置顶" },
             ));
         }
         titlebar = titlebar
             .push(tip_bot(
-                bar_btn(Icon::Settings, 17.5, theme::GLYPH, Some(OpenSettings)).into(),
+                bar_btn(Icon::Settings, 16.5, theme::GLYPH, Some(OpenSettings)).into(),
                 "设置",
             ))
-            .push(container(text("")).width(4))
+            .push(container(text("")).width(2))
             .push(win_ctrls(true));
 
-        // ── Constant 1 + 1 Dual-Pane Workspace (Language bar + Split aligned to the exact same divider x) ──
+        // ── Constant 1 + 1 Dual-Pane Workspace inside pure-white 16px card ──
         let can_swap = self.primary().is_some() || self.source.is_some() || self.target.is_some();
         let swap_tip = if self.primary().is_some() {
             "互换语言并反向翻译"
@@ -794,7 +829,7 @@ impl PopupState {
             "互换源语言与目标语言"
         };
         let swap_color = if can_swap {
-            theme::INK
+            theme::GLYPH
         } else {
             theme::TERTIARY
         };
@@ -802,12 +837,25 @@ impl PopupState {
         let split_ratio = self.split_ratio;
         let menu_sources = sources.clone();
         let menu_selected_source = selected_source.clone();
+        let live_status: Option<(String, bool)> = if let Some((_, msg)) = &self.feedback {
+            Some((msg.clone(), false))
+        } else if trans_error {
+            Some(("翻译失败".to_string(), true))
+        } else if trans_loading {
+            Some(("正在翻译…".to_string(), false))
+        } else if dict_loading {
+            Some(("正在查词…".to_string(), false))
+        } else {
+            None
+        };
+        let copy_text = primary_text.clone();
         let make_workspace = move |avail: Size| -> Element<'_, Event> {
             let split_w = 9.0_f32;
-            let usable = (avail.width - split_w).max(400.0);
+            let col_pad = 18.0_f32;
+            let inner_w = (avail.width - col_pad * 2.0).max(400.0);
+            let usable = (inner_w - split_w).max(380.0);
             let ratio = split_ratio.unwrap_or(0.5).clamp(0.25, 0.75);
-            let left_px = (usable * ratio).clamp(200.0, (usable - 200.0).max(200.0));
-            let col_pad = 20.0_f32;
+            let left_px = (usable * ratio).clamp(190.0, (usable - 190.0).max(190.0));
 
             let compact_trigger = |label: String, text_sz: f32, which: OpenMenu| {
                 let open = self.open_menu == Some(which);
@@ -815,30 +863,45 @@ impl PopupState {
                     row![
                         text(label)
                             .size(text_sz)
-                            .color(if open { theme::INK } else { theme::SECONDARY }),
+                            .color(if open { theme::PRIMARY } else { theme::TEXT_PRIMARY }),
                         icon(
                             Icon::ChevronDown,
                             11.5,
-                            if open { theme::INK } else { theme::GLYPH },
+                            if open { theme::PRIMARY } else { theme::GLYPH },
                         ),
                     ]
                     .spacing(4)
                     .align_y(Center),
                 )
-                .padding(Padding::from([4, 7]))
-                .style(theme::btn_ghost)
+                .padding(Padding::from([5, 9]))
+                .style(move |_, status| {
+                    if open {
+                        button::Style {
+                            background: Some(Background::Color(theme::ACCENT_SOFT)),
+                            text_color: theme::PRIMARY,
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: 8.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    } else {
+                        theme::btn_ghost(&theme::app_theme(), status)
+                    }
+                })
                 .on_press(ToggleMenu(Some(which)))
             };
 
             let mut left_lang = row![compact_trigger(
                 selected_source_lang.to_string(),
-                14.0,
+                13.5,
                 OpenMenu::SourceLang,
             )]
             .spacing(4)
             .align_y(Center);
             if let Some(hint) = &detected_hint {
-                left_lang = left_lang.push(text(hint.clone()).size(13).color(theme::TERTIARY));
+                left_lang = left_lang.push(text(hint.clone()).size(12.5).color(theme::TEXT_MUTED));
             }
             let selected_src_label = selected_source
                 .as_ref()
@@ -846,7 +909,7 @@ impl PopupState {
                 .unwrap_or_else(|| "选择翻译源".into());
             let mut right_source = row![compact_trigger(
                 selected_src_label,
-                13.0,
+                12.5,
                 OpenMenu::Provider,
             )]
             .spacing(2)
@@ -854,7 +917,7 @@ impl PopupState {
             if let Some(tip_text) = &next_source_tip {
                 right_source = right_source.push(theme::tip(
                     button(
-                        container(icon(Icon::Swap, 13.5, theme::GLYPH))
+                        container(icon(Icon::Swap, 13.0, theme::GLYPH))
                             .width(26)
                             .height(26)
                             .center_x(26)
@@ -863,45 +926,50 @@ impl PopupState {
                     .width(26)
                     .height(26)
                     .padding(0)
-                    .style(theme::btn_ghost)
+                    .style(theme::btn_icon_ghost)
                     .on_press(NextSource),
                     tip_text.clone(),
                     tooltip::Position::Bottom,
                     6.0,
                 ));
             }
-            let lang_bar = row![
-                left_lang,
-                theme::tip(
-                    bar_btn(Icon::Swap, 15.0, swap_color, can_swap.then_some(Swap)),
-                    swap_tip,
-                    tooltip::Position::Bottom,
-                    6.0,
-                ),
-                compact_trigger(selected_target.to_string(), 14.0, OpenMenu::TargetLang),
-                container(text("")).width(Fill),
-                right_source,
-            ]
-            .spacing(4)
+            let lang_bar = container(
+                row![
+                    left_lang,
+                    theme::tip(
+                        bar_btn(Icon::Swap, 14.5, swap_color, can_swap.then_some(Swap)),
+                        swap_tip,
+                        tooltip::Position::Bottom,
+                        6.0,
+                    ),
+                    compact_trigger(selected_target.to_string(), 13.5, OpenMenu::TargetLang),
+                    container(text("")).width(Fill),
+                    right_source,
+                ]
+                .spacing(4)
+                .align_y(Center),
+            )
+            .width(Fill)
             .height(42)
+            .padding(Padding::from([0, 12]))
             .align_y(Center);
 
             let small_btn = |kind: Icon, color: Color, label: &'static str, ev: Event| {
                 theme::tip(
                     button(
                         container(icon(kind, 13.5, color))
-                            .width(26)
-                            .height(26)
-                            .center_x(26)
-                            .center_y(26),
+                            .width(28)
+                            .height(28)
+                            .center_x(28)
+                            .center_y(28),
                     )
-                    .width(26)
-                    .height(26)
+                    .width(28)
+                    .height(28)
                     .padding(0)
-                    .style(theme::btn_ghost)
+                    .style(theme::btn_icon_ghost)
                     .on_press(ev),
                     label,
-                    tooltip::Position::Bottom,
+                    tooltip::Position::Top,
                     6.0,
                 )
             };
@@ -910,14 +978,14 @@ impl PopupState {
                 let active = speaking.as_deref() == Some(key);
                 small_btn(
                     if active { Icon::Stop } else { Icon::Volume },
-                    if active { theme::INK } else { theme::GLYPH },
+                    if active { theme::PRIMARY } else { theme::GLYPH },
                     if active { "停止朗读" } else { tip_idle },
                     Speak(key.to_owned(), value, lang, url),
                 )
             };
 
             // Leftmost column: full-height clickable editor (always child 0 so typing never loses focus)
-            // + fixed bottom toolbar for speak / clear / char count.
+            // + symmetrical 38px footer bar.
             let editor_area = mouse_area(
                 text_editor(&self.editor)
                     .id("popup-input")
@@ -927,7 +995,7 @@ impl PopupState {
                     .padding(Padding {
                         top: 14.0,
                         right: 4.0,
-                        bottom: 12.0,
+                        bottom: 10.0,
                         left: 0.0,
                     })
                     .placeholder("写下或粘贴你想翻译的句子…")
@@ -951,24 +1019,18 @@ impl PopupState {
             }
             if char_count > 0 {
                 left_footer = left_footer.push(
-                    container(text(format!("{char_count} 字")).size(12).color(theme::TERTIARY))
+                    container(text(format!("{char_count} 字")).size(12).color(theme::TEXT_MUTED))
                         .padding(Padding {
                             top: 0.0,
                             right: 0.0,
                             bottom: 0.0,
-                            left: 4.0,
+                            left: 6.0,
                         }),
                 );
             }
             let left_footer_bar = container(left_footer)
                 .width(Fill)
-                .height(48)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 14.0,
-                    left: 0.0,
-                })
+                .height(38)
                 .align_y(Center);
 
             let left_col = container(
@@ -979,13 +1041,13 @@ impl PopupState {
             .width(Length::Fixed(left_px))
             .height(Fill)
             .padding(Padding {
-                top: 4.0,
-                right: col_pad - 4.0,
-                bottom: 0.0,
+                top: 0.0,
+                right: 6.0,
+                bottom: 4.0,
                 left: 0.0,
             });
 
-            // Right column: unified translation + dictionary pane (no redundant header or empty hint)
+            // Right column: unified translation + dictionary pane
             let card = self.cards.first();
             let ready_text = card.and_then(|c| match &c.status {
                 Status::Ready(r) => Some(r.translations.join("\n")),
@@ -995,7 +1057,7 @@ impl PopupState {
             let mut right_body = column![].spacing(14).padding(Padding {
                 top: 14.0,
                 right: 0.0,
-                bottom: 24.0,
+                bottom: 16.0,
                 left: 0.0,
             });
 
@@ -1019,23 +1081,23 @@ impl PopupState {
                                     .spacing(5)
                                     .align_y(Center),
                                 )
-                                .padding(Padding::from([5, 10]))
-                                .style(theme::btn_ghost)
+                                .padding(Padding::from([5, 11]))
+                                .style(theme::btn_secondary)
                                 .on_press(RetryCurrent),
                             ]
-                            .spacing(6)
+                            .spacing(8)
                             .align_y(Center);
                             if sources.len() > 1 {
                                 err_actions = err_actions.push(
                                     button(
                                         row![
-                                            icon(Icon::Swap, 13.0, theme::SECONDARY),
-                                            text("换个翻译源").size(12.5).color(theme::SECONDARY),
+                                            icon(Icon::Swap, 13.0, theme::REPLY),
+                                            text("换个翻译源").size(12.5).color(theme::REPLY),
                                         ]
                                         .spacing(5)
                                         .align_y(Center),
                                     )
-                                    .padding(Padding::from([5, 10]))
+                                    .padding(Padding::from([5, 11]))
                                     .style(theme::btn_ghost)
                                     .on_press(NextSource),
                                 );
@@ -1044,10 +1106,10 @@ impl PopupState {
                                 column![
                                     text(e.clone())
                                         .size(sub_sz)
-                                        .color(theme::INK),
+                                        .color(theme::DANGER),
                                     err_actions,
                                 ]
-                                .spacing(8),
+                                .spacing(10),
                             );
                         }
                         Status::Ready(_) => {
@@ -1065,7 +1127,7 @@ impl PopupState {
                     if card.is_some() {
                         right_body = right_body.push(
                             container(h_divider()).padding(Padding {
-                                top: 4.0,
+                                top: 2.0,
                                 right: 0.0,
                                 bottom: 2.0,
                                 left: 0.0,
@@ -1087,9 +1149,15 @@ impl PopupState {
             .on_double_click(SplitReset)
             .interaction(iced::mouse::Interaction::ResizingHorizontally);
 
-            let mut right_footer = row![container(text("")).width(Fill)]
-                .spacing(4)
-                .align_y(Center);
+            let mut right_footer = row![].spacing(6).align_y(Center);
+            if let Some((msg, is_err)) = &live_status {
+                right_footer = right_footer.push(
+                    text(msg.clone())
+                        .size(12)
+                        .color(if *is_err { theme::DANGER } else { theme::TEXT_MUTED }),
+                );
+            }
+            right_footer = right_footer.push(container(text("")).width(Fill));
             if let Some(value) = &ready_text {
                 right_footer = right_footer.push(speak_btn(
                     "card:0",
@@ -1099,15 +1167,24 @@ impl PopupState {
                     "朗读译文",
                 ));
             }
+            if let Some(txt) = copy_text.clone() {
+                right_footer = right_footer.push(
+                    button(
+                        row![
+                            icon(Icon::Copy, 13.0, theme::INK),
+                            text("复制").size(12).color(theme::INK),
+                        ]
+                        .spacing(4)
+                        .align_y(Center),
+                    )
+                    .padding(Padding::from([4, 9]))
+                    .style(theme::btn_secondary)
+                    .on_press(Copy(txt)),
+                );
+            }
             let right_footer_bar = container(right_footer)
                 .width(Fill)
-                .height(48)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 14.0,
-                    left: 0.0,
-                })
+                .height(38)
                 .align_y(Center);
 
             let right_area = container(
@@ -1125,38 +1202,45 @@ impl PopupState {
             .width(Fill)
             .height(Fill)
             .padding(Padding {
-                top: 4.0,
+                top: 0.0,
                 right: 0.0,
-                bottom: 0.0,
-                left: col_pad - 4.0,
+                bottom: 4.0,
+                left: 8.0,
             });
 
-            column![
-                lang_bar,
-                h_divider(),
+            let panes = container(
                 row![left_col, main_split, right_area]
                     .width(Fill)
                     .height(Fill),
-            ]
+            )
             .width(Fill)
             .height(Fill)
-            .into()
+            .padding(Padding::from([0.0, col_pad]));
+
+            column![lang_bar, h_divider(), panes]
+                .width(Fill)
+                .height(Fill)
+                .into()
         };
 
-        let body = container(responsive(make_workspace))
+        let workspace = container(responsive(make_workspace))
+            .width(Fill)
+            .height(Fill)
+            .style(theme::workspace_card);
+
+        let body = container(workspace)
             .width(Fill)
             .height(Fill)
             .padding(Padding {
                 top: 2.0,
-                right: 28.0,
-                bottom: 0.0,
-                left: 28.0,
+                right: 12.0,
+                bottom: 12.0,
+                left: 12.0,
             });
 
         let content = column![titlebar, body].width(Fill).height(Fill);
 
-        let bottom_dock = self.view_bottom_capsule(trans_loading, dict_loading, trans_error, primary_text);
-        let mut layers = stack![content, bottom_dock];
+        let mut layers = stack![content];
         if let Some(which) = self.open_menu {
             let backdrop = mouse_area(container(text("")).width(Fill).height(Fill))
                 .on_press(ToggleMenu(None));
@@ -1175,51 +1259,77 @@ impl PopupState {
 
     fn view_history(&self, title_sz: f32, sub_sz: f32) -> Element<'_, Event> {
         use Event::*;
+        let back_btn = button(
+            row![
+                icon(Icon::ChevronLeft, 15.0, theme::INK),
+                text("返回翻译").size(13).color(theme::INK),
+            ]
+            .spacing(4)
+            .align_y(Center),
+        )
+        .padding(Padding::from([5, 10]))
+        .style(theme::btn_ghost)
+        .on_press(History);
+
         let titlebar = row![
-            theme::tip(
-                bar_btn(Icon::Close, 17.0, theme::GLYPH, Some(History)),
-                "返回翻译",
-                tooltip::Position::Bottom,
-                6.0,
-            ),
+            back_btn,
             theme::drag_strip(DragWindow, MaximizeWindow, ShowWindowMenu),
             window_controls(MinimizeWindow, MaximizeWindow, Close, false),
         ]
         .spacing(4)
-        .height(46)
-        .padding(Padding { top: 8.0, right: 12.0, bottom: 0.0, left: 16.0 })
+        .height(42)
+        .padding(Padding {
+            top: 6.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 10.0,
+        })
         .align_y(Center);
 
         let matches = self.history.search(&self.search);
         let title_block = row![
             column![
-                text("历史记录").size(title_sz).font(theme::ui_semibold()).color(theme::INK),
-                text(format!("{} 条记录", matches.len())).size(13.5).color(theme::SECONDARY),
+                text("历史记录")
+                    .size(title_sz.min(theme::PAGE_TITLE_SIZE))
+                    .font(theme::ui_semibold())
+                    .color(theme::INK),
+                text(format!("{} 条记录", matches.len()))
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
             ]
-            .spacing(4)
+            .spacing(3)
             .width(Fill),
-            button(text("清空全部").size(13).color(theme::SECONDARY))
+            button(text("清空全部").size(12.5))
                 .padding(Padding::from([6, 12]))
-                .style(theme::btn_ghost)
+                .style(theme::btn_danger)
                 .on_press(Clear),
         ]
         .align_y(Alignment::End);
 
         let search_bar = text_input("搜索原文或译文…", &self.search)
-            .size(14)
-            .padding(Padding::from([9, 12]))
-            .style(theme::input)
+            .size(13.5)
+            .padding(Padding::from([9, 14]))
+            .style(theme::input_on_canvas)
             .on_input(Search);
 
         let list_content: Element<'_, Event> = if matches.is_empty() {
-            container(text("还没有保存的翻译记录。").size(sub_sz).color(theme::SECONDARY))
+            container(
+                container(
+                    text("还没有保存的翻译记录。")
+                        .size(sub_sz.min(14.5))
+                        .color(theme::TEXT_SECONDARY),
+                )
                 .width(Fill)
-                .padding(Padding::from([40, 0]))
-                .into()
+                .padding(Padding::from([36, 0]))
+                .center_x(Fill),
+            )
+            .width(Fill)
+            .style(theme::card)
+            .into()
         } else {
             theme::history_list(&matches, 72, 86, Some(Prefill))
         };
-        let entries = column![list_content, container(text("")).height(90)].width(Fill);
+        let entries = column![list_content, container(text("")).height(16)].width(Fill);
 
         let body = container(
             column![
@@ -1231,44 +1341,20 @@ impl PopupState {
                     .direction(theme::slim_scrollbar_dir())
                     .style(theme::scrollable),
             ]
-            .spacing(16)
+            .spacing(12)
             .width(Fill)
             .height(Fill),
         )
         .width(Fill)
         .height(Fill)
-        .padding(Padding { top: 8.0, right: 28.0, bottom: 0.0, left: 28.0 });
-        let content = column![titlebar, body].width(Fill).height(Fill);
+        .padding(Padding {
+            top: 4.0,
+            right: 20.0,
+            bottom: 8.0,
+            left: 20.0,
+        });
 
-        let pill = container(
-            button(
-                row![
-                    container(icon(Icon::Camera, 15.0, theme::PAPER))
-                        .width(34)
-                        .height(34)
-                        .center_x(34)
-                        .center_y(34)
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(theme::INK)),
-                            border: Border { radius: 999.0.into(), ..Default::default() },
-                            ..Default::default()
-                        }),
-                    text("返回翻译").size(14.5).color(theme::INK),
-                ]
-                .spacing(10)
-                .align_y(Center),
-            )
-            .padding(Padding { top: 5.0, right: 18.0, bottom: 5.0, left: 5.0 })
-            .style(theme::btn_capsule_circle)
-            .on_press(History),
-        )
-        .width(Fill)
-        .height(Fill)
-        .padding(Padding { top: 0.0, right: 0.0, bottom: 20.0, left: 0.0 })
-        .align_x(Center)
-        .align_y(Alignment::End);
-
-        theme::wrap_window_frame(stack![content, pill])
+        theme::wrap_window_frame(column![titlebar, body].width(Fill).height(Fill))
     }
 
     fn view_dict<'a>(
@@ -1311,7 +1397,7 @@ impl PopupState {
                 col = col.push(text("正在查阅词典…").size(14).color(theme::TERTIARY));
             }
             Status::Error(e) => {
-                col = col.push(text(e.clone()).size(14.0).color(theme::INK));
+                col = col.push(text(e.clone()).size(14.0).color(theme::DANGER));
             }
             Status::Ready(d) => {
                 let mut head_row = row![
@@ -1345,15 +1431,15 @@ impl PopupState {
                                 icon(
                                     if dactive { Icon::Stop } else { Icon::Volume },
                                     12.5,
-                                    if dactive { theme::INK } else { theme::GLYPH },
+                                    if dactive { theme::PRIMARY } else { theme::GLYPH },
                                 ),
-                                text(caption).size(12.5).color(theme::SECONDARY),
+                                text(caption).size(12.5).color(theme::TEXT_SECONDARY),
                             ]
-                            .spacing(4)
+                            .spacing(5)
                             .align_y(Center),
                         )
-                        .padding(Padding::from([3, 6]))
-                        .style(theme::btn_ghost)
+                        .padding(Padding::from([4, 9]))
+                        .style(theme::btn_secondary)
                         .on_press(Speak(dkey, d.word.clone(), "en".into(), url.clone())),
                     );
                 }
@@ -1394,77 +1480,6 @@ impl PopupState {
         col.into()
     }
 
-    fn view_bottom_capsule(
-        &self,
-        trans_loading: bool,
-        dict_loading: bool,
-        trans_error: bool,
-        primary_text: Option<String>,
-    ) -> Element<'_, Event> {
-        use Event::*;
-        let caption: Option<String> = if let Some((_, msg)) = &self.feedback {
-            Some(msg.clone())
-        } else if trans_error {
-            Some("翻译失败，请重试".to_string())
-        } else if trans_loading {
-            Some("正在翻译".to_string())
-        } else if dict_loading {
-            Some("正在查词".to_string())
-        } else {
-            None
-        };
-
-        let circle = |kind: Icon, icon_sz: f32, btn_sz: f32, color: Color, primary: bool, label: &'static str, ev: Option<Event>| {
-            let btn = button(
-                container(icon(kind, icon_sz, color))
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .center_y(Fill),
-            )
-            .width(btn_sz)
-            .height(btn_sz)
-            .padding(0)
-            .style(if primary { theme::btn_ink_circle } else { theme::btn_capsule_circle })
-            .on_press_maybe(ev);
-            theme::tip(btn, label, tooltip::Position::Top, 8.0)
-        };
-
-        let capsule = container(
-            row![
-                circle(Icon::ScanText, 19.0, 48.0, theme::INK, false, "截图识字", Some(CaptureOcr)),
-                circle(Icon::Camera, 20.0, 56.0, theme::PAPER, true, "截图翻译", Some(CaptureTranslate)),
-                circle(
-                    Icon::Copy,
-                    18.5,
-                    48.0,
-                    if primary_text.is_some() { theme::INK } else { theme::TERTIARY },
-                    false,
-                    "复制译文",
-                    primary_text.map(Copy),
-                ),
-            ]
-            .spacing(16)
-            .align_y(Center),
-        )
-        .padding(5)
-        .style(theme::capsule_shell);
-
-        let mut dock_col = column![].spacing(12).align_x(Center);
-        if let Some(msg) = caption {
-            dock_col = dock_col.push(text(msg).size(13.5).color(theme::SECONDARY));
-        }
-        dock_col = dock_col.push(capsule);
-
-        container(dock_col)
-            .width(Fill)
-            .height(Fill)
-            .padding(Padding { top: 0.0, right: 0.0, bottom: 18.0, left: 0.0 })
-            .align_x(Center)
-            .align_y(Alignment::End)
-            .into()
-    }
-
     fn view_dropdown_menu(
         &self,
         which: OpenMenu,
@@ -1476,23 +1491,27 @@ impl PopupState {
         use Event::*;
         let mut list_col = column![].spacing(2).width(Fill);
         let menu_item = |label: String, size: f32, active: bool, ev: Event| {
-            button(text(label).size(size).color(if active { theme::INK } else { theme::REPLY }))
-                .width(Fill)
-                .padding(Padding::from([6, 10]))
-                .style(theme::btn_nav(active))
-                .on_press(ev)
+            button(
+                text(label)
+                    .size(size)
+                    .color(if active { theme::PRIMARY } else { theme::INK }),
+            )
+            .width(Fill)
+            .padding(Padding::from([7, 10]))
+            .style(theme::btn_nav(active))
+            .on_press(ev)
         };
         let (align_x, left_pad, right_pad, menu_w) = match which {
             OpenMenu::SourceLang => {
                 for &(t, _, _) in &LANG_SPECS {
                     let lang = SourceLang(t);
-                    list_col = list_col.push(menu_item(lang.to_string(), 13.5, lang == selected_source_lang, SelectSourceLang(lang)));
+                    list_col = list_col.push(menu_item(lang.to_string(), 13.0, lang == selected_source_lang, SelectSourceLang(lang)));
                 }
-                (Alignment::Start, 28.0, 0.0, 152.0)
+                (Alignment::Start, 24.0, 0.0, 152.0)
             }
             OpenMenu::TargetLang => {
                 for &(lang, _, _) in &LANG_SPECS {
-                    list_col = list_col.push(menu_item(lang.to_string(), 13.5, lang == selected_target, SelectTarget(lang)));
+                    list_col = list_col.push(menu_item(lang.to_string(), 13.0, lang == selected_target, SelectTarget(lang)));
                 }
                 (Alignment::Start, 148.0, 0.0, 152.0)
             }
@@ -1502,7 +1521,7 @@ impl PopupState {
                     let label = src.label.clone();
                     list_col = list_col.push(menu_item(label, 13.0, active, SelectSource(src)));
                 }
-                (Alignment::End, 0.0, 28.0, 176.0)
+                (Alignment::End, 0.0, 24.0, 176.0)
             }
         };
         let menu_card = container(
@@ -1516,19 +1535,19 @@ impl PopupState {
         .padding(5)
         .style(|_| container::Style {
             text_color: Some(theme::INK),
-            background: Some(Background::Color(theme::PAPER)),
+            background: Some(Background::Color(theme::CARD_BG)),
             border: Border {
-                color: theme::BORDER_STRONG,
+                color: theme::rgba(0xE5, 0xE7, 0xEB, 1.0),
                 width: 1.0,
-                radius: 10.0.into(),
+                radius: 12.0.into(),
             },
-            shadow: theme::SHADOW_CAPSULE,
+            shadow: theme::SHADOW_POPUP,
             snap: true,
         });
         container(menu_card)
             .width(Fill)
             .height(Fill)
-            .padding(Padding { top: 90.0, right: right_pad, bottom: 16.0, left: left_pad })
+            .padding(Padding { top: 86.0, right: right_pad, bottom: 16.0, left: left_pad })
             .align_x(align_x)
             .align_y(Alignment::Start)
             .into()

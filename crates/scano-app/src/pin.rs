@@ -69,7 +69,7 @@ fn pin_icon_btn<'a>(
     action: Action,
     active: bool,
 ) -> Element<'a, Msg> {
-    let fg = if active { theme::INK } else { theme::FLOAT_TEXT };
+    let fg = if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_TEXT };
     let btn = button(icon(kind, 13.5, fg))
         .padding(Padding::from([5, 6]))
         .style(theme::btn_icon_capsule(active))
@@ -290,7 +290,7 @@ impl Pane {
                 Switch
             };
             let sw_fg = if self.engine_menu_open {
-                theme::INK
+                theme::FLOAT_ACTIVE_TEXT
             } else {
                 theme::FLOAT_TEXT
             };

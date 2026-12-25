@@ -30,6 +30,8 @@ pub enum Icon {
     Refresh,
     Trash,
     ChevronDown,
+    ChevronUp,
+    ChevronLeft,
 }
 
 struct IconProgram {
@@ -300,6 +302,20 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 b.line_to(p(12.0, 6.0));
                 frame.stroke(&b.build(), stroke);
             }
+            Icon::ChevronUp => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(p(4.0, 10.0));
+                b.line_to(p(8.0, 5.8));
+                b.line_to(p(12.0, 10.0));
+                frame.stroke(&b.build(), stroke);
+            }
+            Icon::ChevronLeft => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(p(10.0, 4.0));
+                b.line_to(p(5.8, 8.0));
+                b.line_to(p(10.0, 12.0));
+                frame.stroke(&b.build(), stroke);
+            }
         }
 
         vec![frame.into_geometry()]
@@ -313,7 +329,7 @@ pub fn icon<'a, Message: 'a>(kind: Icon, size: f32, color: Color) -> Element<'a,
         .into()
 }
 
-/// Uniform 34×34px square ghost icon button for integrated frameless titlebars.
+/// Uniform 32×32px rounded-square ghost icon button for integrated frameless titlebars.
 pub fn bar_btn<'a, Message: Clone + 'a>(
     kind: Icon,
     icon_size: f32,
@@ -328,10 +344,10 @@ pub fn bar_btn<'a, Message: Clone + 'a>(
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
-    .width(Length::Fixed(34.0))
-    .height(Length::Fixed(34.0))
+    .width(Length::Fixed(32.0))
+    .height(Length::Fixed(32.0))
     .padding(0)
-    .style(crate::theme::btn_ghost)
+    .style(crate::theme::btn_icon_ghost)
     .on_press_maybe(on_press)
 }
 

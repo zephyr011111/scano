@@ -3,10 +3,9 @@ use crate::{
     theme,
 };
 use iced::{
-    Alignment, Center, Element, Fill, Padding,
+    Center, Element, Fill, Padding,
     widget::{
-        button, column, container, mouse_area, row, scrollable, space, stack, text, text_editor,
-        tooltip,
+        Space, button, column, container, mouse_area, row, scrollable, stack, text, text_editor,
     },
 };
 
@@ -37,6 +36,7 @@ impl OcrState {
 
     pub fn view(&self, font_size: u8) -> Element<'_, Event> {
         let body_sz = font_size.clamp(14, 26) as f32;
+        let char_count = self.content.text().chars().count();
 
         let titlebar = row![
             mouse_area(
@@ -45,9 +45,11 @@ impl OcrState {
                         .size(theme::BRAND_COMPACT_SIZE)
                         .font(theme::ui_semibold())
                         .color(theme::INK),
-                    space::horizontal().width(10),
-                    text(&self.status).size(12.5).color(theme::SECONDARY),
+                    text("·").size(13).color(theme::TERTIARY),
+                    text("截图识字").size(13).color(theme::TEXT_SECONDARY),
                 ]
+                .spacing(6)
+                .padding(Padding::from([0, 4]))
                 .align_y(Center),
             )
             .on_press(Event::DragWindow)
@@ -61,91 +63,93 @@ impl OcrState {
                 false,
             ),
         ]
-        .height(44)
+        .height(40)
         .padding(Padding {
-            top: 8.0,
-            right: 12.0,
+            top: 6.0,
+            right: 10.0,
             bottom: 0.0,
-            left: 24.0,
+            left: 16.0,
         })
         .align_y(Center);
 
-        let header = text("截图识字")
-            .size(24)
-            .font(theme::ui_semibold())
-            .color(theme::INK);
-
         let editor = scrollable(
-            column![
-                text_editor(&self.content)
-                    .id("ocr-output")
-                    .size(body_sz)
-                    .line_height(1.5)
-                    .padding(Padding::ZERO)
-                    .placeholder("未识别到文字，可在此手动输入…")
-                    .style(theme::editor_style)
-                    .on_action(Event::Edit),
-                container(text("")).height(100),
-            ]
-            .width(Fill),
+            text_editor(&self.content)
+                .id("ocr-output")
+                .size(body_sz)
+                .line_height(1.5)
+                .padding(Padding {
+                    top: 14.0,
+                    right: 14.0,
+                    bottom: 14.0,
+                    left: 16.0,
+                })
+                .placeholder("未识别到文字，可在此手动输入…")
+                .style(theme::editor_style)
+                .on_action(Event::Edit),
         )
         .width(Fill)
         .height(Fill)
         .direction(theme::slim_scrollbar_dir())
         .style(theme::scrollable);
 
-        let body = container(column![header, editor].spacing(12).width(Fill).height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .padding(Padding {
-                top: 8.0,
-                right: 26.0,
-                bottom: 0.0,
-                left: 26.0,
-            });
-        let content = column![titlebar, body].width(Fill).height(Fill);
-
-        let circle = |kind: Icon, icon_sz: f32, btn_sz: f32, primary: bool, label: &'static str, ev: Event| {
-            let fg = if primary { theme::PAPER } else { theme::INK };
-            let btn = button(
-                container(icon(kind, icon_sz, fg))
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .center_y(Fill),
-            )
-            .width(btn_sz)
-            .height(btn_sz)
-            .padding(0)
-            .style(if primary { theme::btn_ink_circle } else { theme::btn_capsule_circle })
-            .on_press(ev);
-            theme::tip(btn, label, tooltip::Position::Top, 8.0)
+        let footer_left = if self.status.is_empty() {
+            text(format!("{char_count} 字")).size(12).color(theme::TEXT_MUTED)
+        } else {
+            text(format!("{char_count} 字 · {}", self.status))
+                .size(12)
+                .color(theme::TEXT_MUTED)
         };
 
-        let capsule = container(
+        let footer = container(
             row![
-                circle(Icon::ExternalLink, 17.5, 44.0, false, "双栏翻译", Event::Translate),
-                circle(Icon::Copy, 18.5, 52.0, true, "复制文本", Event::Copy),
-                circle(Icon::Close, 17.5, 44.0, false, "关闭", Event::Close),
+                footer_left,
+                Space::new().width(Fill),
+                button(
+                    row![
+                        icon(Icon::ExternalLink, 13.5, theme::INK),
+                        text("双栏翻译").size(12.5).color(theme::INK),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                )
+                .padding(Padding::from([6, 12]))
+                .style(theme::btn_secondary)
+                .on_press(Event::Translate),
+                button(
+                    row![
+                        icon(Icon::Copy, 13.5, iced::Color::WHITE),
+                        text("复制文本").size(12.5).color(iced::Color::WHITE),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                )
+                .padding(Padding::from([6, 14]))
+                .style(theme::btn_primary)
+                .on_press(Event::Copy),
             ]
-            .spacing(14)
+            .spacing(8)
             .align_y(Center),
         )
-        .padding(5)
-        .style(theme::capsule_shell);
+        .width(Fill)
+        .height(44)
+        .padding(Padding::from([0, 14]))
+        .align_y(Center);
 
-        let dock = container(capsule)
+        let card = container(column![editor, theme::card_divider(), footer].width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(theme::workspace_card);
+
+        let body = container(card)
             .width(Fill)
             .height(Fill)
             .padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 18.0,
-                left: 0.0,
-            })
-            .align_x(Center)
-            .align_y(Alignment::End);
+                top: 2.0,
+                right: 12.0,
+                bottom: 12.0,
+                left: 12.0,
+            });
 
-        theme::wrap_window_frame(stack![content, dock])
+        theme::wrap_window_frame(stack![column![titlebar, body].width(Fill).height(Fill)])
     }
 }

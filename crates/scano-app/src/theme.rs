@@ -1,16 +1,17 @@
-//! Unified design tokens, widget styles, and shared UI primitives (**Ivory Tide**).
+//! Unified design tokens, widget styles, and shared Miuix Light UI primitives.
 //!
-//! Warm ivory paper (`#FAF8F3`), unified system sans-serif typography,
-//! soft state slivers (powder blue / terracotta blush / sand), and translucent-white
-//! floating capsules holding one solid ink (`#1F1E1B`) circle.
+//! Cool light-grey canvas (`#F7F7F7`), borderless pure-white `16px` rounded
+//! cards (`#FFFFFF`), slate-blue group headings (`#8C93B0`), HyperOS Blue
+//! primary accent (`#3482FF`), borderless grey controls (`#F0F0F0`), capsule
+//! switches, inset segmented controls, and dark translucent floating overlays.
 
 use iced::{
-    Background, Border, Center, Color, Element, Fill, Font, Gradient, Length, Padding, Radians,
-    Shadow, Theme, Vector, font, gradient,
+    Alignment, Background, Border, Center, Color, Element, Fill, Font, Length, Padding, Shadow,
+    Theme, Vector, font,
     overlay::menu,
     theme::Palette,
     widget::{
-        button, checkbox as cb, column, container, mouse_area, pick_list as pl, row, rule,
+        button, column, container, mouse_area, pick_list as pl, row, rule,
         scrollable::{self as sc, Direction, Rail, Scrollbar, Scroller},
         text, text_editor, text_input, tooltip,
     },
@@ -35,30 +36,40 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     }
 }
 
-// ── Ivory Tide Canvas & Paper (Light) ───────────────────────────────────────
-pub const PAPER: Color = rgb(0xFA, 0xF8, 0xF3); // The only background
-pub const SURFACE_MUTED: Color = rgb(0xF4, 0xF1, 0xEA); // Subtle recessed warm paper for code/paths
-pub const BORDER: Color = rgb(0xE9, 0xE5, 0xDC); // Hairline
-pub const BORDER_STRONG: Color = rgb(0xD6, 0xD0, 0xC4);
+// ── Miuix Light Canvas & Surfaces ───────────────────────────────────────────
+pub const SURFACE: Color = rgb(0xF7, 0xF7, 0xF7); // Window root & settings sidebar
+pub const CARD_BG: Color = rgb(0xFF, 0xFF, 0xFF); // Grouped cards & workspace sheets
+pub const CONTROL_BG: Color = rgb(0xF0, 0xF0, 0xF0); // Frameless inputs / secondary buttons / segment well
+pub const CONTROL_HOVER: Color = rgb(0xE6, 0xE6, 0xE6);
+pub const CONTROL_PRESSED: Color = rgb(0xDC, 0xDC, 0xDC);
+pub const SURFACE_MUTED: Color = rgb(0xF5, 0xF6, 0xF8); // Subtle recessed path/code fill
+pub const SWITCH_TRACK_OFF: Color = rgb(0xDC, 0xDF, 0xE6);
+pub const BORDER: Color = rgb(0xEF, 0xEF, 0xEF); // Inner card row hairline
+pub const BORDER_STRONG: Color = rgb(0xE0, 0xE0, 0xE0); // Subtle popup/menu outline
 
 // ── Typography Ink Steps ────────────────────────────────────────────────────
-pub const INK: Color = rgb(0x1F, 0x1E, 0x1B); // Warm near-black, never #000000
-pub const TRANSLATION_TEXT: Color = rgb(0x38, 0x36, 0x32); // High-contrast translation body
-pub const REPLY: Color = rgb(0x6B, 0x67, 0x5F); // Secondary replies & muted text
-pub const SECONDARY: Color = rgb(0x8A, 0x86, 0x7E); // Captions, meta, inactive filters
-pub const TERTIARY: Color = rgb(0xB3, 0xAE, 0xA5); // Counts, placeholders
-pub const GLYPH: Color = rgb(0x76, 0x72, 0x6A); // Bare top-bar line icons
+pub const INK: Color = rgb(0x14, 0x14, 0x14);
+pub const TRANSLATION_TEXT: Color = rgb(0x1F, 0x1F, 0x1F);
+pub const REPLY: Color = rgb(0x66, 0x66, 0x66);
+pub const SECONDARY: Color = rgb(0x8F, 0x8F, 0x8F);
+pub const GROUP_TITLE: Color = rgb(0x8C, 0x93, 0xB0); // Signature Miuix SmallTitle slate-blue
+pub const TERTIARY: Color = rgb(0xB2, 0xB2, 0xB2);
+pub const GLYPH: Color = rgb(0x59, 0x59, 0x59);
 
 pub const TEXT_PRIMARY: Color = INK;
 pub const TEXT_SECONDARY: Color = REPLY;
 pub const TEXT_MUTED: Color = SECONDARY;
 
-// ── Primary & Semantic (emphasis by ink, never loud color) ──────────────────
-pub const ACCENT: Color = INK;
-pub const ACCENT_HOVER: Color = rgb(0x34, 0x32, 0x2D);
-pub const ACCENT_PRESSED: Color = rgb(0x47, 0x44, 0x3E);
-pub const ACCENT_SOFT: Color = rgb(0xEF, 0xEC, 0xE4);
-pub const SELECTION_BLUE: Color = rgba(0x3B, 0x82, 0xF6, 0.30);
+// ── Primary & Semantic (HyperOS Blue) ───────────────────────────────────────
+pub const PRIMARY: Color = rgb(0x34, 0x82, 0xFF);
+pub const ACCENT: Color = PRIMARY;
+pub const ACCENT_HOVER: Color = rgb(0x25, 0x73, 0xF0);
+pub const ACCENT_PRESSED: Color = rgb(0x1B, 0x63, 0xD8);
+pub const ACCENT_DISABLED: Color = rgb(0xC2, 0xD9, 0xFF);
+pub const ACCENT_SOFT: Color = rgb(0xEA, 0xF2, 0xFF);
+pub const ACCENT_SOFT_HOVER: Color = rgb(0xDC, 0xE9, 0xFF);
+pub const ACCENT_SOFT_PRESSED: Color = rgb(0xCB, 0xE0, 0xFF);
+pub const SELECTION_BLUE: Color = rgba(0x34, 0x82, 0xFF, 0.24);
 
 pub fn parse_hex_rgb(spec: &str) -> Option<(u8, u8, u8)> {
     let hex = spec.trim().trim_start_matches('#');
@@ -76,34 +87,22 @@ pub fn normalize_hex_rgb(spec: &str) -> Option<String> {
     Some(format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
-pub const SUCCESS: Color = REPLY;
-pub const SUCCESS_SOFT: Color = rgb(0xEE, 0xF3, 0xEC);
+pub const SUCCESS: Color = rgb(0x16, 0xA3, 0x4A);
+pub const SUCCESS_SOFT: Color = rgb(0xEA, 0xF8, 0xEF);
 
-pub const WARN: Color = REPLY;
-pub const WARN_SOFT: Color = rgb(0xF5, 0xF0, 0xE2);
+pub const WARN: Color = rgb(0xD9, 0x77, 0x06);
+pub const WARN_SOFT: Color = rgb(0xFE, 0xF4, 0xE6);
 
-pub const DANGER: Color = INK; // DESIGN.md: "Error: a plain serif sentence in Ink. No red."
-pub const DANGER_SOFT: Color = rgb(0xF4, 0xEC, 0xE8);
+pub const DANGER: Color = rgb(0xE9, 0x46, 0x34);
+pub const DANGER_SOFT: Color = rgb(0xFD, 0xF2, 0xF0);
+pub const DANGER_SOFT_HOVER: Color = rgb(0xFA, 0xDC, 0xD8);
 
-// ── Tide State Colours (ONLY for the tide gradient and 3px data echoes) ─────
-pub const TIDE_LISTENING: Color = rgb(0xBF, 0xD3, 0xEA);
-pub const TIDE_LISTENING_DEEP: Color = rgb(0x9D, 0xB9, 0xDC);
-pub const TIDE_SPEAKING: Color = rgb(0xE9, 0xA4, 0x8E);
-pub const TIDE_SPEAKING_DEEP: Color = rgb(0xDE, 0x8C, 0x73);
-pub const TIDE_IDLE: Color = rgb(0xE6, 0xD7, 0xB8);
-pub const TIDE_IDLE_DEEP: Color = rgb(0xD9, 0xC5, 0x9C);
-
-// ── Floating Capsule (translucent white shell + pure white circles) ─────────
-pub const CAPSULE_SHELL_BG: Color = rgba(255, 255, 255, 0.46);
-pub const CAPSULE_SHELL_STROKE: Color = rgba(255, 255, 255, 0.76);
-pub const CAPSULE_BTN: Color = rgb(0xFF, 0xFF, 0xFF);
-pub const CAPSULE_BTN_HOVER: Color = rgb(0xF7, 0xF5, 0xF0);
-
-// ── Floating Dark Capsule (overlay / pin on arbitrary wallpapers) ───────────
-pub const FLOAT_BG: Color = INK;
-pub const FLOAT_BORDER: Color = rgb(0x35, 0x33, 0x2E);
-pub const FLOAT_TEXT: Color = PAPER;
-pub const FLOAT_HOVER: Color = rgb(0x2F, 0x2D, 0x28);
+// ── Floating Dark Toolbar (overlay / pin on arbitrary wallpapers) ───────────
+pub const FLOAT_BG: Color = rgba(0x24, 0x24, 0x24, 0.94);
+pub const FLOAT_BORDER: Color = rgba(255, 255, 255, 0.12);
+pub const FLOAT_TEXT: Color = rgb(0xF2, 0xF2, 0xF2);
+pub const FLOAT_ACTIVE_TEXT: Color = Color::WHITE;
+pub const FLOAT_HOVER: Color = rgba(255, 255, 255, 0.10);
 
 // ── Shadows ─────────────────────────────────────────────────────────────────
 pub const SHADOW_NONE: Shadow = Shadow {
@@ -113,23 +112,23 @@ pub const SHADOW_NONE: Shadow = Shadow {
 };
 
 pub const SHADOW_CIRCLE: Shadow = Shadow {
-    color: rgba(0, 0, 0, 0.07),
+    color: rgba(0, 0, 0, 0.08),
     offset: Vector::new(0.0, 1.0),
     blur_radius: 3.0,
 };
 
-pub const SHADOW_CAPSULE: Shadow = Shadow {
-    color: rgba(58, 66, 80, 0.12),
+pub const SHADOW_POPUP: Shadow = Shadow {
+    color: rgba(15, 23, 42, 0.12),
     offset: Vector::new(0.0, 8.0),
-    blur_radius: 18.0,
+    blur_radius: 24.0,
 };
 
 // ── Typography Helpers & Tokens ─────────────────────────────────────────────
 /// Desktop typographic scale tokens (unified system sans-serif across all windows).
-pub const BRAND_COMPACT_SIZE: f32 = 17.0;
-pub const BRAND_LARGE_SIZE: f32 = 24.0;
-pub const PAGE_TITLE_SIZE: f32 = 26.0;
-pub const HISTORY_ITEM_SIZE: f32 = 16.5;
+pub const BRAND_COMPACT_SIZE: f32 = 15.5;
+pub const BRAND_LARGE_SIZE: f32 = 22.0;
+pub const PAGE_TITLE_SIZE: f32 = 22.0;
+pub const HISTORY_ITEM_SIZE: f32 = 14.5;
 
 static UI_FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
 
@@ -166,9 +165,9 @@ pub fn ui_font() -> Font {
     }
 }
 
-/// Emphasized system UI font for headings (>= 16px).
+/// Emphasized system UI font for headings (>= 14px / group titles).
 /// On Windows, `Microsoft YaHei UI` ships Regular (400) and Bold (700) without a
-/// dedicated Semibold (600) face; avoid using this on small (<= 14px) CJK labels.
+/// dedicated Semibold (600) face; avoid using this on small (<= 13px) CJK labels.
 pub fn ui_semibold() -> Font {
     Font {
         weight: if cfg!(windows) {
@@ -183,11 +182,11 @@ pub fn ui_semibold() -> Font {
 // ── App Themes ──────────────────────────────────────────────────────────────
 pub fn app_theme() -> Theme {
     Theme::custom(
-        "IvoryTide",
+        "MiuixLight",
         Palette {
-            background: PAPER,
+            background: SURFACE,
             text: INK,
-            primary: INK,
+            primary: PRIMARY,
             success: SUCCESS,
             warning: WARN,
             danger: DANGER,
@@ -197,11 +196,11 @@ pub fn app_theme() -> Theme {
 
 pub fn pin_theme() -> Theme {
     Theme::custom(
-        "IvoryTidePin",
+        "MiuixLightPin",
         Palette {
             background: Color::TRANSPARENT,
             text: INK,
-            primary: INK,
+            primary: PRIMARY,
             success: SUCCESS,
             warning: WARN,
             danger: DANGER,
@@ -211,34 +210,16 @@ pub fn pin_theme() -> Theme {
 
 pub fn overlay_theme() -> Theme {
     Theme::custom(
-        "IvoryTideOverlay",
+        "MiuixLightOverlay",
         Palette {
             background: FLOAT_BG,
             text: FLOAT_TEXT,
-            primary: INK,
+            primary: PRIMARY,
             success: SUCCESS,
             warning: WARN,
             danger: DANGER,
         },
     )
-}
-
-// ── Tide State Gradient & Sliver ────────────────────────────────────────────
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tide {
-    Listening,
-    Speaking,
-    Idle,
-}
-
-impl Tide {
-    pub const fn pair(self) -> (Color, Color) {
-        match self {
-            Self::Listening => (TIDE_LISTENING, TIDE_LISTENING_DEEP),
-            Self::Speaking => (TIDE_SPEAKING, TIDE_SPEAKING_DEEP),
-            Self::Idle => (TIDE_IDLE, TIDE_IDLE_DEEP),
-        }
-    }
 }
 
 /// Whether frameless app windows draw their own rounded border + software drop shadow
@@ -254,42 +235,28 @@ pub fn uses_custom_window_chrome() -> bool {
     }
 }
 
-/// Signature 3px full-round vertical sliver marking a list row or secondary engine.
-pub fn tide_sliver(tide: Tide) -> impl Fn(&Theme) -> container::Style {
-    let (crest, deep) = tide.pair();
-    move |_| container::Style {
-        background: Some(Background::Gradient(Gradient::Linear(
-            gradient::Linear::new(Radians(std::f32::consts::PI))
-                .add_stop(0.0, crest)
-                .add_stop(1.0, deep),
-        ))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 999.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
 // ── Container Styles ────────────────────────────────────────────────────────
-/// Frameless rounded ivory window shell with a crisp 1px warm hairline border
-/// and soft drop shadow when using custom window chrome (Win10 / Linux Wayland).
+/// Frameless rounded Miuix window shell with subtle outline and soft elevation
+/// when using custom window chrome (Win10 / Linux Wayland).
 pub fn window_frame(_: &Theme) -> container::Style {
     let custom = uses_custom_window_chrome();
     container::Style {
         text_color: Some(INK),
-        background: Some(Background::Color(PAPER)),
+        background: Some(Background::Color(SURFACE)),
         border: Border {
-            color: if custom { BORDER_STRONG } else { Color::TRANSPARENT },
+            color: if custom {
+                rgba(0, 0, 0, 0.09)
+            } else {
+                Color::TRANSPARENT
+            },
             width: if custom { 1.0 } else { 0.0 },
-            radius: if custom { 12.0.into() } else { 0.0.into() },
+            radius: if custom { 14.0.into() } else { 0.0.into() },
         },
         shadow: if custom {
             Shadow {
-                color: rgba(18, 16, 14, 0.30),
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
+                color: rgba(15, 23, 42, 0.18),
+                offset: Vector::new(0.0, 3.0),
+                blur_radius: 12.0,
             }
         } else {
             SHADOW_NONE
@@ -300,7 +267,7 @@ pub fn window_frame(_: &Theme) -> container::Style {
 
 /// Wraps a frameless window root with the platform-appropriate chrome shell:
 /// - Win11: flush opaque frame (DWM provides native rounded corners, border & shadow).
-/// - Win10 / Linux Wayland: 16px transparent outer gutter + rounded ivory card with 1px border & soft shadow.
+/// - Win10 / Linux Wayland: 16px transparent outer gutter + rounded `#F7F7F7` window with soft shadow.
 pub fn wrap_window_frame<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     let custom = uses_custom_window_chrome();
     let inner = container(content)
@@ -324,45 +291,37 @@ pub fn sidebar(_: &Theme) -> container::Style {
     }
 }
 
-/// Flat paper section (Ivory Tide: no boxed cards; separation is via whitespace and hairlines).
+/// Standard Miuix borderless pure-white 16px rounded grouped card.
 pub fn card(_: &Theme) -> container::Style {
     container::Style {
         text_color: Some(INK),
-        background: None,
+        background: Some(Background::Color(CARD_BG)),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 0.0.into(),
+            radius: 16.0.into(),
         },
         shadow: SHADOW_NONE,
         snap: true,
     }
 }
 
+/// Pure-white 16px rounded workspace card used by the translator dual-pane & OCR editor.
+pub fn workspace_card(_: &Theme) -> container::Style {
+    card(&app_theme())
+}
+
+/// Borderless recessed fill for code commands and read-only paths.
 pub fn card_muted(_: &Theme) -> container::Style {
     container::Style {
         text_color: Some(INK),
         background: Some(Background::Color(SURFACE_MUTED)),
         border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 8.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
         },
         ..Default::default()
-    }
-}
-
-pub fn capsule_shell(_: &Theme) -> container::Style {
-    container::Style {
-        text_color: Some(INK),
-        background: Some(Background::Color(CAPSULE_SHELL_BG)),
-        border: Border {
-            color: CAPSULE_SHELL_STROKE,
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        shadow: SHADOW_CAPSULE,
-        snap: true,
     }
 }
 
@@ -410,12 +369,12 @@ pub fn tooltip_box(_: &Theme) -> container::Style {
 
 pub fn badge_accent(_: &Theme) -> container::Style {
     container::Style {
-        text_color: Some(INK),
+        text_color: Some(PRIMARY),
         background: Some(Background::Color(ACCENT_SOFT)),
         border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 999.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
@@ -423,12 +382,12 @@ pub fn badge_accent(_: &Theme) -> container::Style {
 
 pub fn badge_success(_: &Theme) -> container::Style {
     container::Style {
-        text_color: Some(REPLY),
+        text_color: Some(SUCCESS),
         background: Some(Background::Color(SUCCESS_SOFT)),
         border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 999.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
@@ -436,12 +395,12 @@ pub fn badge_success(_: &Theme) -> container::Style {
 
 pub fn badge_warn(_: &Theme) -> container::Style {
     container::Style {
-        text_color: Some(REPLY),
+        text_color: Some(WARN),
         background: Some(Background::Color(WARN_SOFT)),
         border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 999.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
@@ -449,12 +408,12 @@ pub fn badge_warn(_: &Theme) -> container::Style {
 
 pub fn badge_neutral(_: &Theme) -> container::Style {
     container::Style {
-        text_color: Some(SECONDARY),
-        background: Some(Background::Color(SURFACE_MUTED)),
+        text_color: Some(REPLY),
+        background: Some(Background::Color(CONTROL_BG)),
         border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 999.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
@@ -462,12 +421,25 @@ pub fn badge_neutral(_: &Theme) -> container::Style {
 
 pub fn status_banner(_: &Theme) -> container::Style {
     container::Style {
-        text_color: Some(REPLY),
-        background: Some(Background::Color(SURFACE_MUTED)),
+        text_color: Some(PRIMARY),
+        background: Some(Background::Color(ACCENT_SOFT)),
         border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 999.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn status_banner_warn(_: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(WARN),
+        background: Some(Background::Color(WARN_SOFT)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
         },
         ..Default::default()
     }
@@ -476,22 +448,6 @@ pub fn status_banner(_: &Theme) -> container::Style {
 pub fn divider(_: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BORDER)),
-        ..Default::default()
-    }
-}
-
-/// Vertical 1px hairline that softly dissolves into the bottom tide glow.
-pub fn v_divider_fade(_: &Theme) -> container::Style {
-    let top = rgba(31, 30, 27, 0.11);
-    let mid = rgba(31, 30, 27, 0.08);
-    container::Style {
-        background: Some(Background::Gradient(Gradient::Linear(
-            gradient::Linear::new(Radians(std::f32::consts::PI))
-                .add_stop(0.0, top)
-                .add_stop(0.62, mid)
-                .add_stop(0.88, Color::TRANSPARENT)
-                .add_stop(1.0, Color::TRANSPARENT),
-        ))),
         ..Default::default()
     }
 }
@@ -506,52 +462,12 @@ pub fn rule_divider(_: &Theme) -> rule::Style {
 }
 
 // ── Button Styles ───────────────────────────────────────────────────────────
-pub fn btn_capsule_circle(_: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Active => CAPSULE_BTN,
-        button::Status::Hovered => CAPSULE_BTN_HOVER,
-        button::Status::Pressed => rgba(255, 255, 255, 0.72),
-        button::Status::Disabled => rgba(255, 255, 255, 0.55),
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: INK,
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 999.0.into(),
-        },
-        shadow: SHADOW_CIRCLE,
-        snap: true,
-    }
-}
-
-pub fn btn_ink_circle(_: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Active => INK,
-        button::Status::Hovered => ACCENT_HOVER,
-        button::Status::Pressed => rgba(31, 30, 27, 0.65),
-        button::Status::Disabled => rgba(31, 30, 27, 0.40),
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: PAPER,
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 999.0.into(),
-        },
-        shadow: SHADOW_CIRCLE,
-        snap: true,
-    }
-}
-
 pub fn btn_primary(_: &Theme, status: button::Status) -> button::Style {
     let (bg, text_color) = match status {
-        button::Status::Active => (INK, PAPER),
-        button::Status::Hovered => (ACCENT_HOVER, PAPER),
-        button::Status::Pressed => (ACCENT_PRESSED, PAPER),
-        button::Status::Disabled => (rgba(31, 30, 27, 0.35), rgba(250, 248, 243, 0.85)),
+        button::Status::Active => (PRIMARY, Color::WHITE),
+        button::Status::Hovered => (ACCENT_HOVER, Color::WHITE),
+        button::Status::Pressed => (ACCENT_PRESSED, Color::WHITE),
+        button::Status::Disabled => (ACCENT_DISABLED, Color::WHITE),
     };
     button::Style {
         background: Some(Background::Color(bg)),
@@ -559,39 +475,60 @@ pub fn btn_primary(_: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 999.0.into(),
+            radius: 10.0.into(),
         },
         shadow: SHADOW_NONE,
         snap: true,
     }
 }
 
-pub fn btn_secondary(_: &Theme, status: button::Status) -> button::Style {
-    let (bg, border_color, text_color) = match status {
-        button::Status::Active => (PAPER, BORDER_STRONG, INK),
-        button::Status::Hovered => (SURFACE_MUTED, INK, INK),
-        button::Status::Pressed => (ACCENT_SOFT, INK, INK),
-        button::Status::Disabled => (PAPER, BORDER, TERTIARY),
+pub fn btn_primary_soft(_: &Theme, status: button::Status) -> button::Style {
+    let (bg, text_color) = match status {
+        button::Status::Active => (ACCENT_SOFT, PRIMARY),
+        button::Status::Hovered => (ACCENT_SOFT_HOVER, ACCENT_HOVER),
+        button::Status::Pressed => (ACCENT_SOFT_PRESSED, ACCENT_PRESSED),
+        button::Status::Disabled => (CONTROL_BG, TERTIARY),
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color,
         border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 999.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
         },
         shadow: SHADOW_NONE,
         snap: true,
     }
 }
 
-/// Subtle rectangular-rounded row button (8px radius) for multi-line list rows.
+/// Borderless Miuix secondary button (`#F0F0F0` solid fill, `10px` radius).
+pub fn btn_secondary(_: &Theme, status: button::Status) -> button::Style {
+    let (bg, text_color) = match status {
+        button::Status::Active => (CONTROL_BG, rgb(0x26, 0x26, 0x26)),
+        button::Status::Hovered => (CONTROL_HOVER, INK),
+        button::Status::Pressed => (CONTROL_PRESSED, INK),
+        button::Status::Disabled => (SURFACE_MUTED, TERTIARY),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
+        },
+        shadow: SHADOW_NONE,
+        snap: true,
+    }
+}
+
+/// Subtle list-row button (`8px` radius).
 pub fn btn_row(_: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Active => None,
-        button::Status::Hovered => Some(Background::Color(rgba(31, 30, 27, 0.04))),
-        button::Status::Pressed => Some(Background::Color(rgba(31, 30, 27, 0.08))),
+        button::Status::Hovered => Some(Background::Color(rgba(0, 0, 0, 0.035))),
+        button::Status::Pressed => Some(Background::Color(rgba(0, 0, 0, 0.065))),
         button::Status::Disabled => None,
     };
     button::Style {
@@ -610,8 +547,8 @@ pub fn btn_row(_: &Theme, status: button::Status) -> button::Style {
 pub fn btn_ghost(_: &Theme, status: button::Status) -> button::Style {
     let (bg, text_color) = match status {
         button::Status::Active => (None, REPLY),
-        button::Status::Hovered => (Some(Background::Color(rgba(31, 30, 27, 0.05))), INK),
-        button::Status::Pressed => (Some(Background::Color(rgba(31, 30, 27, 0.10))), INK),
+        button::Status::Hovered => (Some(Background::Color(rgba(0, 0, 0, 0.05))), INK),
+        button::Status::Pressed => (Some(Background::Color(rgba(0, 0, 0, 0.09))), INK),
         button::Status::Disabled => (None, TERTIARY),
     };
     button::Style {
@@ -620,7 +557,28 @@ pub fn btn_ghost(_: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 999.0.into(),
+            radius: 8.0.into(),
+        },
+        shadow: SHADOW_NONE,
+        snap: true,
+    }
+}
+
+/// Uniform rounded-square ghost icon button style for integrated titlebars & toolbars.
+pub fn btn_icon_ghost(_: &Theme, status: button::Status) -> button::Style {
+    let (bg, text_color) = match status {
+        button::Status::Active => (None, GLYPH),
+        button::Status::Hovered => (Some(Background::Color(rgba(0, 0, 0, 0.06))), INK),
+        button::Status::Pressed => (Some(Background::Color(rgba(0, 0, 0, 0.10))), INK),
+        button::Status::Disabled => (None, TERTIARY),
+    };
+    button::Style {
+        background: bg,
+        text_color,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
         },
         shadow: SHADOW_NONE,
         snap: true,
@@ -628,19 +586,19 @@ pub fn btn_ghost(_: &Theme, status: button::Status) -> button::Style {
 }
 
 pub fn btn_danger(_: &Theme, status: button::Status) -> button::Style {
-    let (bg, border_color, text_color) = match status {
-        button::Status::Active => (DANGER_SOFT, BORDER_STRONG, INK),
-        button::Status::Hovered => (rgb(0xEB, 0xDF, 0xD8), INK, INK),
-        button::Status::Pressed => (INK, INK, PAPER),
-        button::Status::Disabled => (SURFACE_MUTED, BORDER, TERTIARY),
+    let (bg, text_color) = match status {
+        button::Status::Active => (DANGER_SOFT, DANGER),
+        button::Status::Hovered => (DANGER_SOFT_HOVER, DANGER),
+        button::Status::Pressed => (DANGER, Color::WHITE),
+        button::Status::Disabled => (SURFACE_MUTED, TERTIARY),
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color,
         border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 999.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 10.0.into(),
         },
         shadow: SHADOW_NONE,
         snap: true,
@@ -652,20 +610,20 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
         if active {
             button::Style {
                 background: Some(Background::Color(ACCENT_SOFT)),
-                text_color: INK,
+                text_color: PRIMARY,
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
-                    radius: 8.0.into(),
+                    radius: 10.0.into(),
                 },
                 shadow: SHADOW_NONE,
                 snap: true,
             }
         } else {
             let (bg, text_color) = match status {
-                button::Status::Active => (None, SECONDARY),
-                button::Status::Hovered => (Some(Background::Color(rgba(31, 30, 27, 0.04))), INK),
-                button::Status::Pressed => (Some(Background::Color(rgba(31, 30, 27, 0.08))), INK),
+                button::Status::Active => (None, rgb(0x52, 0x52, 0x52)),
+                button::Status::Hovered => (Some(Background::Color(rgba(0, 0, 0, 0.04))), INK),
+                button::Status::Pressed => (Some(Background::Color(rgba(0, 0, 0, 0.08))), INK),
                 button::Status::Disabled => (None, TERTIARY),
             };
             button::Style {
@@ -674,7 +632,7 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
-                    radius: 8.0.into(),
+                    radius: 10.0.into(),
                 },
                 shadow: SHADOW_NONE,
                 snap: true,
@@ -683,19 +641,21 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
     }
 }
 
+/// Active/idle button style for dark floating overlay and pin toolbars.
+/// Active uses HyperOS Blue (`#3482FF`) fill with crisp pure-white foreground.
 pub fn btn_icon_capsule(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (bg, text_color) = if active {
             match status {
-                button::Status::Hovered => (Some(Background::Color(PAPER)), INK),
-                button::Status::Pressed => (Some(Background::Color(BORDER)), INK),
-                _ => (Some(Background::Color(PAPER)), INK),
+                button::Status::Hovered => (Some(Background::Color(ACCENT_HOVER)), FLOAT_ACTIVE_TEXT),
+                button::Status::Pressed => (Some(Background::Color(ACCENT_PRESSED)), FLOAT_ACTIVE_TEXT),
+                _ => (Some(Background::Color(PRIMARY)), FLOAT_ACTIVE_TEXT),
             }
         } else {
             match status {
                 button::Status::Hovered => (Some(Background::Color(FLOAT_HOVER)), Color::WHITE),
                 button::Status::Pressed => {
-                    (Some(Background::Color(rgba(255, 255, 255, 0.20))), Color::WHITE)
+                    (Some(Background::Color(rgba(255, 255, 255, 0.18))), Color::WHITE)
                 }
                 _ => (None, FLOAT_TEXT),
             }
@@ -714,7 +674,7 @@ pub fn btn_icon_capsule(active: bool) -> impl Fn(&Theme, button::Status) -> butt
     }
 }
 
-// ── Input / PickList / Checkbox / Scrollable Styles ─────────────────────────
+// ── Input / PickList / Scrollable Styles ────────────────────────────────────
 pub fn editor_style(_: &Theme, _: text_editor::Status) -> text_editor::Style {
     text_editor::Style {
         background: Background::Color(Color::TRANSPARENT),
@@ -725,99 +685,86 @@ pub fn editor_style(_: &Theme, _: text_editor::Status) -> text_editor::Style {
         },
         placeholder: TERTIARY,
         value: INK,
-        selection: rgba(157, 185, 220, 0.42),
+        selection: SELECTION_BLUE,
     }
 }
 
+/// Frameless grey-fill Miuix input (constant `1.5px` border prevents text jump on focus).
 pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
-    let (bg, border_color, border_width) = match status {
-        text_input::Status::Active => (PAPER, BORDER_STRONG, 1.0),
-        text_input::Status::Hovered => (PAPER, SECONDARY, 1.0),
-        text_input::Status::Focused { .. } => (PAPER, INK, 1.5),
-        text_input::Status::Disabled => (SURFACE_MUTED, BORDER, 1.0),
+    let (bg, border_color) = match status {
+        text_input::Status::Active => (CONTROL_BG, CONTROL_BG),
+        text_input::Status::Hovered => (rgb(0xEA, 0xEA, 0xEA), rgb(0xEA, 0xEA, 0xEA)),
+        text_input::Status::Focused { .. } => (CARD_BG, PRIMARY),
+        text_input::Status::Disabled => (SURFACE_MUTED, SURFACE_MUTED),
     };
     text_input::Style {
         background: Background::Color(bg),
         border: Border {
             color: border_color,
-            width: border_width,
-            radius: 8.0.into(),
+            width: 1.5,
+            radius: 10.0.into(),
         },
         icon: GLYPH,
         placeholder: TERTIARY,
         value: INK,
-        selection: rgba(157, 185, 220, 0.42),
+        selection: SELECTION_BLUE,
+    }
+}
+
+/// White-card search input for pages sitting on `#F7F7F7` canvas (e.g. history search).
+pub fn input_on_canvas(_: &Theme, status: text_input::Status) -> text_input::Style {
+    let (bg, border_color) = match status {
+        text_input::Status::Active => (CARD_BG, CARD_BG),
+        text_input::Status::Hovered => (CARD_BG, BORDER_STRONG),
+        text_input::Status::Focused { .. } => (CARD_BG, PRIMARY),
+        text_input::Status::Disabled => (SURFACE_MUTED, SURFACE_MUTED),
+    };
+    text_input::Style {
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: 1.5,
+            radius: 12.0.into(),
+        },
+        icon: GLYPH,
+        placeholder: TERTIARY,
+        value: INK,
+        selection: SELECTION_BLUE,
     }
 }
 
 pub fn pick_list(_: &Theme, status: pl::Status) -> pl::Style {
-    let (border_color, border_width) = match status {
-        pl::Status::Active => (BORDER_STRONG, 1.0),
-        pl::Status::Hovered => (SECONDARY, 1.0),
-        pl::Status::Opened { .. } => (INK, 1.5),
+    let (bg, border_color) = match status {
+        pl::Status::Active => (CONTROL_BG, CONTROL_BG),
+        pl::Status::Hovered => (rgb(0xEA, 0xEA, 0xEA), rgb(0xEA, 0xEA, 0xEA)),
+        pl::Status::Opened { .. } => (CARD_BG, PRIMARY),
     };
     pl::Style {
         text_color: INK,
         placeholder_color: TERTIARY,
         handle_color: GLYPH,
-        background: Background::Color(PAPER),
+        background: Background::Color(bg),
         border: Border {
             color: border_color,
-            width: border_width,
-            radius: 8.0.into(),
-        },
-    }
-}
-
-/// Ivory Tide dropdown menu style for `pick_list`.
-pub fn menu(_: &Theme) -> menu::Style {
-    menu::Style {
-        background: Background::Color(PAPER),
-        border: Border {
-            color: BORDER_STRONG,
-            width: 1.0,
+            width: 1.5,
             radius: 10.0.into(),
         },
-        text_color: INK,
-        selected_text_color: INK,
-        selected_background: Background::Color(ACCENT_SOFT),
-        shadow: SHADOW_CAPSULE,
     }
 }
 
-pub fn checkbox(_: &Theme, status: cb::Status) -> cb::Style {
-    let (bg, border_color, icon_color, text_color) = match status {
-        cb::Status::Active { is_checked } => {
-            if is_checked {
-                (INK, INK, PAPER, INK)
-            } else {
-                (PAPER, BORDER_STRONG, PAPER, INK)
-            }
-        }
-        cb::Status::Hovered { is_checked } => {
-            if is_checked {
-                (ACCENT_HOVER, ACCENT_HOVER, PAPER, INK)
-            } else {
-                (SURFACE_MUTED, INK, PAPER, INK)
-            }
-        }
-        cb::Status::Disabled { is_checked } => {
-            if is_checked {
-                (rgba(31, 30, 27, 0.35), rgba(31, 30, 27, 0.35), PAPER, TERTIARY)
-            } else {
-                (SURFACE_MUTED, BORDER, TERTIARY, TERTIARY)
-            }
-        }
-    };
-    cb::Style {
-        background: Background::Color(bg),
-        icon_color,
+/// Miuix Light dropdown menu style for `pick_list`.
+pub fn menu(_: &Theme) -> menu::Style {
+    menu::Style {
+        background: Background::Color(CARD_BG),
         border: Border {
-            color: border_color,
+            color: rgb(0xE5, 0xE7, 0xEB),
             width: 1.0,
-            radius: 5.0.into(),
+            radius: 12.0.into(),
         },
-        text_color: Some(text_color),
+        text_color: INK,
+        selected_text_color: PRIMARY,
+        selected_background: Background::Color(ACCENT_SOFT),
+        shadow: SHADOW_POPUP,
     }
 }
 
@@ -826,39 +773,39 @@ pub fn slim_scrollbar_dir() -> Direction {
     Direction::Vertical(Scrollbar::new().width(6).scroller_width(4).margin(2))
 }
 
-/// Invisible-track slim scrollbar matching Ivory Tide's warm hairline aesthetic.
+/// Invisible-track slim scrollbar in neutral cool grey.
 pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
     let v_alpha = match status {
         sc::Status::Active { .. } => 0.0,
         sc::Status::Hovered {
             is_vertical_scrollbar_hovered: true,
             ..
-        } => 0.58,
-        sc::Status::Hovered { .. } => 0.28,
+        } => 0.52,
+        sc::Status::Hovered { .. } => 0.24,
         sc::Status::Dragged {
             is_vertical_scrollbar_dragged: true,
             ..
-        } => 0.72,
-        sc::Status::Dragged { .. } => 0.28,
+        } => 0.68,
+        sc::Status::Dragged { .. } => 0.24,
     };
     let h_alpha = match status {
         sc::Status::Active { .. } => 0.0,
         sc::Status::Hovered {
             is_horizontal_scrollbar_hovered: true,
             ..
-        } => 0.58,
-        sc::Status::Hovered { .. } => 0.28,
+        } => 0.52,
+        sc::Status::Hovered { .. } => 0.24,
         sc::Status::Dragged {
             is_horizontal_scrollbar_dragged: true,
             ..
-        } => 0.72,
-        sc::Status::Dragged { .. } => 0.28,
+        } => 0.68,
+        sc::Status::Dragged { .. } => 0.24,
     };
     let mk_rail = |alpha: f32| Rail {
         background: None,
         border: Border::default(),
         scroller: Scroller {
-            background: Background::Color(rgba(138, 134, 126, alpha)),
+            background: Background::Color(rgba(120, 126, 140, alpha)),
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -872,9 +819,9 @@ pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
         horizontal_rail: mk_rail(h_alpha),
         gap: None,
         auto_scroll: sc::AutoScroll {
-            background: Background::Color(CAPSULE_BTN),
+            background: Background::Color(CARD_BG),
             border: Border {
-                color: BORDER,
+                color: BORDER_STRONG,
                 width: 1.0,
                 radius: 999.0.into(),
             },
@@ -884,7 +831,176 @@ pub fn scrollable(_: &Theme, status: sc::Status) -> sc::Style {
     }
 }
 
-// ── Shared UI Primitives ────────────────────────────────────────────────────
+// ── Shared Miuix UI Primitives ──────────────────────────────────────────────
+
+/// Signature Miuix `SmallTitle` group heading placed outside above a white card.
+pub fn small_title<'a, M: 'a>(label: &'a str) -> Element<'a, M> {
+    container(
+        text(label)
+            .size(13)
+            .font(ui_semibold())
+            .color(GROUP_TITLE),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 8.0,
+        bottom: 0.0,
+        left: 12.0,
+    })
+    .into()
+}
+
+/// Standard Miuix borderless pure-white grouped settings card (`16px` radius).
+pub fn group_card<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    container(content)
+        .width(Fill)
+        .padding(Padding::from([4, 16]))
+        .style(card)
+        .into()
+}
+
+/// Inner `1px` `#EFEFEF` horizontal hairline used strictly inside white cards.
+pub fn card_divider<'a, M: 'a>() -> Element<'a, M> {
+    rule::horizontal(1).style(rule_divider).into()
+}
+
+/// Standard Miuix preference row: left title (+ optional summary), right trailing control.
+pub fn pref_row<'a, M: 'a>(
+    title: impl Into<String>,
+    summary: Option<String>,
+    trailing: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
+    let mut left = column![text(title.into()).size(14).color(INK)].spacing(3);
+    if let Some(s) = summary {
+        left = left.push(text(s).size(12).color(REPLY));
+    }
+    container(
+        row![left.width(Fill), trailing.into()]
+            .spacing(16)
+            .align_y(Center)
+            .width(Fill),
+    )
+    .width(Fill)
+    .padding(Padding::from([11, 0]))
+    .into()
+}
+
+/// Capsule toggle switch modeled after Miuix `Switch` (`44×24px`).
+pub fn miuix_switch<'a, M: Clone + 'a>(
+    checked: bool,
+    on_toggle: impl Fn(bool) -> M + 'a,
+) -> Element<'a, M> {
+    let thumb = container(text(""))
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::WHITE)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+            shadow: SHADOW_CIRCLE,
+            snap: true,
+            ..Default::default()
+        });
+    let track = container(thumb)
+        .width(Length::Fixed(44.0))
+        .height(Length::Fixed(24.0))
+        .padding(3)
+        .align_x(if checked {
+            Alignment::End
+        } else {
+            Alignment::Start
+        })
+        .align_y(Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if checked {
+                PRIMARY
+            } else {
+                SWITCH_TRACK_OFF
+            })),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        });
+    mouse_area(track)
+        .on_press(on_toggle(!checked))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
+}
+
+/// Inset Miuix segmented control (`#F0F0F0` well, pure-white elevated active segment).
+pub fn segmented_control<'a, V: Copy + PartialEq + 'a, M: Clone + 'a>(
+    options: &[(&'a str, V)],
+    active: V,
+    on_select: impl Fn(V) -> M + 'a,
+) -> Element<'a, M> {
+    let mut r = row![].spacing(2).align_y(Center);
+    for &(label, val) in options {
+        let selected = val == active;
+        r = r.push(
+            button(
+                text(label).size(12.5).color(if selected {
+                    INK
+                } else {
+                    REPLY
+                }),
+            )
+            .padding(Padding::from([5, 12]))
+            .style(move |_, status| {
+                if selected {
+                    button::Style {
+                        background: Some(Background::Color(CARD_BG)),
+                        text_color: INK,
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: 8.0.into(),
+                        },
+                        shadow: SHADOW_CIRCLE,
+                        snap: true,
+                    }
+                } else {
+                    let (bg, fg) = match status {
+                        button::Status::Hovered => (Some(Background::Color(rgba(0, 0, 0, 0.04))), INK),
+                        button::Status::Pressed => (Some(Background::Color(rgba(0, 0, 0, 0.08))), INK),
+                        _ => (None, REPLY),
+                    };
+                    button::Style {
+                        background: bg,
+                        text_color: fg,
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: 8.0.into(),
+                        },
+                        shadow: SHADOW_NONE,
+                        snap: true,
+                    }
+                }
+            })
+            .on_press(on_select(val)),
+        );
+    }
+    container(r)
+        .padding(3)
+        .style(|_| container::Style {
+            background: Some(Background::Color(CONTROL_BG)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 10.0.into(),
+            },
+            snap: true,
+            ..Default::default()
+        })
+        .into()
+}
 
 pub fn tip<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
@@ -923,7 +1039,7 @@ pub fn engine_menu<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let mut menu_col = column![].spacing(2);
     for (idx, (label, active)) in engines.into_iter().enumerate() {
-        let fg = if active { INK } else { FLOAT_TEXT };
+        let fg = if active { FLOAT_ACTIVE_TEXT } else { FLOAT_TEXT };
         menu_col = menu_col.push(
             button(text(label).size(12).color(fg))
                 .width(Fill)
@@ -948,20 +1064,16 @@ fn collapse_and_clip(input: &str, max_chars: usize) -> String {
     }
 }
 
-/// Shared Ivory Tide history entry list used by both Popup history view and Settings history tab.
+/// Clean Miuix history entry list wrapped in a borderless white `16px` rounded card.
 pub fn history_list<'a, M: Clone + 'a>(
     entries: &[&scano_core::history::HistoryEntry],
     max_src: usize,
     max_dst: usize,
     on_click: Option<impl Fn(String) -> M>,
 ) -> Element<'a, M> {
-    let slivers = [Tide::Listening, Tide::Speaking, Tide::Idle];
+    let last_idx = entries.len().saturating_sub(1);
     let mut list = column![].width(Fill);
     for (i, h) in entries.iter().enumerate() {
-        let sliver = container(text(""))
-            .width(3)
-            .height(34)
-            .style(tide_sliver(slivers[i % 3]));
         let mut text_col = column![
             text(collapse_and_clip(&h.source_text, max_src))
                 .size(HISTORY_ITEM_SIZE)
@@ -971,28 +1083,32 @@ pub fn history_list<'a, M: Clone + 'a>(
         .width(Fill);
         if let Some(r) = h.results.first() {
             text_col = text_col.push(
-                text(format!("{} · {}", r.provider_name, collapse_and_clip(&r.translated_text, max_dst)))
-                    .size(13)
-                    .color(SECONDARY),
+                text(format!(
+                    "{} · {}",
+                    r.provider_name,
+                    collapse_and_clip(&r.translated_text, max_dst)
+                ))
+                .size(12.5)
+                .color(REPLY),
             );
         }
-        let inner = row![sliver, text_col].spacing(14).align_y(Center).width(Fill);
         let item: Element<'a, M> = if let Some(ref handler) = on_click {
-            button(inner)
+            button(text_col)
                 .width(Fill)
-                .padding(Padding::from([14, 10]))
+                .padding(Padding::from([12, 8]))
                 .style(btn_row)
                 .on_press(handler(h.source_text.clone()))
                 .into()
         } else {
-            container(inner)
+            container(text_col)
                 .width(Fill)
-                .padding(Padding::from([14, 2]))
+                .padding(Padding::from([12, 4]))
                 .into()
         };
-        list = list
-            .push(item)
-            .push(container(text("")).width(Fill).height(1).style(divider));
+        list = list.push(item);
+        if i < last_idx {
+            list = list.push(card_divider());
+        }
     }
-    list.into()
+    group_card(list)
 }
