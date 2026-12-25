@@ -843,6 +843,7 @@ impl HostState {
                 (snap_bounds, Vec::new())
             };
 
+            let sep_h = self.sp(14.0);
             {
                 let dst = self.buf.pixels_mut();
                 draw_sdf_shadow_rect_bgra(
@@ -866,7 +867,6 @@ impl HostState {
                     Some((FLOAT_BORDER_RGB, 0.09)),
                 );
                 if matches!(self.stage, Stage::Ready { .. }) {
-                    let sep_h = self.sp(14.0);
                     let sep_y = bar.y + (bar.height as i32 - sep_h) / 2;
                     for &sx in &self.separators {
                         let sep_rc = PhysicalRect::from_ltrb(sx, sep_y, sx + 1, sep_y + sep_h);
