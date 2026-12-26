@@ -1138,12 +1138,17 @@ fn collapse_and_clip(input: &str, max_chars: usize) -> String {
 }
 
 /// Clean Miuix history entry list wrapped in a borderless white `16px` rounded card.
+/// The per-entry delete button only appears on the currently hovered row.
 pub fn history_list<'a, M: Clone + 'a>(
     entries: &[&scano_core::history::HistoryEntry],
     max_src: usize,
     max_dst: usize,
+    hovered_id: Option<u64>,
     on_click: Option<impl Fn(String) -> M>,
+    on_delete: impl Fn(u64) -> M,
+    on_hover: impl Fn(Option<u64>) -> M,
 ) -> Element<'a, M> {
+    use crate::icons::{Icon, icon};
     let last_idx = entries.len().saturating_sub(1);
     let mut list = column![].width(Fill);
     for (i, h) in entries.iter().enumerate() {
@@ -1165,7 +1170,7 @@ pub fn history_list<'a, M: Clone + 'a>(
                 .color(REPLY),
             );
         }
-        let item: Element<'a, M> = if let Some(ref handler) = on_click {
+        let main_part: Element<'a, M> = if let Some(ref handler) = on_click {
             button(text_col)
                 .width(Fill)
                 .padding(Padding::from([12, 8]))
@@ -1178,7 +1183,36 @@ pub fn history_list<'a, M: Clone + 'a>(
                 .padding(Padding::from([12, 4]))
                 .into()
         };
-        list = list.push(item);
+        let trailing: Element<'a, M> = if hovered_id == Some(h.id) {
+            tip(
+                button(
+                    container(icon(Icon::Trash, 14.0, GLYPH))
+                        .width(28)
+                        .height(28)
+                        .center_x(28)
+                        .center_y(28),
+                )
+                .width(28)
+                .height(28)
+                .padding(0)
+                .style(btn_icon_close_capsule_alpha(1.0))
+                .on_press(on_delete(h.id)),
+                "删除",
+                tooltip::Position::Top,
+                4.0,
+            )
+        } else {
+            container(text("")).width(28).height(28).into()
+        };
+        let entry_row = mouse_area(
+            row![main_part, trailing]
+                .spacing(6)
+                .align_y(Center)
+                .width(Fill),
+        )
+        .on_enter(on_hover(Some(h.id)))
+        .on_exit(on_hover(None));
+        list = list.push(entry_row);
         if i < last_idx {
             list = list.push(card_divider());
         }

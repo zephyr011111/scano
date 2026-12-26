@@ -24,6 +24,7 @@ const SHADOW_PAD: f32 = 16.;
 const BAR_GAP: f32 = 8.;
 const BAR_H: f32 = 36.;
 const BAR_SHADOW_PAD: f32 = 12.;
+#[cfg(test)]
 const BAR_SLOT: f32 = BAR_GAP + BAR_H + BAR_SHADOW_PAD;
 const MIN_BAR_W: f32 = 348.;
 
@@ -70,29 +71,31 @@ fn pin_icon_btn<'a>(
     action: Action,
     active: bool,
     alpha: f32,
+    ui_scale: f32,
 ) -> Element<'a, Msg> {
     let fg = theme::scale_alpha(
         if active { theme::FLOAT_ACTIVE_TEXT } else { theme::FLOAT_GLYPH },
         alpha,
     );
+    let pad = Padding::from([(6.0 * ui_scale).round(), (7.0 * ui_scale).round()]);
     let btn = if matches!(action, Close) {
-        button(icon(kind, 13.5, fg))
-            .padding(Padding::from([6, 7]))
+        button(icon(kind, 13.5 * ui_scale, fg))
+            .padding(pad)
             .style(theme::btn_icon_close_capsule_alpha(alpha))
             .on_press(Msg::Do(id, action))
     } else {
-        button(icon(kind, 13.5, fg))
-            .padding(Padding::from([6, 7]))
+        button(icon(kind, 13.5 * ui_scale, fg))
+            .padding(pad)
             .style(theme::btn_icon_capsule_alpha(active, alpha))
             .on_press(Msg::Do(id, action))
     };
     theme::tip(btn, label, tooltip::Position::Top, 6.0)
 }
 
-fn capsule_sep<'a>(alpha: f32) -> Element<'a, Msg> {
+fn capsule_sep<'a>(alpha: f32, ui_scale: f32) -> Element<'a, Msg> {
     container(text(""))
         .width(1)
-        .height(14)
+        .height((14.0 * ui_scale).round())
         .style(move |_| container::Style {
             background: Some(Background::Color(theme::scale_alpha(
                 theme::FLOAT_DIVIDER,
@@ -128,19 +131,38 @@ impl Pane {
         Size::new(w_px / sf, h_px / sf)
     }
 
+    fn bar_slot(&self) -> f32 {
+        let sc = self.ui_scale.clamp(0.75, 1.5);
+        BAR_GAP + (BAR_H * sc).round() + BAR_SHADOW_PAD
+    }
+
     /// Computes exact physical-pixel window dimensions and integer physical `(left, top)`
     /// origin for the screenshot frame so fractional DPIs (125%/150%/175%) stay strictly 1:1.
     fn window_metrics_phys(&self) -> (f32, f32, f32, f32) {
         let sf = self.scale_factor.max(0.5);
+        let sc = self.ui_scale.clamp(0.75, 1.5);
         let (img_w_px, img_h_px) = self.scaled_phys();
         let pad_px = (SHADOW_PAD * sf).round();
-        let min_bar_px = (MIN_BAR_W * sf).ceil();
-        let bar_slot_px = (BAR_SLOT * sf).ceil();
+        let min_bar_px = (MIN_BAR_W * sc * sf).ceil();
+        let bar_slot_px = (self.bar_slot() * sf).ceil();
         let win_w_px = (img_w_px + pad_px * 2.0).max(min_bar_px + pad_px * 2.0);
         let win_h_px = img_h_px + pad_px + bar_slot_px;
         let left_px = ((win_w_px - img_w_px) * 0.5).floor();
         let top_px = pad_px;
         (win_w_px, win_h_px, left_px, top_px)
+    }
+
+    pub fn set_ui_scale(&mut self, ui_scale: f32) -> Task<Msg> {
+        let next = ui_scale.clamp(0.75, 1.5);
+        if (self.ui_scale - next).abs() < 0.001 {
+            return Task::none();
+        }
+        self.ui_scale = next;
+        if self.screen.is_none() {
+            resize_window(self.id, self.window_size())
+        } else {
+            Task::none()
+        }
     }
 
     fn window_size(&self) -> Size {
@@ -182,9 +204,11 @@ impl Pane {
         index: usize,
         ocr: bool,
         scale_factor: f32,
+        ui_scale: f32,
         origin_phys: (i32, i32),
     ) -> (Self, Task<window::Id>) {
         let mut pinned = Self::empty_pinned(region, sheet, index, ocr, scale_factor);
+        pinned.ui_scale = ui_scale.clamp(0.75, 1.5);
         let [x, y, _, _] = region;
         let sf = pinned.scale_factor.max(0.5);
         let (win_w_px, win_h_px, left_px, top_px) = pinned.window_metrics_phys();
@@ -213,13 +237,14 @@ impl Pane {
         (pinned, open)
     }
 
-    pub fn clone_for_pin(&self) -> (Self, Task<window::Id>) {
+    pub fn clone_for_pin(&self, ui_scale: f32) -> (Self, Task<window::Id>) {
         Self::open_pinned(
             self.region.unwrap(),
             self.sheet.clone(),
             self.index,
             self.ocr,
             self.scale_factor,
+            ui_scale,
             (0, 0),
         )
     }
@@ -278,13 +303,16 @@ impl Pane {
         });
 
         let show_bar = self.hovered || self.engine_menu_open || self.loading;
+        let sc = self.ui_scale.clamp(0.75, 1.5);
+        let bar_slot_h = self.bar_slot();
         let bar_slot: Element<'_, Msg> = if show_bar {
             let alpha = self.toolbar_anim.opacity.clamp(0.0, 1.0);
-            let offset_y = self.toolbar_anim.offset_y;
+            let offset_y = self.toolbar_anim.offset_y * sc;
             let is_original = self.sheet.as_ref().is_some_and(Sheet::original);
             let muted = theme::scale_alpha(theme::TEXT_MUTED, alpha);
             let grip = mouse_area(
-                container(icon(Icon::Grip, 13.0, muted)).padding(Padding::from([4, 4])),
+                container(icon(Icon::Grip, 13.0 * sc, muted))
+                    .padding(Padding::from([(4.0 * sc).round(), (4.0 * sc).round()])),
             )
             .on_press(Msg::Do(self.id, Drag))
             .interaction(mouse::Interaction::Grab);
@@ -315,13 +343,13 @@ impl Pane {
             let switch_btn = theme::tip(
                 button(
                     row![
-                        text(engine_label).size(11.5).color(sw_fg),
-                        icon(Icon::ChevronDown, 10.5, sw_fg),
+                        text(engine_label).size((11.5 * sc).round()).color(sw_fg),
+                        icon(Icon::ChevronDown, 10.5 * sc, sw_fg),
                     ]
-                    .spacing(3)
+                    .spacing((3.0 * sc).round())
                     .align_y(Center),
                 )
-                .padding(Padding::from([4, 7]))
+                .padding(Padding::from([(4.0 * sc).round(), (7.0 * sc).round()]))
                 .style(theme::btn_icon_capsule_alpha(self.engine_menu_open, alpha))
                 .on_press(Msg::Do(self.id, switch_action)),
                 "切换翻译源",
@@ -338,9 +366,10 @@ impl Pane {
                     Compare,
                     is_original,
                     alpha,
+                    sc,
                 ),
                 switch_btn,
-                capsule_sep(alpha),
+                capsule_sep(alpha, sc),
                 pin_icon_btn(
                     self.id,
                     Icon::Copy,
@@ -348,38 +377,41 @@ impl Pane {
                     if is_original { CopySource } else { CopyText },
                     false,
                     alpha,
+                    sc,
                 ),
-                pin_icon_btn(self.id, Icon::Image, "复制图片", CopyImage, false, alpha),
-                pin_icon_btn(self.id, Icon::Save, "另存为 PNG", Save, false, alpha),
-                pin_icon_btn(self.id, Icon::ExternalLink, "打开主窗口", ToPopup, false, alpha),
+                pin_icon_btn(self.id, Icon::Image, "复制图片", CopyImage, false, alpha, sc),
+                pin_icon_btn(self.id, Icon::Save, "另存为 PNG", Save, false, alpha, sc),
+                pin_icon_btn(self.id, Icon::ExternalLink, "打开主窗口", ToPopup, false, alpha, sc),
             ]
-            .spacing(2)
+            .spacing((2.0 * sc).round())
             .align_y(Center);
 
             if (self.zoom - 1.0).abs() >= 0.01 {
                 let pct = format!("{}%", (self.zoom * 100.0).round() as u32);
-                items = items.push(capsule_sep(alpha)).push(
-                    container(text(pct).size(11).color(muted)).padding(Padding::from([0, 4])),
+                items = items.push(capsule_sep(alpha, sc)).push(
+                    container(text(pct).size((11.0 * sc).round()).color(muted))
+                        .padding(Padding::from([0.0, (4.0 * sc).round()])),
                 );
             }
-            items = items.push(capsule_sep(alpha)).push(pin_icon_btn(
+            items = items.push(capsule_sep(alpha, sc)).push(pin_icon_btn(
                 self.id,
                 Icon::Close,
                 "关闭 (Esc / 双击)",
                 Close,
                 false,
                 alpha,
+                sc,
             ));
 
             let capsule = container(items)
-                .padding(Padding::from([4, 8]))
+                .padding(Padding::from([(4.0 * sc).round(), (8.0 * sc).round()]))
                 .style(theme::floating_capsule_alpha(alpha));
 
             let top_pad = (BAR_GAP + offset_y).max(0.0);
             let bot_pad = (BAR_SHADOW_PAD - offset_y).max(0.0);
             container(capsule)
                 .width(Fill)
-                .height(BAR_SLOT)
+                .height(bar_slot_h)
                 .padding(Padding {
                     top: top_pad,
                     right: 0.0,
@@ -392,7 +424,7 @@ impl Pane {
         } else {
             container(text(""))
                 .width(Fill)
-                .height(BAR_SLOT)
+                .height(bar_slot_h)
                 .into()
         };
 
@@ -402,14 +434,14 @@ impl Pane {
 
         let content: Element<'_, Msg> = if self.engine_menu_open && engines.len() > 1 {
             let id = self.id;
-            let menu_box = theme::engine_menu(engines, 148.0, move |idx| Msg::Do(id, SelectEngine(idx)));
+            let menu_box = theme::engine_menu(engines, (148.0 * sc).round(), move |idx| Msg::Do(id, SelectEngine(idx)));
             let menu_overlay = container(menu_box)
                 .width(Fill)
                 .height(Fill)
                 .padding(Padding {
                     top: 0.0,
                     right: 0.0,
-                    bottom: BAR_SLOT + 6.0,
+                    bottom: bar_slot_h + 6.0,
                     left: 0.0,
                 })
                 .align_x(Center)

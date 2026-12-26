@@ -95,6 +95,8 @@ pub enum Event {
     ResetHotkeys,
     Search(String),
     Clear,
+    DeleteHistory(u64),
+    HoverHistory(Option<u64>),
     Action(usize, Op),
     EnableDisabled(usize),
     DeleteDisabled(usize),
@@ -160,8 +162,10 @@ pub struct SettingsState {
     form: Form,
     status: String,
     history: HistoryStore,
+    hovered_history: Option<u64>,
     query: String,
     pub cleared: bool,
+    pub deleted_history_id: Option<u64>,
     pub hotkeys_changed: bool,
     recording_hotkey: Option<usize>,
     dragging: Option<DragReorder>,
@@ -555,8 +559,10 @@ impl SettingsState {
             form: Form::default(),
             status: String::new(),
             history: HistoryStore::default(),
+            hovered_history: None,
             query: String::new(),
             cleared: false,
+            deleted_history_id: None,
             hotkeys_changed: false,
             recording_hotkey: None,
             dragging: None,
@@ -663,6 +669,7 @@ impl SettingsState {
                 self.page = i;
                 self.recording_hotkey = None;
                 self.dragging = None;
+                self.hovered_history = None;
                 self.reset();
                 self.status.clear();
                 if i == 4 {
@@ -1000,8 +1007,21 @@ impl SettingsState {
             Clear => {
                 HistoryStore::default().save(HistoryStore::default_history_path()?)?;
                 self.history.clear();
+                self.hovered_history = None;
                 self.cleared = true;
                 self.status = "历史已清空".into()
+            }
+            DeleteHistory(id) => {
+                if self.hovered_history == Some(id) {
+                    self.hovered_history = None;
+                }
+                if self.history.remove(id) {
+                    self.history.save(HistoryStore::default_history_path()?)?;
+                    self.deleted_history_id = Some(id);
+                }
+            }
+            HoverHistory(id) => {
+                self.hovered_history = id;
             }
             Status(s) => self.status = s,
             New => {
@@ -1498,7 +1518,7 @@ impl SettingsState {
                 theme::card_divider(),
                 theme::pref_row(
                     "界面缩放",
-                    Some("调整主窗口与设置页整体尺寸，适合小屏幕笔记本".into()),
+                    Some("调整界面与功能栏整体尺寸".into()),
                     theme::segmented_control(
                         &[
                             ("80%", 80u8),
@@ -2717,7 +2737,15 @@ impl SettingsState {
                 .center_x(Fill),
             )
         } else {
-            theme::history_list(&results, 78, 96, None::<fn(String) -> Event>)
+            theme::history_list(
+                &results,
+                78,
+                96,
+                self.hovered_history,
+                None::<fn(String) -> Event>,
+                DeleteHistory,
+                HoverHistory,
+            )
         };
 
         column![top_row, content, container(text("")).height(16)]

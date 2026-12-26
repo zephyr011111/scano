@@ -301,6 +301,7 @@ async fn launch_win_overlay(
     ocr: bool,
     pin_hotkey: String,
     to_popup_hotkey: String,
+    ui_scale: f32,
 ) -> Result<WinOverlayStartSlot, String> {
     tokio::task::spawn_blocking(move || {
         let frame = scano_win::capture::capture_primary_bgra()?;
@@ -309,7 +310,7 @@ async fn launch_win_overlay(
         let (host, rx) = scano_win::overlay_host::launch_overlay(
             frame.bgra.clone(),
             frame.bounds,
-            scale,
+            scale * ui_scale.clamp(0.75, 1.5),
             loading,
             pin_hotkey,
             to_popup_hotkey,
@@ -807,6 +808,10 @@ fn window_shell<'a>(
 }
 
 impl App {
+    fn ui_scale(&self) -> f32 {
+        (self.cfg.general.ui_scale.clamp(75, 150) as f32) / 100.0
+    }
+
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![events()];
         let dragging_split = self
@@ -889,7 +894,7 @@ impl App {
                 engines,
             )
         } else {
-            p.view(active_id, engines)
+            p.view(active_id, engines, self.ui_scale())
         }
     }
     fn popup(&mut self, source: Option<String>) -> Task<Msg> {
@@ -1188,7 +1193,8 @@ impl App {
                         self.capturing_since = Some(std::time::Instant::now());
                         let pin_hk = self.cfg.hotkeys.pin_overlay.clone();
                         let to_popup_hk = self.cfg.hotkeys.to_popup_overlay.clone();
-                        return Task::perform(launch_win_overlay(ocr, pin_hk, to_popup_hk), move |r| {
+                        let ui_sc = self.ui_scale();
+                        return Task::perform(launch_win_overlay(ocr, pin_hk, to_popup_hk, ui_sc), move |r| {
                             Msg::WinOverlayStarted(ocr, r)
                         });
                     }
@@ -1246,6 +1252,7 @@ impl App {
                     let was_rec = s.is_recording_hotkey();
                     let prev_proxy_mode = self.cfg.general.proxy_mode;
                     let prev_custom_proxy = self.cfg.general.custom_proxy.clone();
+                    let prev_ui_scale = self.cfg.general.ui_scale;
                     let task = s.update(event,&mut self.cfg,AppConfig::default_path());
                     if self.cfg.general.proxy_mode != prev_proxy_mode
                         || self.cfg.general.custom_proxy != prev_custom_proxy
@@ -1258,6 +1265,7 @@ impl App {
                     }
                     let now_rec = s.is_recording_hotkey();
                     let cleared = std::mem::take(&mut s.cleared);
+                    let deleted_hist = s.deleted_history_id.take();
                     let changed = std::mem::take(&mut s.hotkeys_changed);
                     #[cfg(windows)]
                     if let Some(hm) = &mut self.hotkeys {
@@ -1272,12 +1280,26 @@ impl App {
                     }
                     #[cfg(not(windows))]
                     let _ = (was_rec, now_rec, changed);
+                    let mut extra_tasks = vec![task.map(move |e| Msg::Settings(id, e))];
                     if cleared {
                         for w in self.windows.values_mut() {
                             if let WindowKind::Popup(p) = w { p.clear_history() }
                         }
                     }
-                    return task.map(move |e| Msg::Settings(id,e))
+                    if let Some(hid) = deleted_hist {
+                        for w in self.windows.values_mut() {
+                            if let WindowKind::Popup(p) = w { p.delete_history_entry(hid) }
+                        }
+                    }
+                    if self.cfg.general.ui_scale != prev_ui_scale {
+                        let next_sc = self.ui_scale();
+                        for w in self.windows.values_mut() {
+                            if let WindowKind::Pane(p) = w && p.screen.is_none() {
+                                extra_tasks.push(p.set_ui_scale(next_sc));
+                            }
+                        }
+                    }
+                    return Task::batch(extra_tasks)
                 }
             }
             Msg::Key(id, key, physical, modifiers) => {
@@ -1534,12 +1556,14 @@ impl App {
                                 && let Some(region) = sess.region
                                 && let Some(sheet) = sess.sheet.clone()
                             {
+                                let ui_sc = (self.cfg.general.ui_scale.clamp(75, 150) as f32) / 100.0;
                                 let (pinned_pane, open) = Pane::open_pinned(
                                     region,
                                     Some(sheet),
                                     sess.index,
                                     sess.ocr,
                                     sess.scale_factor,
+                                    ui_sc,
                                     sess.origin_phys,
                                 );
                                 let pid = pinned_pane.id;
@@ -1865,7 +1889,8 @@ impl App {
                                 return Task::batch([self.close_window(id), self.popup(source)])
                             }
                             Pin if !pinned => {
-                                let (pinned_pane, open) = p.clone_for_pin();
+                                let ui_sc = (self.cfg.general.ui_scale.clamp(75, 150) as f32) / 100.0;
+                                let (pinned_pane, open) = p.clone_for_pin(ui_sc);
                                 let pid = pinned_pane.id;
                                 self.windows.insert(pid, WindowKind::Pane(pinned_pane));
                                 return open.then(move |_| {

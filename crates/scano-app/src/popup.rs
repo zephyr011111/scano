@@ -200,7 +200,7 @@ impl Geometry {
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    Blur, Move(Point), Close, Pin, History, Clear, ClearInput, Search(String),
+    Blur, Move(Point), Close, Pin, History, Clear, DeleteHistory(u64), HoverHistory(Option<u64>), ClearInput, Search(String),
     CaptureTranslate, CaptureOcr, OpenSettings,
     DragWindow, MinimizeWindow, MaximizeWindow, ShowWindowMenu,
     Edit(text_editor::Action), FocusInput, Prefill(String), SelectSourceLang(SourceLang), SelectTarget(TargetLang), Swap,
@@ -257,6 +257,7 @@ pub struct PopupState {
     history: HistoryStore,
     cleared_at: Option<u64>,
     show_history: bool,
+    hovered_history: Option<u64>,
     search: String,
     speaking_key: Option<String>,
     feedback: Option<(u64, String)>,
@@ -282,6 +283,7 @@ impl Default for PopupState {
             history: HistoryStore::default(),
             cleared_at: None,
             show_history: false,
+            hovered_history: None,
             search: String::new(),
             speaking_key: None,
             feedback: None,
@@ -482,6 +484,10 @@ impl PopupState {
     pub fn clear_history(&mut self) {
         self.cleared_at = Some(self.translation_seq);
         self.history.clear();
+    }
+
+    pub fn delete_history_entry(&mut self, id: u64) {
+        self.history.remove(id);
     }
 
     fn save(&self) {
@@ -707,11 +713,26 @@ impl PopupState {
                 }
             }
             Pin => self.pinned = !self.pinned,
-            History => self.show_history = !self.show_history,
+            History => {
+                self.show_history = !self.show_history;
+                self.hovered_history = None;
+            }
             Search(query) => self.search = query,
             Clear => {
+                self.hovered_history = None;
                 self.clear_history();
                 self.save()
+            }
+            DeleteHistory(id) => {
+                if self.hovered_history == Some(id) {
+                    self.hovered_history = None;
+                }
+                if self.history.remove(id) {
+                    self.save();
+                }
+            }
+            HoverHistory(id) => {
+                self.hovered_history = id;
             }
             _ => (),
         }
@@ -1349,7 +1370,15 @@ impl PopupState {
             .style(theme::card)
             .into()
         } else {
-            theme::history_list(&matches, 72, 86, Some(Prefill))
+            theme::history_list(
+                &matches,
+                72,
+                86,
+                self.hovered_history,
+                Some(Prefill),
+                DeleteHistory,
+                HoverHistory,
+            )
         };
         let entries = column![list_content, container(text("")).height(16)].width(Fill);
 

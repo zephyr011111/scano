@@ -30,14 +30,14 @@ use std::{sync::Arc, time::{Duration, Instant}};
 
 const FLOAT_ERROR_TEXT: Color = theme::DANGER;
 
-fn toolbar_sep_alpha<'a>(alpha: f32) -> Element<'a, Msg> {
+fn toolbar_sep_alpha<'a>(alpha: f32, ui_scale: f32) -> Element<'a, Msg> {
     container(rule::vertical(1).style(move |_| rule::Style {
         color: theme::scale_alpha(theme::FLOAT_DIVIDER, alpha),
         radius: 0.0.into(),
         fill_mode: rule::FillMode::Full,
         snap: true,
     }))
-    .height(14)
+    .height((14.0 * ui_scale).round())
     .into()
 }
 
@@ -330,6 +330,7 @@ pub struct Pane {
     pub ocr: bool,
     pub zoom: f32,
     pub scale_factor: f32,
+    pub ui_scale: f32,
     pub hovered: bool,
     pub focused: bool,
     pub engine_menu_open: bool,
@@ -353,6 +354,7 @@ impl Pane {
             ocr,
             zoom: 1.,
             scale_factor: 1.,
+            ui_scale: 1.,
             hovered: false,
             focused: true,
             engine_menu_open: false,
@@ -380,6 +382,7 @@ impl Pane {
             ocr,
             zoom: 1.,
             scale_factor,
+            ui_scale: 1.,
             hovered: false,
             focused: true,
             engine_menu_open: false,
@@ -502,20 +505,26 @@ impl Pane {
         &'a self,
         profile: &'a str,
         engines: Vec<(String, bool)>,
+        ui_scale: f32,
     ) -> Element<'a, Msg> {
+        let sc = ui_scale.clamp(0.75, 1.5);
         responsive(move |size| {
             let engines_menu = engines.clone();
             let r = self.rect(size);
             let alpha = self.toolbar_anim.opacity.clamp(0.0, 1.0);
-            let offset_y = self.toolbar_anim.offset_y;
+            let offset_y = self.toolbar_anim.offset_y * sc;
+            let text_sz = (12.0 * sc).round();
+            let icon_sz = 13.5 * sc;
+            let pad_v = (5.0 * sc).round();
+            let pad_h = (9.0 * sc).round();
             let bar: Element<Msg> = if self.loading {
                 let status = if self.ocr { "识别中…" } else { "识别翻译中…" };
                 container(
                     text(status)
-                        .size(12)
+                        .size(text_sz)
                         .color(theme::scale_alpha(theme::FLOAT_TEXT, alpha)),
                 )
-                .padding(Padding::from([6, 14]))
+                .padding(Padding::from([(6.0 * sc).round(), (14.0 * sc).round()]))
                 .style(theme::floating_capsule_alpha(alpha))
                 .into()
             } else if let Some(sheet) = &self.sheet {
@@ -529,11 +538,11 @@ impl Pane {
                         alpha,
                     );
                     button(
-                        row![icon(kind, 13.5, ic), text(label).size(12).color(fg)]
-                            .spacing(5)
+                        row![icon(kind, icon_sz, ic), text(label).size(text_sz).color(fg)]
+                            .spacing((5.0 * sc).round())
                             .align_y(Center),
                     )
-                    .padding(Padding::from([5, 9]))
+                    .padding(Padding::from([pad_v, pad_h]))
                     .style(theme::btn_icon_capsule_alpha(active, alpha))
                     .on_press(Msg::Do(self.id, action))
                 };
@@ -559,13 +568,13 @@ impl Pane {
                 let switch_btn = theme::tip(
                     button(
                         row![
-                            text(source).size(12).color(sw_fg),
-                            icon(Icon::ChevronDown, 11.0, sw_fg),
+                            text(source).size(text_sz).color(sw_fg),
+                            icon(Icon::ChevronDown, 11.0 * sc, sw_fg),
                         ]
-                        .spacing(4)
+                        .spacing((4.0 * sc).round())
                         .align_y(Center),
                     )
-                    .padding(Padding::from([5, 9]))
+                    .padding(Padding::from([pad_v, pad_h]))
                     .style(theme::btn_icon_capsule_alpha(self.engine_menu_open, alpha))
                     .on_press(Msg::Do(self.id, switch_action)),
                     "选择翻译源",
@@ -575,10 +584,10 @@ impl Pane {
                 let close_btn = theme::tip(
                     button(icon(
                         Icon::Close,
-                        13.5,
+                        icon_sz,
                         theme::scale_alpha(theme::FLOAT_GLYPH, alpha),
                     ))
-                    .padding(Padding::from([5, 7]))
+                    .padding(Padding::from([pad_v, (7.0 * sc).round()]))
                     .style(theme::btn_icon_close_capsule_alpha(alpha))
                     .on_press(Msg::Do(self.id, Close)),
                     "关闭 (Esc / 右键)",
@@ -593,49 +602,50 @@ impl Pane {
                 let content = row![
                     tb(Icon::Eye, compare_label, Compare, sheet.original()),
                     switch_btn,
-                    toolbar_sep_alpha(alpha),
+                    toolbar_sep_alpha(alpha, sc),
                     tb(Icon::Copy, "复制译文", CopyText, false),
                     tb(Icon::FileText, "复制原文", CopySource, false),
                     tb(Icon::Save, "保存图片", Save, false),
-                    toolbar_sep_alpha(alpha),
+                    toolbar_sep_alpha(alpha, sc),
                     tb(Icon::Pin, "贴图", Pin, false),
                     tb(Icon::ExternalLink, "窗口", ToPopup, false),
-                    toolbar_sep_alpha(alpha),
+                    toolbar_sep_alpha(alpha, sc),
                     close_btn,
                 ]
-                .spacing(4)
+                .spacing((4.0 * sc).round())
                 .align_y(Center);
                 container(content)
-                    .padding(Padding::from([5, 8]))
+                    .padding(Padding::from([pad_v, (8.0 * sc).round()]))
                     .style(theme::floating_capsule_alpha(alpha))
                     .into()
             } else if let Some(e) = &self.error {
+                let err_sz = (12.5 * sc).round();
                 let content = row![
                     text(e)
-                        .size(13)
+                        .size((13.0 * sc).round())
                         .color(theme::scale_alpha(FLOAT_ERROR_TEXT, alpha)),
-                    toolbar_sep_alpha(alpha),
+                    toolbar_sep_alpha(alpha, sc),
                     button(
                         text("换源重试")
-                            .size(12.5)
+                            .size(err_sz)
                             .color(theme::scale_alpha(theme::FLOAT_TEXT, alpha)),
                     )
-                    .padding(Padding::from([4, 9]))
+                    .padding(Padding::from([(4.0 * sc).round(), pad_h]))
                     .style(theme::btn_icon_capsule_alpha(false, alpha))
                     .on_press(Msg::Do(self.id, Switch)),
                     button(
                         text("关闭")
-                            .size(12.5)
+                            .size(err_sz)
                             .color(theme::scale_alpha(theme::FLOAT_TEXT, alpha)),
                     )
-                    .padding(Padding::from([4, 9]))
+                    .padding(Padding::from([(4.0 * sc).round(), pad_h]))
                     .style(theme::btn_icon_capsule_alpha(false, alpha))
                     .on_press(Msg::Do(self.id, Close)),
                 ]
-                .spacing(8)
+                .spacing((8.0 * sc).round())
                 .align_y(Center);
                 container(content)
-                    .padding(Padding::from([6, 12]))
+                    .padding(Padding::from([(6.0 * sc).round(), (12.0 * sc).round()]))
                     .style(theme::floating_bar_alpha(alpha))
                     .into()
             } else {
@@ -643,40 +653,42 @@ impl Pane {
             };
 
             let est_w: f32 = if self.loading {
-                124.0
+                124.0 * sc
             } else if self.sheet.is_some() {
-                596.0
+                596.0 * sc
             } else {
-                320.0
+                320.0 * sc
             };
+            let bar_h = 38.0 * sc;
             let sel_cx = r.x + r.width * 0.5;
             let x = (sel_cx - est_w * 0.5).clamp(8., (size.width - est_w - 8.).max(8.));
-            let (base_y, signed_offset) = if r.y + r.height + 52. < size.height {
+            let (base_y, signed_offset) = if r.y + r.height + bar_h + 14. < size.height {
                 (r.y + r.height + 8., -offset_y)
-            } else if r.y >= 52. {
-                (r.y - 46., offset_y)
+            } else if r.y >= bar_h + 14. {
+                (r.y - bar_h - 8., offset_y)
             } else {
-                ((r.y + r.height - 48.).clamp(8., (size.height - 46.).max(8.)), offset_y)
+                ((r.y + r.height - bar_h - 10.).clamp(8., (size.height - bar_h - 8.).max(8.)), offset_y)
             };
-            let y = (base_y + signed_offset).clamp(4., (size.height - 42.).max(4.));
+            let y = (base_y + signed_offset).clamp(4., (size.height - bar_h - 4.).max(4.));
             let mut layers = stack![self.canvas(), pin(bar).x(x).y(y)];
             if self.engine_menu_open && self.sheet.is_some() && engines_menu.len() > 1 {
-                let menu_h = (engines_menu.len() as f32 * 30.0 + 12.0).min(240.0);
-                let mx = (x + 86.0).clamp(8., (size.width - 168.).max(8.));
-                let my = if y + 42.0 + menu_h < size.height {
-                    y + 42.0
+                let menu_w = (156.0 * sc).round();
+                let menu_h = (engines_menu.len() as f32 * 30.0 * sc + 12.0).min(240.0 * sc);
+                let mx = (x + 86.0 * sc).clamp(8., (size.width - menu_w - 12.0).max(8.));
+                let my = if y + bar_h + 4.0 + menu_h < size.height {
+                    y + bar_h + 4.0
                 } else {
                     (y - menu_h - 6.0).max(8.)
                 };
                 let id = self.id;
-                let menu_box = theme::engine_menu(engines_menu, 156.0, move |idx| Msg::Do(id, SelectEngine(idx)));
+                let menu_box = theme::engine_menu(engines_menu, menu_w, move |idx| Msg::Do(id, SelectEngine(idx)));
                 layers = layers.push(pin(menu_box).x(mx).y(my));
             }
             if self.sheet.is_some() && let Some(e) = &self.error {
-                let error = container(text(e).size(13).color(FLOAT_ERROR_TEXT))
-                    .padding(Padding::from([6, 12]))
+                let error = container(text(e).size((13.0 * sc).round()).color(FLOAT_ERROR_TEXT))
+                    .padding(Padding::from([(6.0 * sc).round(), (12.0 * sc).round()]))
                     .style(theme::floating_bar);
-                let ey = if y < 48. { y + 44. } else { y - 42. };
+                let ey = if y < bar_h + 10. { y + bar_h + 6. } else { y - bar_h - 4. };
                 layers = layers.push(pin(error).x(x).y(ey));
             }
             layers.into()

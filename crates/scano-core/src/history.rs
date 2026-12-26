@@ -69,6 +69,12 @@ impl HistoryStore {
         }).collect()
     }
 
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() != before
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -112,6 +118,10 @@ mod tests {
         assert_eq!(store.search("ELl").len(), 1);
         assert_eq!(store.search("JOUR").len(), 1);
         assert!(store.search("bye").is_empty());
+        assert!(store.remove(1));
+        assert!(!store.remove(1));
+        assert!(store.entries.is_empty());
+        store.push(entry(2, "World"), 5);
         store.clear();
         assert!(store.entries.is_empty());
     }
