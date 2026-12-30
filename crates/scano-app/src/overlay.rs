@@ -334,6 +334,8 @@ pub struct Pane {
     pub hovered: bool,
     pub focused: bool,
     pub engine_menu_open: bool,
+    pub lang_menu_open: bool,
+    pub target_lang: String,
     pub toolbar_anim: ToolbarAnim,
 }
 impl Pane {
@@ -358,6 +360,8 @@ impl Pane {
             hovered: false,
             focused: true,
             engine_menu_open: false,
+            lang_menu_open: false,
+            target_lang: "zh-CHS".to_string(),
             toolbar_anim: ToolbarAnim::default(),
         }
     }
@@ -368,6 +372,10 @@ impl Pane {
         ocr: bool,
         scale_factor: f32,
     ) -> Self {
+        let target_lang = sheet
+            .as_ref()
+            .map(|s| s.doc.target_lang.clone())
+            .unwrap_or_else(|| "zh-CHS".to_string());
         Self {
             id: window::Id::unique(),
             screen: None,
@@ -386,6 +394,8 @@ impl Pane {
             hovered: false,
             focused: true,
             engine_menu_open: false,
+            lang_menu_open: false,
+            target_lang,
             toolbar_anim: ToolbarAnim::default(),
         }
     }
@@ -581,6 +591,31 @@ impl Pane {
                     tooltip::Position::Top,
                     6.0,
                 );
+                let lang_fg = theme::scale_alpha(
+                    if self.lang_menu_open {
+                        theme::FLOAT_ACTIVE_TEXT
+                    } else {
+                        theme::FLOAT_TEXT
+                    },
+                    alpha,
+                );
+                let lang_label = crate::popup::target_short_label(&self.target_lang);
+                let lang_btn = theme::tip(
+                    button(
+                        row![
+                            text(lang_label).size(text_sz).color(lang_fg),
+                            icon(Icon::ChevronDown, 11.0 * sc, lang_fg),
+                        ]
+                        .spacing((4.0 * sc).round())
+                        .align_y(Center),
+                    )
+                    .padding(Padding::from([pad_v, pad_h]))
+                    .style(theme::btn_icon_capsule_alpha(self.lang_menu_open, alpha))
+                    .on_press(Msg::Do(self.id, ToggleLangMenu)),
+                    "选择目标语言",
+                    tooltip::Position::Top,
+                    6.0,
+                );
                 let close_btn = theme::tip(
                     button(icon(
                         Icon::Close,
@@ -602,6 +637,7 @@ impl Pane {
                 let content = row![
                     tb(Icon::Eye, compare_label, Compare, sheet.original()),
                     switch_btn,
+                    lang_btn,
                     toolbar_sep_alpha(alpha, sc),
                     tb(Icon::Copy, "复制译文", CopyText, false),
                     tb(Icon::FileText, "复制原文", CopySource, false),
@@ -655,7 +691,7 @@ impl Pane {
             let est_w: f32 = if self.loading {
                 124.0 * sc
             } else if self.sheet.is_some() {
-                596.0 * sc
+                662.0 * sc
             } else {
                 320.0 * sc
             };
@@ -682,6 +718,25 @@ impl Pane {
                 };
                 let id = self.id;
                 let menu_box = theme::engine_menu(engines_menu, menu_w, move |idx| Msg::Do(id, SelectEngine(idx)));
+                layers = layers.push(pin(menu_box).x(mx).y(my));
+            }
+            if self.lang_menu_open && self.sheet.is_some() {
+                let lang_items: Vec<(String, bool)> = crate::popup::SCREENSHOT_TARGETS
+                    .iter()
+                    .map(|&(code, lbl)| (lbl.to_string(), code.eq_ignore_ascii_case(&self.target_lang)))
+                    .collect();
+                let menu_w = (112.0 * sc).round();
+                let menu_h = (lang_items.len() as f32 * 30.0 * sc + 12.0).min(260.0 * sc);
+                let mx = (x + 178.0 * sc).clamp(8., (size.width - menu_w - 12.0).max(8.));
+                let my = if y + bar_h + 4.0 + menu_h < size.height {
+                    y + bar_h + 4.0
+                } else {
+                    (y - menu_h - 6.0).max(8.)
+                };
+                let id = self.id;
+                let menu_box = theme::engine_menu(lang_items, menu_w, move |idx| {
+                    Msg::Do(id, SelectTargetLang(idx))
+                });
                 layers = layers.push(pin(menu_box).x(mx).y(my));
             }
             if self.sheet.is_some() && let Some(e) = &self.error {

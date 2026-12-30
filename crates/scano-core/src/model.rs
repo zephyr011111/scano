@@ -22,6 +22,9 @@ impl RectF {
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign { #[default] Left, Center, Right }
 
+#[derive(Debug, Clone, Default, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FontClass { #[default] Sans, Serif, Mono }
+
 
 #[derive(Debug, Clone)]
 pub struct TranslationOverlaySession {
@@ -85,6 +88,16 @@ pub struct ParagraphStyle {
     pub line_height: f32,
     pub fg_color: [u8; 4],
     pub bg_color: [u8; 4],
+    #[serde(default)]
+    pub scrim_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub font_class: FontClass,
+    #[serde(default)]
+    pub align_explicit_center: bool,
+    #[serde(default)]
+    pub is_vertical: bool,
+    #[serde(default)]
+    pub drop_cap_rect: Option<RectF>,
     pub needs_stroke: bool,
     pub is_truncated: bool,
 }

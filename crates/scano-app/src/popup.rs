@@ -49,6 +49,26 @@ const LANG_SPECS: [(TargetLang, Option<&str>, &str); 19] = [
     (TargetLang::Hi, Some("hi"), "印地语"),
 ];
 
+pub(crate) const SCREENSHOT_TARGETS: [(&str, &str); 10] = [
+    ("zh-CHS", "简中"),
+    ("zh-CHT", "繁中"),
+    ("en", "英语"),
+    ("ja", "日语"),
+    ("ko", "韩语"),
+    ("fr", "法语"),
+    ("de", "德语"),
+    ("es", "西语"),
+    ("ru", "俄语"),
+    ("ar", "阿语"),
+];
+
+pub(crate) fn target_short_label(code: &str) -> &'static str {
+    SCREENSHOT_TARGETS
+        .iter()
+        .find_map(|&(c, lbl)| (c.eq_ignore_ascii_case(code)).then_some(lbl))
+        .unwrap_or("简中")
+}
+
 impl TargetLang {
     fn from_code(code: Option<&str>) -> Self {
         match code.map(str::trim).unwrap_or("") {

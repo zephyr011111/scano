@@ -65,6 +65,8 @@ pub enum OverlayAction {
     ToPopup,
     SwitchEngine,
     SelectEngine(usize),
+    SwitchTargetLang,
+    SelectTargetLang(usize),
     CopyText,
     CopySource,
     CopyImage,
@@ -88,6 +90,8 @@ pub enum OverlayCommand {
         height: u32,
         engine_label: String,
         engines: Vec<(String, bool)>,
+        target_label: String,
+        target_langs: Vec<(String, bool)>,
     },
     SetError(String),
     SetStatus(String),
@@ -264,6 +268,8 @@ enum Stage {
         show_original: bool,
         engine_label: String,
         engines: Vec<(String, bool)>,
+        target_label: String,
+        target_langs: Vec<(String, bool)>,
         status: Option<String>,
     },
     Error(String),
@@ -677,6 +683,7 @@ impl HostState {
             Stage::Ready {
                 show_original,
                 engine_label,
+                target_label,
                 ..
             } => {
                 let switch_label = if engine_label.is_empty() {
@@ -684,12 +691,18 @@ impl HostState {
                 } else {
                     format!("{engine_label} ▾")
                 };
+                let lang_label = if target_label.is_empty() {
+                    "简中 ▾".to_string()
+                } else {
+                    format!("{target_label} ▾")
+                };
                 let compare_label = if *show_original {
                     "查看译文"
                 } else {
                     "查看原文"
                 };
                 let switch_w = (switch_label.chars().count() as f32 * 11.5 + 24.0).clamp(66.0, 140.0);
+                let lang_w = (lang_label.chars().count() as f32 * 11.5 + 22.0).clamp(58.0, 96.0);
                 enum Item {
                     Btn(String, OverlayAction, bool, f32),
                     Sep,
@@ -697,6 +710,7 @@ impl HostState {
                 let items = vec![
                     Item::Btn(compare_label.into(), OverlayAction::ToggleCompare, *show_original, 68.0),
                     Item::Btn(switch_label, OverlayAction::SwitchEngine, false, switch_w),
+                    Item::Btn(lang_label, OverlayAction::SwitchTargetLang, false, lang_w),
                     Item::Sep,
                     Item::Btn("复制译文".into(), OverlayAction::CopyText, false, 68.0),
                     Item::Btn("复制原文".into(), OverlayAction::CopySource, false, 68.0),
@@ -1053,6 +1067,8 @@ impl HostState {
                     height,
                     engine_label,
                     engines,
+                    target_label,
+                    target_langs,
                 } => {
                     let was_ready = matches!(self.stage, Stage::Ready { .. });
                     self.stage = Stage::Ready {
@@ -1062,6 +1078,8 @@ impl HostState {
                         show_original: false,
                         engine_label,
                         engines,
+                        target_label,
+                        target_langs,
                         status: None,
                     };
                     self.hovered_btn = None;
@@ -1252,6 +1270,51 @@ unsafe extern "system" fn wnd_proc(
                             }
                         } else {
                             let _ = state.event_tx.send(OverlayEvent::Action(action));
+                        }
+                    }
+                    OverlayAction::SwitchTargetLang => {
+                        let popup_langs = match &state.stage {
+                            Stage::Ready { target_langs, .. } if !target_langs.is_empty() => {
+                                Some(target_langs.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(langs) = popup_langs {
+                            let btn_rc = state.buttons[idx].rect;
+                            let screen_x = state.origin_x + btn_rc.x;
+                            let screen_y = state.origin_y + btn_rc.bottom() + 4;
+                            if let Ok(menu) = CreatePopupMenu() {
+                                for (i, (label, active)) in langs.iter().enumerate() {
+                                    let wide: Vec<u16> =
+                                        label.encode_utf16().chain(std::iter::once(0)).collect();
+                                    let flags = if *active {
+                                        MF_STRING | MF_CHECKED
+                                    } else {
+                                        MF_STRING
+                                    };
+                                    let _ = AppendMenuW(
+                                        menu,
+                                        flags,
+                                        i + 1,
+                                        PCWSTR(wide.as_ptr()),
+                                    );
+                                }
+                                let chosen = TrackPopupMenuEx(
+                                    menu,
+                                    (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+                                    screen_x,
+                                    screen_y,
+                                    hwnd,
+                                    None,
+                                );
+                                let _ = DestroyMenu(menu);
+                                if chosen.0 > 0 {
+                                    let sel = (chosen.0 - 1) as usize;
+                                    let _ = state.event_tx.send(OverlayEvent::Action(
+                                        OverlayAction::SelectTargetLang(sel),
+                                    ));
+                                }
+                            }
                         }
                     }
                     OverlayAction::Close => {

@@ -274,7 +274,7 @@ fn profile_display_title(id: &str, kind: &str, ocr: bool) -> (String, Option<Str
     if is_builtin_id || id == label || id == clean_label {
         let sub = if ocr {
             match kind {
-                "LocalOar" => Some("本地离线 · 识别更快".to_string()),
+                "LocalOar" => Some("本地离线 · 仅支持中/英/日".to_string()),
                 _ => None,
             }
         } else if kind == "YoudaoFree" {
@@ -3045,7 +3045,7 @@ mod tests {
         assert_eq!(ocr_provider_label("LocalOar"), "本地极速识别");
         assert_eq!(
             profile_display_title("local-oar", "LocalOar", true),
-            ("本地极速识别".into(), Some("本地离线 · 识别更快".into()))
+            ("本地极速识别".into(), Some("本地离线 · 仅支持中/英/日".into()))
         );
         assert_eq!(translate_provider_label("YoudaoFree"), "有道截图一体化 (免 Key)");
         assert_eq!(translate_provider_label("YoudaoWebFree"), "有道网页翻译 (免 Key)");

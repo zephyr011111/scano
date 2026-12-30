@@ -165,6 +165,8 @@ enum Action {
     Switch,
     ToggleEngineMenu,
     SelectEngine(usize),
+    ToggleLangMenu,
+    SelectTargetLang(usize),
     Pin,
     Drag,
     ClearSelection,
@@ -242,6 +244,7 @@ struct WinOverlaySession {
     region: Option<[u32; 4]>,
     ocr: bool,
     index: usize,
+    target_lang: String,
     sheet: Option<Sheet>,
 }
 
@@ -1064,6 +1067,11 @@ impl App {
                     )
                 })
                 .collect();
+            let target_label = crate::popup::target_short_label(&sess.target_lang).to_string();
+            let target_langs = crate::popup::SCREENSHOT_TARGETS
+                .iter()
+                .map(|&(code, lbl)| (lbl.to_string(), code.eq_ignore_ascii_case(&sess.target_lang)))
+                .collect();
             sess.sheet = Some(Sheet::new(doc));
             sess.host.send(OverlayCommand::SetRendered {
                 bgra,
@@ -1071,6 +1079,8 @@ impl App {
                 height: rendered.height(),
                 engine_label,
                 engines,
+                target_label,
+                target_langs,
             });
         }
     }
@@ -1508,6 +1518,7 @@ impl App {
                                 region: None,
                                 ocr,
                                 index,
+                                target_lang: "zh-CHS".to_string(),
                                 sheet: None,
                             });
                             let stream = iced::futures::stream::unfold(
@@ -1616,11 +1627,15 @@ impl App {
                                 sess.host.send(OverlayCommand::SetLoading(format!(
                                     "切换至 {next_label}…"
                                 )));
+                                let target = sess.target_lang.clone();
+                                let cfg_clone = self.cfg.clone();
                                 if let Some(sheet) = &sess.sheet {
                                     let doc = (*sheet.doc).clone();
                                     let idx = sess.index;
                                     return Task::perform(
-                                        pipeline::translate(doc, self.cfg.clone(), idx),
+                                        async move {
+                                            pipeline::translate_to(doc, cfg_clone, idx, &target).await
+                                        },
                                         |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
                                     );
                                 } else if let Some(region) = sess.region {
@@ -1628,14 +1643,48 @@ impl App {
                                     let ocr = sess.ocr;
                                     let idx = sess.index;
                                     return Task::perform(
-                                        pipeline::process_with_race(
-                                            img,
-                                            region,
-                                            ocr,
-                                            self.cfg.clone(),
-                                            idx,
-                                            false,
-                                        ),
+                                        async move {
+                                            pipeline::process_with_race_to(
+                                                img,
+                                                region,
+                                                ocr,
+                                                cfg_clone,
+                                                idx,
+                                                &target,
+                                                false,
+                                            )
+                                            .await
+                                        },
+                                        |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
+                                    );
+                                }
+                            }
+                        }
+                        OverlayAction::SwitchTargetLang | OverlayAction::SelectTargetLang(_) => {
+                            if let Some(sess) = &mut self.win_overlay {
+                                let code = match action {
+                                    OverlayAction::SelectTargetLang(idx) => {
+                                        crate::popup::SCREENSHOT_TARGETS
+                                            .get(idx)
+                                            .map(|&(c, _)| c)
+                                            .unwrap_or("zh-CHS")
+                                    }
+                                    _ => "zh-CHS",
+                                };
+                                sess.target_lang = code.to_string();
+                                let lbl = crate::popup::target_short_label(code);
+                                sess.host.send(OverlayCommand::SetLoading(format!(
+                                    "译至 {lbl}…"
+                                )));
+                                let target = sess.target_lang.clone();
+                                let cfg_clone = self.cfg.clone();
+                                if let Some(sheet) = &sess.sheet {
+                                    let doc = (*sheet.doc).clone();
+                                    let idx = sess.index;
+                                    return Task::perform(
+                                        async move {
+                                            pipeline::translate_to(doc, cfg_clone, idx, &target).await
+                                        },
                                         |r| Msg::WinOverlayDone(r.map_err(|e| e.to_string())),
                                     );
                                 }
@@ -1812,6 +1861,7 @@ impl App {
                     ClearSelection => {
                         p.clear_selection();
                         p.engine_menu_open = false;
+                        p.lang_menu_open = false;
                     }
                     Hover(h) if pinned => return p.set_hovered(h),
                     Zoom(d) if pinned => return p.zoom(d),
@@ -1842,32 +1892,84 @@ impl App {
                     _ if p.loading => (),
                     ToggleEngineMenu => {
                         p.engine_menu_open = !p.engine_menu_open;
+                        if p.engine_menu_open {
+                            p.lang_menu_open = false;
+                        }
+                    }
+                    ToggleLangMenu => {
+                        p.lang_menu_open = !p.lang_menu_open;
+                        if p.lang_menu_open {
+                            p.engine_menu_open = false;
+                        }
+                    }
+                    SelectTargetLang(lang_idx) => {
+                        p.lang_menu_open = false;
+                        p.engine_menu_open = false;
+                        let code = crate::popup::SCREENSHOT_TARGETS
+                            .get(lang_idx)
+                            .map(|&(c, _)| c)
+                            .unwrap_or("zh-CHS")
+                            .to_string();
+                        p.target_lang = code.clone();
+                        p.loading = true;
+                        p.error = None;
+                        let cfg = self.cfg.clone();
+                        let idx = p.index;
+                        if let Some(sheet) = &p.sheet {
+                            let doc = (*sheet.doc).clone();
+                            return Task::perform(
+                                async move { pipeline::translate_to(doc, cfg, idx, &code).await },
+                                move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
+                            );
+                        } else if let Some((img, _)) = &p.screen
+                            && let Some(region) = p.region
+                        {
+                            let img = img.clone();
+                            let ocr = p.ocr;
+                            return Task::perform(
+                                async move {
+                                    pipeline::process_with_race_to(img, region, ocr, cfg, idx, &code, false).await
+                                },
+                                move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
+                            );
+                        }
                     }
                     Switch | SelectEngine(_) if !self.cfg.translate_profiles.is_empty() => {
                         p.engine_menu_open = false;
+                        p.lang_menu_open = false;
                         p.index = match a {
                             SelectEngine(idx) if idx < self.cfg.translate_profiles.len() => idx,
                             _ => (p.index + 1) % self.cfg.translate_profiles.len(),
                         };
                         p.loading = true;
                         p.error = None;
+                        let cfg = self.cfg.clone();
+                        let idx = p.index;
+                        let target = p.target_lang.clone();
                         if let Some(sheet) = &p.sheet {
+                            let doc = (*sheet.doc).clone();
                             return Task::perform(
-                                pipeline::translate((*sheet.doc).clone(), self.cfg.clone(), p.index),
+                                async move { pipeline::translate_to(doc, cfg, idx, &target).await },
                                 move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
                             );
                         } else if let Some((img, _)) = &p.screen
                             && let Some(region) = p.region
                         {
+                            let img = img.clone();
+                            let ocr = p.ocr;
                             return Task::perform(
-                                pipeline::process_with_race(
-                                    img.clone(),
-                                    region,
-                                    p.ocr,
-                                    self.cfg.clone(),
-                                    p.index,
-                                    false,
-                                ),
+                                async move {
+                                    pipeline::process_with_race_to(
+                                        img,
+                                        region,
+                                        ocr,
+                                        cfg,
+                                        idx,
+                                        &target,
+                                        false,
+                                    )
+                                    .await
+                                },
                                 move |r| Msg::Done(id, r.map_err(|e| e.to_string())),
                             );
                         }

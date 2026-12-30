@@ -1024,36 +1024,49 @@ fn is_leaf_text_kind(kind: &str) -> bool {
     )
 }
 
+/// Recursively partitions regions across non-overlapping vertical column gutters (supports 2, 3, or N columns)
+/// so multi-column newspapers/magazines read left-column top-to-bottom, then middle, then right.
 fn sort_regions_reading_order(regions: &mut [OcrRegionResult]) {
     if regions.len() <= 1 {
         return;
     }
-    // Check if regions split cleanly into 2 non-overlapping horizontal columns
-    // (e.g. two-column document): read left column top-to-bottom, then right column.
-    let mut xs: Vec<f32> = regions.iter().map(|r| r.bbox.x + r.bbox.w * 0.5).collect();
-    xs.sort_by(f32::total_cmp);
-    let mid = xs[xs.len() / 2];
-    let left_cnt = regions.iter().filter(|r| r.bbox.right() <= mid).count();
-    let right_cnt = regions.iter().filter(|r| r.bbox.x >= mid).count();
-    let crossing = regions
-        .iter()
-        .filter(|r| r.bbox.x < mid && r.bbox.right() > mid)
-        .count();
-    if left_cnt >= 2 && right_cnt >= 2 && crossing == 0 {
-        regions.sort_by(|a, b| {
-            let col_a = usize::from(a.bbox.x >= mid);
-            let col_b = usize::from(b.bbox.x >= mid);
-            col_a
-                .cmp(&col_b)
-                .then_with(|| a.bbox.y.total_cmp(&b.bbox.y))
-                .then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
-        });
+    // Collect candidate vertical split lines between sorted right/left edges.
+    let mut intervals: Vec<(f32, f32)> = regions.iter().map(|r| (r.bbox.x, r.bbox.right())).collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut split_x: Option<f32> = None;
+    let mut best_gap = 0.0_f32;
+    let mut cur_max_r = intervals[0].1;
+    for iv in &intervals[1..] {
+        if iv.0 > cur_max_r {
+            let gap = iv.0 - cur_max_r;
+            let mid = (cur_max_r + iv.0) * 0.5;
+            let left_cnt = regions.iter().filter(|r| r.bbox.right() <= mid).count();
+            let right_cnt = regions.iter().filter(|r| r.bbox.x >= mid).count();
+            if left_cnt >= 2 && right_cnt >= 2 && gap > best_gap {
+                best_gap = gap;
+                split_x = Some(mid);
+            }
+        }
+        cur_max_r = cur_max_r.max(iv.1);
+    }
+    if let Some(mid) = split_x {
+        let (mut left, mut right): (Vec<_>, Vec<_>) = regions
+            .iter()
+            .cloned()
+            .partition(|r| r.bbox.right() <= mid);
+        sort_regions_reading_order(&mut left);
+        sort_regions_reading_order(&mut right);
+        left.extend(right);
+        regions.clone_from_slice(&left);
     } else {
         regions.sort_by(|a, b| {
-            a.bbox
-                .y
-                .total_cmp(&b.bbox.y)
-                .then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
+            let ov_y = (a.bbox.bottom().min(b.bbox.bottom()) - a.bbox.y.max(b.bbox.y)).max(0.0);
+            let min_h = a.bbox.h.min(b.bbox.h).max(1.0);
+            if ov_y >= 0.45 * min_h {
+                a.bbox.x.total_cmp(&b.bbox.x)
+            } else {
+                a.bbox.y.total_cmp(&b.bbox.y).then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
+            }
         });
     }
 }
@@ -1119,11 +1132,7 @@ fn build_layout_regions(
             continue;
         }
         rlines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
-        let source_text = rlines
-            .iter()
-            .map(|l| l.text.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let source_text = join_ocr_lines(&rlines);
         regions.push(OcrRegionResult {
             bbox: cand.bbox,
             source_text,
@@ -1152,11 +1161,7 @@ fn build_layout_regions(
                 }
             })
             .unwrap_or_default();
-        let source_text = unassigned
-            .iter()
-            .map(|l| l.text.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let source_text = join_ocr_lines(&unassigned);
         regions.push(OcrRegionResult {
             bbox,
             source_text,
@@ -1169,6 +1174,38 @@ fn build_layout_regions(
     }
     sort_regions_reading_order(&mut regions);
     regions
+}
+
+fn is_no_space_ocr_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x0E00..=0x0EFF
+            | 0x1780..=0x17FF
+    )
+}
+
+fn join_ocr_lines(lines: &[OcrLine]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let seg = line.text.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let no_space = out.chars().last().is_some_and(is_no_space_ocr_char)
+                && seg.chars().next().is_some_and(is_no_space_ocr_char);
+            if !no_space {
+                out.push(' ');
+            }
+        }
+        out.push_str(seg);
+    }
+    out
 }
 
 /// Selects the top-most 4–6 lines by vertical reading order for priority
@@ -1340,14 +1377,26 @@ fn predict_rgb_with_stream(
         let rec_ms = tr.elapsed().as_millis();
 
         let mut lines = Vec::with_capacity(valid_rects.len());
+        let mut empty_or_punct = 0usize;
+        let total_det = valid_rects.len();
         for (bbox, (text, confidence)) in valid_rects.into_iter().zip(recognized) {
-            if !text.trim().is_empty() {
+            let trimmed = text.trim();
+            let has_alnum_or_cjk = trimmed.chars().any(|c| c.is_alphanumeric());
+            if trimmed.is_empty() || (!has_alnum_or_cjk && confidence < 0.70) {
+                empty_or_punct += 1;
+            }
+            if !trimmed.is_empty() {
                 lines.push(OcrLine {
                     bbox,
                     text,
                     confidence,
                 });
             }
+        }
+        if total_det >= 4 && empty_or_punct * 2 >= total_det {
+            eprintln!(
+                "[scano-ocr] unsupported_script_warning: {empty_or_punct}/{total_det} detected boxes returned empty or punctuation-only text (local PP-OCRv6 Small does not support Korean Hangul, Cyrillic, or Arabic)"
+            );
         }
         let (cands, layout_ms) = layout_handle
             .and_then(|h| h.join().ok())

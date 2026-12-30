@@ -6,16 +6,17 @@ use std::sync::{Arc, LazyLock};
 
 mod paint;
 mod render;
-pub use paint::{analyze_and_inpaint, contrast_ratio, ensure_wcag_contrast};
+pub use paint::{analyze_and_inpaint, analyze_and_inpaint_translated, contrast_ratio, ensure_wcag_contrast};
 pub use render::layout_and_rasterize;
 
-/// Matches leading list markers: `1.`, `2)`, `3）`, `4、`, bullet glyphs, `[x]`/`[ ]`, or `【`.
-fn is_list_prefix(text: &str) -> bool {
+/// Matches hard leading list markers (`1.`, `2)`, `3）`, `4、`, bullets, `[x]`/`[ ]`),
+/// excluding inline bracketed heading tags (`【...】`, `「...」`, `『...』`).
+fn is_hard_list_prefix(text: &str) -> bool {
     let s = text.trim_start();
     let Some(first) = s.chars().next() else {
         return false;
     };
-    if matches!(first, '•' | '·' | '-' | '*' | '▪' | '▸' | '◆' | '●' | '○' | '■' | '□' | '【') {
+    if matches!(first, '•' | '·' | '-' | '*' | '▪' | '▸' | '◆' | '●' | '○' | '■' | '□') {
         return true;
     }
     if first == '[' {
@@ -27,6 +28,53 @@ fn is_list_prefix(text: &str) -> bool {
         return rest.starts_with(['.', ')', '）', '、']);
     }
     false
+}
+
+/// Matches leading list markers: `1.`, `2)`, `3）`, `4、`, bullet glyphs, `[x]`/`[ ]`, or `【`.
+fn is_list_prefix(text: &str) -> bool {
+    is_hard_list_prefix(text) || text.trim_start().starts_with('【')
+}
+
+/// True when a line appears to be vertically oriented (e.g. stacked Japanese/Chinese column).
+pub(crate) fn is_vertical_line(line: &OcrLine) -> bool {
+    let r = line.bbox;
+    if r.w < 2.0 || r.h < 2.0 {
+        return false;
+    }
+    let ratio = r.h / r.w;
+    let chars = line.text.trim().chars().count();
+    (chars >= 2 && ratio >= 2.2) || (chars >= 3 && ratio >= 1.8)
+}
+
+/// True for scripts written without inter-word spaces (Han, Kana, Thai, Lao, Khmer).
+pub(crate) fn is_no_space_script(c: char) -> bool {
+    is_cjk_char(c)
+        || matches!(
+            c as u32,
+            0x0E00..=0x0EFF | 0x1780..=0x17FF
+        )
+}
+
+/// Joins OCR lines into source text, suppressing spaces between CJK/Kana/no-space scripts.
+fn join_lines_smart(lines: &[OcrLine]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let seg = line.text.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let prev_c = out.chars().last();
+            let next_c = seg.chars().next();
+            let no_space = prev_c.is_some_and(is_no_space_script)
+                && next_c.is_some_and(is_no_space_script);
+            if !no_space {
+                out.push(' ');
+            }
+        }
+        out.push_str(seg);
+    }
+    out
 }
 
 fn overlap(a: RectF, b: RectF) -> f32 {
@@ -84,8 +132,9 @@ fn has_left_bullet(img: &RgbaImage, r: RectF, h: f32) -> bool {
 fn divider(img: &RgbaImage, a: RectF, b: RectF) -> bool {
     let left = a.x.max(b.x).ceil() as u32;
     let right = a.right().min(b.right()) as u32;
-    if right <= left { return false; }
-    let row = |y| {
+    let h = img.height();
+    if right <= left || h < 4 { return false; }
+    let row = |y: u32| {
         let mut sum = 0.;
         let mut sq = 0.;
         for x in left..right {
@@ -97,9 +146,20 @@ fn divider(img: &RgbaImage, a: RectF, b: RectF) -> bool {
         let n = (right-left) as f32;
         (sum/n, sq/n - (sum/n).powi(2))
     };
-    (a.bottom().ceil() as u32..b.y as u32).any(|y| {
+    let y_start = (a.bottom().ceil() as u32).max(1);
+    let y_end = (b.y as u32).min(h - 1);
+    if y_start >= y_end { return false; }
+    (y_start..y_end).any(|y| {
         let (mean, variance) = row(y);
-        variance < 36. && (mean-row(y-1).0).abs().max((mean-row(y+1).0).abs()) > 32.
+        let (prev, _) = row(y - 1);
+        let (next, _) = row(y + 1);
+        // Require a crisp thin rule (contrast against BOTH neighbors) or a very sharp
+        // solid-band transition, avoiding soft blurred bokeh gradients on photos.
+        let d_prev = mean - prev;
+        let d_next = mean - next;
+        let is_thin_rule = d_prev.abs() > 28. && d_next.abs() > 28. && d_prev * d_next > 0.;
+        let is_hard_edge = (d_prev.abs().max(d_next.abs()) > 48.) && variance < 16.;
+        variance < 36. && (is_thin_rule || is_hard_edge)
     })
 }
 
@@ -110,8 +170,15 @@ enum TextEnd {
     Unknown,
 }
 
-fn is_cjk_char(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+pub(crate) fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+    )
 }
 
 fn classify_text_end(text: &str) -> TextEnd {
@@ -142,10 +209,21 @@ fn classify_text_end(text: &str) -> TextEnd {
         let lower = word.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
+            // English
             "of" | "to" | "in" | "on" | "for" | "with" | "and" | "or" | "by" | "at"
                 | "from" | "the" | "a" | "an" | "upon" | "into" | "onto" | "without"
                 | "through" | "that" | "which" | "as" | "is" | "are" | "was" | "were"
                 | "be" | "been" | "being" | "your" | "our" | "their" | "its" | "his" | "her"
+                // German
+                | "der" | "die" | "das" | "und" | "oder" | "von" | "für" | "mit" | "auf"
+                | "zu" | "im" | "den" | "des" | "dem" | "ein" | "eine" | "nicht"
+                // French
+                | "le" | "la" | "les" | "de" | "du" | "et" | "ou" | "pour" | "avec"
+                | "dans" | "sur" | "par" | "un" | "une" | "en" | "aux" | "au"
+                // Spanish
+                | "el" | "los" | "las" | "del" | "y" | "o" | "para" | "con" | "por" | "una"
+                // Russian
+                | "и" | "или" | "в" | "на" | "с" | "по" | "для" | "к" | "от" | "из" | "за" | "не"
         ) {
             return TextEnd::Open;
         }
@@ -155,7 +233,7 @@ fn classify_text_end(text: &str) -> TextEnd {
 
 fn starts_continuation(text: &str) -> bool {
     text.trim_start().chars().next().is_some_and(|c| {
-        c.is_ascii_lowercase() || matches!(c, ',' | ';' | ')' | ']' | '，' | '、' | '；' | '）')
+        c.is_lowercase() || matches!(c, ',' | ';' | ')' | ']' | '，' | '、' | '；' | '）')
     })
 }
 
@@ -219,8 +297,12 @@ fn is_explicit_heading_line(text: &str) -> bool {
     let ends_punct = trimmed
         .chars()
         .last()
-        .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？' | ';' | '；'));
+        .is_some_and(|c| matches!(c, '.' | '。' | '?' | '？' | ';' | '；'));
     if ends_punct {
+        return false;
+    }
+    // Allow trailing `!` / `！` only on short uppercase/exclamatory titles, not prose sentences.
+    if trimmed.ends_with(['!', '！']) && char_count > 36 {
         return false;
     }
 
@@ -397,7 +479,7 @@ struct LogicalLine {
     first_fragment_has_colon: bool,
 }
 
-fn find_column_gutters(bands: &[Vec<OcrLine>], median_h: f32) -> Vec<(f32, f32)> {
+fn find_column_gutters(bands: &[Vec<OcrLine>], _median_h: f32) -> Vec<(f32, f32)> {
     if bands.len() < 2 {
         return Vec::new();
     }
@@ -409,9 +491,10 @@ fn find_column_gutters(bands: &[Vec<OcrLine>], median_h: f32) -> Vec<(f32, f32)>
         let mut sorted = band.clone();
         sorted.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
         for pair in sorted.windows(2) {
+            let local_h = ((pair[0].bbox.h + pair[1].bbox.h) * 0.5).max(4.0);
             let gx0 = pair[0].bbox.right();
             let gx1 = pair[1].bbox.x;
-            if gx1 - gx0 >= 0.85 * median_h {
+            if gx1 - gx0 >= 0.85 * local_h {
                 candidate_gaps.push((gx0, gx1));
             }
         }
@@ -507,8 +590,8 @@ fn build_logical_lines(lines: Vec<OcrLine>) -> Vec<LogicalLine> {
                 let y = cur.line.bbox.y.min(next.bbox.y);
                 let right = cur.line.bbox.right().max(next.bbox.right());
                 let bottom = cur.line.bbox.bottom().max(next.bbox.bottom());
-                let join_no_space = cur.line.text.trim_end().chars().last().is_some_and(is_cjk_char)
-                    && next.text.trim_start().chars().next().is_some_and(is_cjk_char);
+                let join_no_space = cur.line.text.trim_end().chars().last().is_some_and(is_no_space_script)
+                    && next.text.trim_start().chars().next().is_some_and(is_no_space_script);
                 let sep = if join_no_space { "" } else { " " };
                 cur.line.text = format!("{}{}{}", cur.line.text.trim_end(), sep, next.text.trim_start());
                 cur.line.bbox = RectF { x, y, w: right - x, h: bottom - y };
@@ -621,7 +704,13 @@ fn candidate(group: &[LogicalLine], next: &LogicalLine, col: &ColumnModel, img: 
     // Hard structural boundary: repeated "Title: ..." heading pattern in this column
     let b_has_heading = has_heading_prefix(&next.line.text);
     if col.repeated_headings && b_has_heading {
-        return None;
+        let same_col_headings = group
+            .iter()
+            .filter(|l| overlap(l.line.bbox, b) > 0. && has_heading_prefix(&l.line.text))
+            .count();
+        if same_col_headings >= 1 || group.len() <= 2 {
+            return None;
+        }
     }
 
     // Independent soft-evidence boundary scoring (positive => break, negative => continue)
@@ -692,47 +781,185 @@ fn detect_alignment(lines: &[OcrLine], line_h: f32) -> TextAlign {
         (lo.min(l.bbox.x), hi.max(l.bbox.x))
     });
     let left_span = max_x - min_x;
-    let (tail_min_x, tail_max_x) = lines[1..].iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
-        (lo.min(l.bbox.x), hi.max(l.bbox.x))
-    });
-    let tail_left_span = tail_max_x - tail_min_x;
-    let first_indent = lines[0].bbox.x - tail_min_x;
-    if left_span <= 0.65 * line_h
-        || ((1.2 * line_h..=2.8 * line_h).contains(&first_indent) && tail_left_span <= 0.65 * line_h)
-        || ((-2.2 * line_h..=-0.45 * line_h).contains(&first_indent) && tail_left_span <= 0.65 * line_h)
-    {
+    if left_span <= 0.65 * line_h {
         return TextAlign::Left;
     }
     let (min_r, max_r) = lines.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
         let r = l.bbox.right();
         (lo.min(r), hi.max(r))
     });
-    if max_r - min_r <= 0.5 * line_h {
+    let right_span = max_r - min_r;
+    if right_span <= 0.5 * line_h {
         return TextAlign::Right;
     }
     let (min_c, max_c) = lines.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
         let c = (l.bbox.x + l.bbox.right()) * 0.5;
         (lo.min(c), hi.max(c))
     });
+    let center_span = max_c - min_c;
     let (min_w, max_w) = lines.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
         (lo.min(l.bbox.w), hi.max(l.bbox.w))
     });
-    if max_c - min_c <= 0.45 * line_h && max_w - min_w > 0.5 * line_h {
+    if center_span <= 0.45 * line_h && max_w - min_w > 0.5 * line_h {
         return TextAlign::Center;
+    }
+    // Only treat as first-line/hanging indent Left alignment when it is NOT right- or center-aligned.
+    let (tail_min_x, tail_max_x) = lines[1..].iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
+        (lo.min(l.bbox.x), hi.max(l.bbox.x))
+    });
+    let tail_left_span = tail_max_x - tail_min_x;
+    let first_indent = lines[0].bbox.x - tail_min_x;
+    if ((1.2 * line_h..=2.8 * line_h).contains(&first_indent) && tail_left_span <= 0.65 * line_h)
+        || ((-2.2 * line_h..=-0.45 * line_h).contains(&first_indent) && tail_left_span <= 0.65 * line_h)
+    {
+        return TextAlign::Left;
     }
     TextAlign::Left
 }
 
+/// Detects oversized magazine/editorial drop caps (e.g. The Economist 2-4 line initial letter)
+/// and stitches the initial letter directly onto the adjacent opening word without a space,
+/// returning `(body_line_index -> drop_cap_rect)` so inpainting still erases the giant glyph
+/// without distorting paragraph `median_h`, reading order, or alignment.
+fn absorb_drop_caps(lines: &mut Vec<OcrLine>) -> Vec<(usize, RectF)> {
+    if lines.len() < 2 {
+        return Vec::new();
+    }
+    let body_heights: Vec<f32> = lines
+        .iter()
+        .filter(|l| !is_vertical_line(l) && l.text.trim().chars().count() >= 4)
+        .map(|l| l.bbox.h)
+        .collect();
+    if body_heights.is_empty() {
+        return Vec::new();
+    }
+    let ref_h = median_value(body_heights).max(4.0);
+    let mut consumed = vec![false; lines.len()];
+    let mut matches_found: Vec<(usize, usize)> = Vec::new(); // (dc_idx, target_line_idx)
+
+    for dc_idx in 0..lines.len() {
+        if consumed[dc_idx] {
+            continue;
+        }
+        let dc = &lines[dc_idx];
+        let trimmed = dc.text.trim();
+        let mut chars = trimmed.chars();
+        let Some(ch) = chars.next() else { continue };
+        if chars.next().is_some() {
+            continue;
+        }
+        if !(ch.is_alphabetic() || is_cjk_char(ch)) {
+            continue;
+        }
+        let r = dc.bbox;
+        if r.h < ref_h * 1.80 || r.h > ref_h * 6.0 || r.w > r.h * 1.35 {
+            continue;
+        }
+        // Find the top-most body line starting immediately to the right of the drop cap.
+        let mut best: Option<(usize, f32)> = None;
+        for (ti, target) in lines.iter().enumerate() {
+            if ti == dc_idx || consumed[ti] || is_vertical_line(target) {
+                continue;
+            }
+            let tr = target.bbox;
+            if tr.h > r.h * 0.62 || tr.h < r.h * 0.14 {
+                continue;
+            }
+            let gap_x = tr.x - r.right();
+            let top_diff = (tr.y - r.y).abs();
+            if (-0.25 * tr.h..=1.8 * tr.h).contains(&gap_x)
+                && top_diff <= tr.h * 0.9
+                && r.bottom() >= tr.bottom() + tr.h * 0.35
+                && target.text.trim().chars().count() >= 2
+            {
+                let score = top_diff + gap_x.abs();
+                if best.is_none_or(|(_, bs)| score < bs) {
+                    best = Some((ti, score));
+                }
+            }
+        }
+        if let Some((ti, _)) = best {
+            consumed[dc_idx] = true;
+            matches_found.push((dc_idx, ti));
+        }
+    }
+
+    if matches_found.is_empty() {
+        return Vec::new();
+    }
+    let mut attached_rects: Vec<Option<RectF>> = vec![None; lines.len()];
+    for (dc_idx, ti) in matches_found {
+        let ch_text = lines[dc_idx].text.trim().to_string();
+        let dc_rect = lines[dc_idx].bbox;
+        // Stitch directly without inserting a space ("T" + "ypography" -> "Typography", "日" + "本" -> "日本").
+        lines[ti].text = format!("{}{}", ch_text, lines[ti].text.trim_start());
+        attached_rects[ti] = Some(dc_rect);
+    }
+
+    // Re-pack preserving indices for attached drop cap rects.
+    let mut new_lines = Vec::with_capacity(lines.len());
+    let mut out_map = Vec::new();
+    for (i, line) in lines.drain(..).enumerate() {
+        if consumed[i] {
+            continue;
+        }
+        let new_idx = new_lines.len();
+        new_lines.push(line);
+        if let Some(dc_rect) = attached_rects[i] {
+            out_map.push((new_idx, dc_rect));
+        }
+    }
+    *lines = new_lines;
+    out_map
+}
+
 pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> Vec<ParagraphBlock> {
     sanitize_lines(&mut lines, img);
-    let mut logical = build_logical_lines(lines);
+    // Extract vertical lines first so they never corrupt horizontal pitch/median height.
+    let mut vertical_lines = Vec::new();
+    let mut horizontal_lines = Vec::new();
+    for l in lines {
+        if is_vertical_line(&l) {
+            vertical_lines.push(l);
+        } else {
+            horizontal_lines.push(l);
+        }
+    }
+    let drop_caps = absorb_drop_caps(&mut horizontal_lines);
+    let drop_cap_by_text: Vec<(RectF, String, RectF)> = drop_caps
+        .iter()
+        .map(|&(idx, dc_r)| (horizontal_lines[idx].bbox, horizontal_lines[idx].text.clone(), dc_r))
+        .collect();
+
+    let mut logical = build_logical_lines(horizontal_lines);
     logical.sort_by(|a, b| a.line.bbox.y.total_cmp(&b.line.bbox.y).then(a.line.bbox.x.total_cmp(&b.line.bbox.x)));
     let col_model = estimate_column_model(&logical);
     let mut groups: Vec<Vec<LogicalLine>> = vec![];
     for line in logical {
         if !is_list_prefix(&line.line.text) {
             let best = groups.iter().enumerate().filter_map(|(i, lines)| {
-                candidate(lines, &line, &col_model, img).map(|cost| (cost, i))
+                // Standard geometric candidate check
+                if let Some(cost) = candidate(lines, &line, &col_model, img) {
+                    return Some((cost, i));
+                }
+                // Drop-cap wrap return: a body line below the bottom of a drop cap returns
+                // flush-left to the drop cap's left edge instead of the wrapped first line's x.
+                if let Some((_, _, dc_r)) = drop_cap_by_text.iter().find(|&&(lb, _, _)| {
+                    lines.first().is_some_and(|f| overlap(f.line.bbox, lb) > 0. && (f.line.bbox.y - lb.y).abs() < 2.0)
+                }) {
+                    let last = lines.last()?;
+                    let gap = line.line.bbox.y - last.line.bbox.bottom();
+                    let h = (last.line.bbox.h + line.line.bbox.h) * 0.5;
+                    let aligned_to_dc = (line.line.bbox.x - dc_r.x).abs() <= 0.85 * h;
+                    if aligned_to_dc
+                        && (-0.15 * h..=0.95 * h).contains(&gap)
+                        && (last.line.bbox.h - line.line.bbox.h).abs() <= 0.35 * h
+                        && !divider(img, last.line.bbox, line.line.bbox)
+                    {
+                        return Some((gap, i));
+                    }
+                }
+                None
             }).min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((_, i)) = best {
                 groups[i].push(line);
@@ -741,9 +968,29 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         }
         groups.push(vec![line]);
     }
-    groups.into_iter().enumerate().map(|(id, lines)| {
-        make_paragraph(id as u32, lines.into_iter().map(|l| l.line).collect(), img)
-    }).collect()
+    let mut paragraphs: Vec<ParagraphBlock> = groups.into_iter().enumerate().map(|(id, lines)| {
+        let mut p = make_paragraph(id as u32, lines.into_iter().map(|l| l.line).collect(), img);
+        // Attach matched drop-cap erase rect and expand paragraph union left edge.
+        if let Some((_, _, dc_r)) = drop_cap_by_text.iter().find(|&&(lb, _, _)| {
+            p.source_lines.first().is_some_and(|f| overlap(f.bbox, lb) > 0. && (f.bbox.y - lb.y).abs() < 2.0)
+        }) {
+            let x = p.source_bbox.x.min(dc_r.x);
+            let y = p.source_bbox.y.min(dc_r.y);
+            let right = p.source_bbox.right().max(dc_r.right());
+            let bottom = p.source_bbox.bottom().max(dc_r.bottom());
+            p.source_bbox = RectF { x, y, w: right - x, h: bottom - y };
+            p.render_bbox = p.source_bbox;
+            p.style.drop_cap_rect = Some(*dc_r);
+            p.style.align = TextAlign::Left;
+        }
+        p
+    }).collect();
+
+    for vl in vertical_lines {
+        let id = paragraphs.len() as u32;
+        paragraphs.push(make_paragraph(id, vec![vl], img));
+    }
+    paragraphs
 }
 
 pub fn paragraph_from_region(lines: Vec<OcrLine>, img: &RgbaImage) -> Option<ParagraphBlock> {
@@ -762,6 +1009,61 @@ pub fn has_internal_column_gutter(lines: &[OcrLine]) -> bool {
     !find_column_gutters(&bands, median_h).is_empty()
 }
 
+/// Returns true if a DocLayout region is structurally coherent enough to trust
+/// as a single paragraph (no internal column gutter, no multi-bullet list fusion,
+/// no extreme font-size jump, and no large vertical pitch gap).
+pub fn is_region_structurally_coherent(lines: &[OcrLine]) -> bool {
+    if lines.len() <= 1 {
+        return true;
+    }
+    if has_internal_column_gutter(lines) {
+        return false;
+    }
+    // Reject regions fusing multiple distinct list items (e.g. Amazon bullet points).
+    let list_count = lines
+        .iter()
+        .filter(|l| is_hard_list_prefix(&l.text))
+        .count();
+    if list_count >= 2 {
+        return false;
+    }
+    // Reject regions with extreme vertical pitch gap or mixed heading+body sizes
+    // (unless the oversized glyph is a single drop-cap initial letter).
+    let mut sorted = lines.to_vec();
+    sorted.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+    let body_hs: Vec<f32> = sorted
+        .iter()
+        .filter(|l| !is_vertical_line(l) && l.text.trim().chars().count() >= 2)
+        .map(|l| l.bbox.h)
+        .collect();
+    if !body_hs.is_empty() {
+        let med_h = median_value(body_hs).max(4.0);
+        let max_body_h = sorted
+            .iter()
+            .filter(|l| !is_vertical_line(l) && l.text.trim().chars().count() >= 2)
+            .map(|l| l.bbox.h)
+            .fold(0.0_f32, f32::max);
+        let min_body_h = sorted
+            .iter()
+            .filter(|l| !is_vertical_line(l) && l.text.trim().chars().count() >= 2)
+            .map(|l| l.bbox.h)
+            .fold(f32::INFINITY, f32::min);
+        if min_body_h > 0. && max_body_h / min_body_h > 1.75 {
+            return false;
+        }
+        for pair in sorted.windows(2) {
+            if is_vertical_line(&pair[0]) || is_vertical_line(&pair[1]) {
+                continue;
+            }
+            let gap = pair[1].bbox.y - pair[0].bbox.bottom();
+            if gap > med_h * 1.95 && overlap(pair[0].bbox, pair[1].bbox) > 0. {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn paragraph_from_region_with_line_height(
     mut lines: Vec<OcrLine>,
     line_height: Option<f32>,
@@ -771,16 +1073,33 @@ pub fn paragraph_from_region_with_line_height(
     if lines.is_empty() {
         return None;
     }
-    lines.sort_by(|a, b| {
-        let ov_y = (a.bbox.bottom().min(b.bbox.bottom()) - a.bbox.y.max(b.bbox.y)).max(0.0);
-        let min_h = a.bbox.h.min(b.bbox.h).max(1.0);
+    // Absorb drop caps before merging fragments so oversized initials never inflate median_h.
+    let drop_caps = absorb_drop_caps(&mut lines);
+    let drop_cap_rect = drop_caps.first().map(|&(_, r)| r);
+    // Merge same-baseline OCR fragments that do not cross a column gutter (fixes A2).
+    let mut logical = build_logical_lines(lines);
+    logical.sort_by(|a, b| {
+        let ov_y = (a.line.bbox.bottom().min(b.line.bbox.bottom()) - a.line.bbox.y.max(b.line.bbox.y)).max(0.0);
+        let min_h = a.line.bbox.h.min(b.line.bbox.h).max(1.0);
         if ov_y >= 0.55 * min_h {
-            a.bbox.x.total_cmp(&b.bbox.x)
+            a.line.bbox.x.total_cmp(&b.line.bbox.x)
         } else {
-            a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x))
+            a.line.bbox.y.total_cmp(&b.line.bbox.y).then(a.line.bbox.x.total_cmp(&b.line.bbox.x))
         }
     });
-    Some(make_paragraph_with_hint(0, lines, line_height, img))
+    let lines: Vec<OcrLine> = logical.into_iter().map(|l| l.line).collect();
+    let mut block = make_paragraph_with_hint(0, lines, line_height, img);
+    if let Some(dc_r) = drop_cap_rect {
+        let x = block.source_bbox.x.min(dc_r.x);
+        let y = block.source_bbox.y.min(dc_r.y);
+        let right = block.source_bbox.right().max(dc_r.right());
+        let bottom = block.source_bbox.bottom().max(dc_r.bottom());
+        block.source_bbox = RectF { x, y, w: right - x, h: bottom - y };
+        block.render_bbox = block.source_bbox;
+        block.style.drop_cap_rect = Some(dc_r);
+        block.style.align = TextAlign::Left;
+    }
+    Some(block)
 }
 
 fn median_value(mut values: Vec<f32>) -> f32 {
@@ -843,14 +1162,24 @@ fn make_paragraph_with_hint(
                 h: a.bottom().max(b.bottom()) - y,
             }
         }).unwrap();
-    let mut median_h = median_value(lines.iter().map(|l| l.bbox.h).collect());
-    let mut source_line_pitch = median_value(lines.windows(2)
-        .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
-        .filter(|&d| d > 0.45 * median_h && d <= 2.5 * median_h)
-        .collect());
+    let is_vertical = lines.len() == 1 && is_vertical_line(&lines[0]);
+    let mut median_h = if is_vertical {
+        lines[0].bbox.w.max(4.0)
+    } else {
+        median_value(lines.iter().map(|l| l.bbox.h).collect())
+    };
+    let mut source_line_pitch = if is_vertical {
+        0.
+    } else {
+        median_value(lines.windows(2)
+            .map(|w| w[1].bbox.center_y() - w[0].bbox.center_y())
+            .filter(|&d| d > 0.45 * median_h && d <= 2.5 * median_h)
+            .collect())
+    };
     // Integrated OCR+translation APIs (e.g. Youdao) often return a single paragraph box
     // with `lines` empty plus a `lineheight` hint. Recover real line height & pitch from it.
-    if source_line_pitch <= 0.
+    if !is_vertical
+        && source_line_pitch <= 0.
         && lines.len() == 1
         && let Some(lh) = line_height_hint.filter(|v| v.is_finite() && *v > 4.0)
         && bbox.h > lh * 1.55
@@ -866,33 +1195,32 @@ fn make_paragraph_with_hint(
     // DBNet ink-tight boxes (e.g. h=17px on 24px CSS line-height) are ~25% shorter than
     // cloud OCR's CSS lineheight, making local translations look smaller and jittery.
     // On normal prose spacing (1.28x..=1.55x), anchor `orig_font_size` to `source_line_pitch`.
-    let effective_h = if source_line_pitch > median_h * 1.15 && source_line_pitch <= median_h * 1.55 {
+    let effective_h = if is_vertical {
+        median_h * 1.15
+    } else if source_line_pitch > median_h * 1.15 && source_line_pitch <= median_h * 1.55 {
         median_h.max(source_line_pitch * 0.82)
     } else {
         median_h
     };
     let orig_font_size = effective_h * 0.68;
-    let align = detect_alignment(&lines, median_h);
-    let full_src_clean = lines
-        .iter()
-        .map(|l| l.text.trim())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let align = if is_vertical {
+        TextAlign::Left
+    } else {
+        detect_alignment(&lines, median_h)
+    };
+    let align_explicit_center = align == TextAlign::Center;
+    let full_src_clean = join_lines_smart(&lines);
     let source_clean = full_src_clean
         .trim_start()
         .trim_start_matches(|c: char| matches!(c, '•' | '·' | '●' | '○' | '▪' | '▸' | '◆' | '■' | '□' | '-' | '*'))
         .trim_start();
-    let is_heading = lines.len() <= 2 && is_explicit_heading_line(source_clean);
-    let bold_prefix = !is_heading && has_strong_bold_prefix(source_clean);
+    let is_heading = !is_vertical && lines.len() <= 2 && is_explicit_heading_line(source_clean);
+    let bold_prefix = !is_heading && !is_vertical && has_strong_bold_prefix(source_clean);
     let mut block = ParagraphBlock {
         id,
         source_bbox: bbox,
         render_bbox: bbox,
-        source_text: lines
-            .iter()
-            .map(|l| l.text.trim())
-            .collect::<Vec<_>>()
-            .join(" "),
+        source_text: full_src_clean,
         source_lines: lines,
         translated_text: String::new(),
         glyph_hitboxes: vec![],
@@ -903,16 +1231,28 @@ fn make_paragraph_with_hint(
             keep_top,
             is_heading,
             bold_prefix,
+            align_explicit_center,
+            is_vertical,
             ..Default::default()
         },
     };
     // OCR sometimes includes a hanging bullet in the first box but omits
     // it from the transcript. Check the gutter relative to the body text.
+    // On proven Center/Right blocks, require either a hard list prefix or a
+    // genuinely small isolated bullet dot (never full-height letters like "Bu"/"D"/"So"!).
     if let Some(x) = hanging_indent(&block) {
         let first = block.source_lines[0].bbox;
-        if has_left_bullet(img, RectF { x, ..first }, first.h) {
+        let hard_marker = is_hard_list_prefix(&block.source_lines[0].text);
+        let probe_h = if block.style.align == TextAlign::Left { first.h } else { first.h * 0.55 };
+        let bullet_ok = if block.style.align == TextAlign::Left {
+            has_left_bullet(img, RectF { x, ..first }, first.h)
+        } else {
+            has_left_bullet(img, RectF { x, ..first }, probe_h)
+        };
+        if hard_marker || bullet_ok {
             block.style.keep_top = true;
             block.style.align = TextAlign::Left;
+            block.style.align_explicit_center = false;
         }
     }
     block
@@ -926,9 +1266,13 @@ fn hanging_indent(p: &ParagraphBlock) -> Option<f32> {
 }
 
 // Reserve the same gutter during inpainting, wrapping and hit testing.
-// If the translation supplies its own marker, erase and redraw it once.
+// Only reserve when the paragraph genuinely has a bullet/hard-list gutter
+// (NEVER for centered/right-aligned titles without bullets), and only drop
+// the gutter if the translation emits its own HARD bullet prefix (NOT `【...】`
+// heading tags, fixing Bug A3 where `•` + `【标题】` overlapped).
 fn preserved_gutter(p: &ParagraphBlock) -> Option<f32> {
-    if !p.style.keep_top || is_list_prefix(&p.translated_text) { return None; }
+    if !p.style.keep_top || p.style.align != TextAlign::Left { return None; }
+    if is_hard_list_prefix(&p.translated_text) { return None; }
     hanging_indent(p)
 }
 
@@ -936,7 +1280,7 @@ fn preserved_gutter(p: &ParagraphBlock) -> Option<f32> {
 /// hanging left bullet gutter on line 1, so any duplicate bullet prefix emitted
 /// by OCR/translation should be stripped before rasterizing.
 pub fn has_preserved_hanging_bullet(p: &ParagraphBlock) -> bool {
-    p.style.keep_top && hanging_indent(p).is_some()
+    p.style.keep_top && p.style.align == TextAlign::Left && hanging_indent(p).is_some()
 }
 
 pub fn render_session(original: Arc<RgbaImage>, mut paragraphs: Vec<ParagraphBlock>,

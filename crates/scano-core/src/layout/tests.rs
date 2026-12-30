@@ -360,11 +360,24 @@ fn region_pitch_ignores_fragments_and_large_gaps() {
     let lines = vec![line(10., 98., 100., "far"), line(10., 32., 100., "second"),
         line(90., 6., 60., "fragment"), line(10., 4., 70., "first")];
     let p = paragraph_from_region(lines, &img).unwrap();
-    assert_eq!(p.style.source_line_pitch, 26.);
-    for n in 1..=2 {
-        let p = paragraph_from_region(p.source_lines[..n].to_vec(), &img).unwrap();
-        assert_eq!(p.style.source_line_pitch, 0.);
-    }
+    // Same-baseline fragments ("first" + "fragment") merge into 1 logical line (center_y=15),
+    // giving exact pitch 42 - 15 = 27.0 while ignoring the large gap to "far".
+    assert_eq!(p.source_lines.len(), 3);
+    assert_eq!(p.source_lines[0].text, "first fragment");
+    assert_eq!(p.style.source_line_pitch, 27.);
+    // Two same-baseline fragments alone merge into 1 line (pitch = 0).
+    let single = paragraph_from_region(
+        vec![line(90., 6., 60., "fragment"), line(10., 4., 70., "first")],
+        &img,
+    ).unwrap();
+    assert_eq!(single.source_lines.len(), 1);
+    assert_eq!(single.style.source_line_pitch, 0.);
+    // Two lines with a large gap yield pitch = 0.
+    let gapped = paragraph_from_region(
+        vec![line(10., 4., 70., "first"), line(10., 98., 100., "far")],
+        &img,
+    ).unwrap();
+    assert_eq!(gapped.style.source_line_pitch, 0.);
 }
 
 #[test]
@@ -639,4 +652,217 @@ fn structured_headings_and_bracketed_prefixes() {
         assert!(!is_explicit_heading_line(non), "should not be heading: {non}");
         assert!(!has_strong_bold_prefix(non), "should not be bold_prefix: {non}");
     }
+}
+
+#[test]
+fn two_line_right_and_center_titles_keep_alignment_without_gutter_leak() {
+    let img = RgbaImage::from_pixel(520, 160, Rgba([255; 4]));
+    // Night-light ad title: right-aligned 2 lines (right edge ~410, first_indent=71).
+    let l0 = OcrLine { bbox: RectF { x: 101., y: 28., w: 310., h: 28. }, text: "DESIGNED FOR".into(), confidence: 1. };
+    let l1 = OcrLine { bbox: RectF { x: 30., y: 78., w: 380., h: 28. }, text: "PEACEFUL NIGHTS".into(), confidence: 1. };
+    let p = paragraph_from_region(vec![l0, l1], &img).unwrap();
+    assert_eq!(p.style.align, TextAlign::Right);
+    assert!(preserved_gutter(&p).is_none());
+
+    // Hero centered 2 lines where line 0 is wider than line 1 (must NOT trigger hanging_indent!).
+    let h0 = OcrLine { bbox: RectF { x: 100., y: 20., w: 320., h: 32. }, text: "Build resilient software".into(), confidence: 1. };
+    let h1 = OcrLine { bbox: RectF { x: 140., y: 60., w: 240., h: 32. }, text: "without friction".into(), confidence: 1. };
+    let p2 = paragraph_from_region(vec![h0, h1], &img).unwrap();
+    assert_eq!(p2.style.align, TextAlign::Center);
+    assert!(p2.style.align_explicit_center);
+    assert!(preserved_gutter(&p2).is_none());
+}
+
+#[test]
+fn bullet_with_bracket_heading_keeps_preserved_gutter() {
+    let mut img = white();
+    let ink = Rgba([0, 0, 0, 255]);
+    for y in 17..23 {
+        for x in 14..20 { img[(x, y)] = ink; }
+    }
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![line(10., 10., 220., "• 【Portable Design】"), line(30., 35., 200., "Take it anywhere.")],
+        &img,
+    );
+    assert_eq!(ps.len(), 1);
+    ps[0].translated_text = "【便携可拆卸设计】随身携带。".into();
+    assert_eq!(preserved_gutter(&ps[0]), Some(30.));
+    let session = render_session(Arc::new(img.clone()), ps, &mut FontSystem::new(), &mut SwashCache::new());
+    // Bullet stays untouched and translation starts at x=30 (no overlap!).
+    assert_eq!(session.inpainted_image[(16, 19)], ink);
+    assert_eq!(session.paragraphs[0].render_bbox.x, 30.);
+}
+
+#[test]
+fn drop_cap_absorbs_without_space_and_keeps_body_height() {
+    let img = RgbaImage::from_pixel(500, 200, Rgba([255; 4]));
+    let lines = vec![
+        OcrLine { bbox: RectF { x: 20., y: 20., w: 42., h: 64. }, text: "T".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 70., y: 22., w: 320., h: 18. }, text: "ypography has evolved over".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 70., y: 46., w: 310., h: 18. }, text: "five centuries to guide readers".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 20., y: 70., w: 360., h: 18. }, text: "effortlessly through an article.".into(), confidence: 1. },
+    ];
+    let ps = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(ps.len(), 1, "drop-cap paragraph must stay merged as 1 paragraph");
+    assert!(ps[0].source_text.starts_with("Typography "), "got: {}", ps[0].source_text);
+    assert!(ps[0].style.drop_cap_rect.is_some());
+    assert!(ps[0].style.orig_font_size < 20., "drop cap must not inflate body font size: {}", ps[0].style.orig_font_size);
+    assert_eq!(ps[0].source_bbox.x, 20.);
+}
+
+#[test]
+fn vertical_line_does_not_explode_font_size() {
+    let img = RgbaImage::from_pixel(200, 400, Rgba([255; 4]));
+    let v = OcrLine {
+        bbox: RectF { x: 160., y: 20., w: 22., h: 320. },
+        text: "伝統と革新が交差する".into(),
+        confidence: 1.,
+    };
+    let ps = cluster_lines_to_paragraphs(vec![v], &img);
+    assert_eq!(ps.len(), 1);
+    assert!(ps[0].style.is_vertical);
+    assert!(ps[0].style.orig_font_size < 25., "vertical font size exploded: {}", ps[0].style.orig_font_size);
+}
+
+#[test]
+fn bokeh_photo_avoids_brown_gradient_stripe_and_black_ghost() {
+    // Dark blurred photo with bright bokeh blobs & dark pillar intersecting the right sampling ring.
+    let mut img = RgbaImage::from_fn(220, 120, |x, y| {
+        let base = if x > 152 { 16 } else { 70 };
+        let bokeh = (((y as f32 / 24.0).sin() * 22.0) + ((x as f32 / 19.0).cos() * 18.0)) as i32;
+        let r = (base + bokeh).clamp(8, 250) as u8;
+        let g = (base + bokeh / 2).clamp(8, 250) as u8;
+        let b = (base / 2 + 12 + bokeh / 3).clamp(8, 250) as u8;
+        Rgba([r, g, b, 255])
+    });
+    // Draw thick bright white text strokes in the center.
+    for y in 44..62 {
+        for x in 40..150 {
+            if (x / 6) % 2 == 0 {
+                img[(x, y)] = Rgba([250, 250, 250, 255]);
+            }
+        }
+    }
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![OcrLine { bbox: RectF { x: 36., y: 42., w: 120., h: 22. }, text: "without eye strain".into(), confidence: 1. }],
+        &img,
+    );
+    let inpainted = analyze_and_inpaint(&img, &mut ps);
+    assert!(ps[0].style.needs_stroke, "bokeh photo should classify as complex");
+    // Ensure strokes did NOT get stamped dark black (lum < 20) from right-edge dark pillar.
+    let inpainted_ref = &inpainted;
+    let dark_ghost = (40..150u32)
+        .flat_map(|x| (44..62u32).map(move |y| inpainted_ref[(x, y)].0))
+        .filter(|c| c[0] < 20 && c[1] < 20 && c[2] < 20)
+        .count();
+    assert_eq!(dark_ghost, 0, "unexpected dark ghost pixels: {dark_ghost}");
+}
+
+#[test]
+fn pink_purple_cta_keeps_white_foreground() {
+    let pink = [220, 60, 145, 255];
+    let white_fg = [255, 255, 255, 255];
+    assert_eq!(ensure_wcag_contrast(white_fg, pink), white_fg);
+}
+
+#[test]
+fn balanced_heading_wrap_avoids_orphan_char() {
+    let img = RgbaImage::from_pixel(420, 160, Rgba([40, 35, 35, 255]));
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![
+            OcrLine { bbox: RectF { x: 80., y: 20., w: 300., h: 32. }, text: "DESIGNED FOR".into(), confidence: 1. },
+            OcrLine { bbox: RectF { x: 20., y: 60., w: 360., h: 32. }, text: "PEACEFUL NIGHTS".into(), confidence: 1. },
+        ],
+        &img,
+    );
+    ps[0].style.is_heading = true;
+    ps[0].translated_text = "专为宁静的夜晚而设计".into();
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    let line_counts: std::collections::BTreeMap<usize, usize> = ps[0]
+        .glyph_hitboxes
+        .iter()
+        .fold(std::collections::BTreeMap::new(), |mut m, h| {
+            *m.entry(h.line_index).or_insert(0) += 1;
+            m
+        });
+    if line_counts.len() == 2 {
+        assert!(*line_counts.get(&1).unwrap_or(&0) >= 3, "heading orphan line: {line_counts:?}");
+    }
+    // Hitbox byte ranges must still map cleanly back to `translated_text` (no synthetic \n!).
+    let full = slice_selected_text(
+        &ps[0],
+        &TextSelection {
+            start_para_id: ps[0].id,
+            start_char_idx: 0,
+            end_para_id: ps[0].id,
+            end_char_idx: ps[0].glyph_hitboxes.len() - 1,
+        },
+    );
+    assert_eq!(full, Some("专为宁静的夜晚而设计"));
+}
+
+#[test]
+fn latin_body_wrap_avoids_mid_word_break() {
+    let img = white();
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![
+            OcrLine { bbox: RectF { x: 10., y: 10., w: 100., h: 20. }, text: "Platform".into(), confidence: 1. },
+            OcrLine { bbox: RectF { x: 10., y: 34., w: 100., h: 20. }, text: "Name".into(), confidence: 1. },
+        ],
+        &img,
+    );
+    ps[0].translated_text = "Platform Package".into();
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    // Collect text per visual line; "Platform" must stay on 1 line, not split "Platfor / m".
+    let mut lines: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+    for h in &ps[0].glyph_hitboxes {
+        let s = &ps[0].translated_text[h.byte_range.clone()];
+        lines.entry(h.line_index).or_default().push_str(s);
+    }
+    assert!(lines.values().any(|l| l.trim() == "Platform"), "word split across lines: {lines:?}");
+}
+
+#[test]
+fn rtl_source_to_ltr_target_flips_alignment() {
+    let img = RgbaImage::from_pixel(400, 120, Rgba([255; 4]));
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![
+            OcrLine { bbox: RectF { x: 120., y: 10., w: 260., h: 20. }, text: "الذكاء الاصطناعي في العمل".into(), confidence: 1. },
+            OcrLine { bbox: RectF { x: 180., y: 36., w: 200., h: 20. }, text: "تقنية حديثة".into(), confidence: 1. },
+        ],
+        &img,
+    );
+    assert_eq!(ps[0].style.align, TextAlign::Right);
+    ps[0].translated_text = "人工智能在实际应用中的表现非常出色".into();
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    // Because target is LTR Chinese and source was RTL Arabic, glyphs should align LEFT (close to x=120).
+    let min_x = ps[0].glyph_hitboxes.iter().map(|h| h.rect.x).fold(f32::INFINITY, f32::min);
+    assert!((min_x - ps[0].render_bbox.x).abs() < 4.0, "expected left alignment after RTL->LTR flip, got min_x={min_x}, box_x={}", ps[0].render_bbox.x);
+}
+
+#[test]
+fn doclayout_coherence_rejects_multi_bullet_and_size_jump() {
+    let bullets = vec![
+        line(10., 10., 200., "• First bullet"),
+        line(10., 36., 200., "• Second bullet"),
+    ];
+    assert!(!is_region_structurally_coherent(&bullets));
+
+    let mixed_size = vec![
+        OcrLine { bbox: RectF { x: 10., y: 10., w: 200., h: 36. }, text: "Big Heading".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 10., y: 54., w: 200., h: 16. }, text: "small body text line".into(), confidence: 1. },
+    ];
+    assert!(!is_region_structurally_coherent(&mixed_size));
+
+    let clean = vec![
+        line(10., 10., 200., "normal sentence line one"),
+        line(10., 34., 200., "continued cleanly here"),
+    ];
+    assert!(is_region_structurally_coherent(&clean));
 }

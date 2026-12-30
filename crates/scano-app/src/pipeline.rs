@@ -26,12 +26,19 @@ pub struct Document {
     pub session: TranslationOverlaySession,
     integrated: Vec<Option<String>>,
     pub actual_source: String,
+    pub target_lang: String,
     pub ocr_offline: bool,
 }
 impl Document {
     pub fn new(session: TranslationOverlaySession,
         integrated: Vec<Option<String>>) -> Self {
-        Self { session, integrated, actual_source: String::new(), ocr_offline: false }
+        Self {
+            session,
+            integrated,
+            actual_source: String::new(),
+            target_lang: TARGET.to_string(),
+            ocr_offline: false,
+        }
     }
 }
 #[derive(Clone,Debug)]
@@ -81,28 +88,30 @@ fn is_trusted_doclayout_region(region: &scano_ocr::OcrRegionResult) -> bool {
             | "aside_text"
             | "reference"
     );
-    is_leaf && score >= 0.55 && !scano_core::layout::has_internal_column_gutter(&region.lines)
+    is_leaf
+        && score >= 0.55
+        && scano_core::layout::is_region_structurally_coherent(&region.lines)
 }
 
-fn translation_cache() -> &'static Mutex<std::collections::HashMap<(String, String), String>> {
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<(String, String), String>>> = OnceLock::new();
+fn translation_cache() -> &'static Mutex<std::collections::HashMap<(String, String, String), String>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<(String, String, String), String>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn cache_get(provider: &str, text: &str) -> Option<String> {
+fn cache_get(provider: &str, target: &str, text: &str) -> Option<String> {
     translation_cache()
         .lock()
         .ok()?
-        .get(&(provider.to_string(), text.to_string()))
+        .get(&(provider.to_string(), target.to_string(), text.to_string()))
         .cloned()
 }
 
-fn cache_put(provider: &str, text: &str, translated: &str) {
+fn cache_put(provider: &str, target: &str, text: &str, translated: &str) {
     if let Ok(mut map) = translation_cache().lock() {
         if map.len() >= 512 {
             map.clear();
         }
-        map.insert((provider.to_string(), text.to_string()), translated.to_string());
+        map.insert((provider.to_string(), target.to_string(), text.to_string()), translated.to_string());
     }
 }
 
@@ -238,7 +247,7 @@ fn build_document_from_ocr(
     };
     let mut paragraphs = paragraphs;
     // Secondary heading heuristic (works for both local & cloud OCR): when a page
-    // has multiple paragraphs, a standalone short 1-line block whose font size is
+    // has multiple paragraphs, a standalone short 1..=2 line block whose font size is
     // clearly larger (>= 1.18x) than the page's median body font size is a heading.
     if paragraphs.len() >= 2 {
         let mut body_sizes: Vec<f32> = paragraphs
@@ -253,7 +262,7 @@ fn build_document_from_ocr(
         let median_body = body_sizes[body_sizes.len() / 2];
         if median_body > 0.0 {
             for p in &mut paragraphs {
-                if p.style.is_heading || p.style.bold_prefix || p.source_lines.len() != 1 {
+                if p.style.is_heading || p.style.bold_prefix || p.style.is_vertical || p.source_lines.len() > 2 {
                     continue;
                 }
                 let trimmed = p.source_text.trim();
@@ -261,8 +270,8 @@ fn build_document_from_ocr(
                 let ends_punct = trimmed
                     .chars()
                     .last()
-                    .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
-                if (2..=60).contains(&chars)
+                    .is_some_and(|c| matches!(c, '.' | '。' | '?' | '？'));
+                if (2..=72).contains(&chars)
                     && !ends_punct
                     && p.style.orig_font_size >= median_body * 1.18
                 {
@@ -271,7 +280,9 @@ fn build_document_from_ocr(
             }
         }
     }
-    let base = Arc::new(analyze_and_inpaint(&original, &mut paragraphs));
+    // Keep original pixels untouched until translations actually arrive (avoids erasing
+    // failed/empty paragraphs or leaving blank holes on partial streaming frames).
+    let base = original.clone();
     let mut doc = Document::new(
         TranslationOverlaySession {
             image_width: w,
@@ -359,7 +370,7 @@ pub fn process_stream(
                         _ => return,
                     };
                     if let Ok((Output::Image(rendered), _, _, _)) =
-                        translate_timed(doc, cfg, index, allow_race).await
+                        translate_timed(doc, cfg, index, TARGET, allow_race).await
                     {
                         if !final_sent.load(std::sync::atomic::Ordering::Acquire) {
                             eprintln!(
@@ -392,6 +403,7 @@ pub fn process_stream(
                     ocr_only,
                     cfg,
                     index,
+                    TARGET,
                     allow_race,
                     true,
                 )
@@ -429,7 +441,7 @@ pub fn process_stream(
             let _ = tx.send(StreamEvent::Done(Err("未找到有效文字区域".into())));
             return;
         }
-        let res = translate_timed(doc, cfg, index, allow_race).await;
+        let res = translate_timed(doc, cfg, index, TARGET, allow_race).await;
         final_sent.store(true, std::sync::atomic::Ordering::Release);
         match res {
             Ok((output, tr_id, translate_ms, raster_ms)) => {
@@ -451,11 +463,17 @@ pub fn process_stream(
 pub async fn process_with_race(screen: Arc<RgbaImage>, region: [u32; 4],
     ocr_only: bool, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
     -> Result<Output, Error> {
-    process_with_race_inner(screen, region, ocr_only, cfg, index, allow_race, false).await
+    process_with_race_to(screen, region, ocr_only, cfg, index, TARGET, allow_race).await
+}
+
+pub async fn process_with_race_to(screen: Arc<RgbaImage>, region: [u32; 4],
+    ocr_only: bool, cfg: Arc<AppConfig>, index: usize, target: &str, allow_race: bool)
+    -> Result<Output, Error> {
+    process_with_race_inner(screen, region, ocr_only, cfg, index, target, allow_race, false).await
 }
 
 async fn process_with_race_inner(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
-    ocr_only: bool, cfg: Arc<AppConfig>, index: usize, allow_race: bool, skip_local: bool)
+    ocr_only: bool, cfg: Arc<AppConfig>, index: usize, target: &str, allow_race: bool, skip_local: bool)
     -> Result<Output, Error> {
     let t0 = Instant::now();
     let original = tokio::task::spawn_blocking(move || {
@@ -547,7 +565,7 @@ async fn process_with_race_inner(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     if doc.session.paragraphs.is_empty() {
         return Err("未找到有效文字区域".into())
     }
-    let (output, tr_id, translate_ms, raster_ms) = translate_timed(doc, cfg, index, allow_race).await?;
+    let (output, tr_id, translate_ms, raster_ms) = translate_timed(doc, cfg, index, target, allow_race).await?;
     let render_ms = inpaint_ms + raster_ms;
     eprintln!(
         "[scano] ocr({ocr_id})={ocr_ms}ms translate({tr_id})={translate_ms}ms render={render_ms}ms total={}ms",
@@ -769,7 +787,10 @@ pub(crate) fn engine(p: &TranslateProfile) -> Result<Arc<dyn Translator>, Error>
 }
 
 fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0x31F0..=0x31FF
+    )
 }
 
 fn normalize_bracket_pair(chars: &mut [char], half_open: char, half_close: char, full_open: char, full_close: char) {
@@ -829,9 +850,9 @@ pub(crate) fn normalize_cjk_punctuation(input: &str) -> String {
     chars.into_iter().collect()
 }
 
-pub async fn translate(doc: Document, cfg: Arc<AppConfig>, index: usize)
+pub async fn translate_to(doc: Document, cfg: Arc<AppConfig>, index: usize, target: &str)
     -> Result<Output, Error> {
-    let (output, _, _, _) = translate_timed(doc, cfg, index, false).await?;
+    let (output, _, _, _) = translate_timed(doc, cfg, index, target, false).await?;
     Ok(output)
 }
 
@@ -866,18 +887,32 @@ fn select_race_profiles(cfg: &AppConfig, selected: &TranslateProfile) -> Vec<Tra
     out
 }
 
-async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
+async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, target: &str, allow_race: bool)
     -> Result<(Output, String, u128, u128), Error> {
-    let selected =
+    let target = if target.trim().is_empty() { TARGET } else { target.trim() };
+    doc.target_lang = target.to_string();
+    let initial_selected =
         cfg.translate_profiles.get(index).ok_or("没有翻译源")?;
+    // YoudaoFree only supplies integrated Chinese OCR translations; when the user
+    // selects another target language, transparently route to the first enabled text engine.
+    let selected = if initial_selected.provider == TranslateProviderKind::YoudaoFree && target != TARGET {
+        cfg.translate_profiles
+            .iter()
+            .find(|p| p.provider != TranslateProviderKind::YoudaoFree)
+            .ok_or("有道截图一体化仅支持译成中文，请先启用其他翻译源")?
+    } else {
+        initial_selected
+    };
     doc.actual_source = selected.id.clone();
     let s = &mut doc.session;
     let mut pending = Vec::new();
     for (i, p) in s.paragraphs.iter_mut().enumerate() {
-        if selected.provider == TranslateProviderKind::YoudaoFree &&
-                let Some(text) = &doc.integrated[i] {
+        if selected.provider == TranslateProviderKind::YoudaoFree
+            && target == TARGET
+            && let Some(text) = &doc.integrated[i]
+        {
             p.translated_text = text.clone()
-        } else if let Some(cached) = cache_get(&selected.id, &p.source_text) {
+        } else if let Some(cached) = cache_get(&selected.id, target, &p.source_text) {
             p.translated_text = cached;
         } else {
             pending.push(i)
@@ -888,7 +923,7 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
         let req = TranslateRequest {
             texts: pending.iter().map(|&i| s.paragraphs[i].source_text.clone()).collect(),
             from: "auto".into(),
-            to: TARGET.into(),
+            to: target.into(),
         };
         let race_profiles = if allow_race {
             select_race_profiles(&cfg, selected)
@@ -949,13 +984,15 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
         };
         doc.actual_source = result.provider_id;
         for (i, t) in pending.into_iter().zip(result.translations) {
-            cache_put(&selected.id, &s.paragraphs[i].source_text, &t);
-            cache_put(&doc.actual_source, &s.paragraphs[i].source_text, &t);
+            cache_put(&selected.id, target, &s.paragraphs[i].source_text, &t);
+            cache_put(&doc.actual_source, target, &s.paragraphs[i].source_text, &t);
             s.paragraphs[i].translated_text = t
         }
     }
     for p in &mut s.paragraphs {
-        p.translated_text = normalize_cjk_punctuation(&p.translated_text);
+        if target.starts_with("zh") {
+            p.translated_text = normalize_cjk_punctuation(&p.translated_text);
+        }
         if has_preserved_hanging_bullet(p) {
             let stripped = p
                 .translated_text
@@ -974,9 +1011,17 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
         let s = &mut doc.session;
         s.selection = None;
         s.view_mode = OverlayViewMode::Translated;
+        // Re-inpaint only translated paragraphs so empty/failed blocks keep original pixels
+        // and `preserved_gutter` sees the exact final translated text.
+        let base = analyze_and_inpaint_translated(&s.original_image, &mut s.paragraphs);
         let (img, generation) = with_fonts(|fonts, cache| {
-            layout_and_rasterize(&s.inpainted_image, &mut s.paragraphs, fonts, cache)
+            layout_and_rasterize(&base, &mut s.paragraphs, fonts, cache)
         });
+        let truncated = s.paragraphs.iter().filter(|p| p.style.is_truncated).count();
+        if truncated > 0 {
+            eprintln!("[scano] layout warning: {truncated} paragraph(s) truncated");
+        }
+        s.inpainted_image = Arc::new(base);
         s.rendered_image = Arc::new(img);
         (Output::Image(Box::new(doc)), generation)
     }).await?;
