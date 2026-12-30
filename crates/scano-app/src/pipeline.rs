@@ -835,6 +835,37 @@ pub async fn translate(doc: Document, cfg: Arc<AppConfig>, index: usize)
     Ok(output)
 }
 
+fn is_race_free_provider(kind: TranslateProviderKind) -> bool {
+    matches!(
+        kind,
+        TranslateProviderKind::VolcengineFree
+            | TranslateProviderKind::BingFree
+            | TranslateProviderKind::GoogleFree
+    )
+}
+
+/// Select enabled free providers eligible for concurrent racing.
+/// Strictly respects `cfg.translate_profiles` — never synthesizes disabled or unconfigured providers.
+fn select_race_profiles(cfg: &AppConfig, selected: &TranslateProfile) -> Vec<TranslateProfile> {
+    let eligible = is_race_free_provider(selected.provider)
+        || selected.provider == TranslateProviderKind::YoudaoFree;
+    if !eligible {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if is_race_free_provider(selected.provider)
+        && cfg.translate_profiles.iter().any(|p| p.id == selected.id)
+    {
+        out.push(selected.clone());
+    }
+    for p in &cfg.translate_profiles {
+        if is_race_free_provider(p.provider) && !out.iter().any(|e| e.id == p.id) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
     -> Result<(Output, String, u128, u128), Error> {
     let selected =
@@ -859,38 +890,17 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
             from: "auto".into(),
             to: TARGET.into(),
         };
-        let is_free_race = allow_race
-            && matches!(
-                selected.provider,
-                TranslateProviderKind::VolcengineFree
-                    | TranslateProviderKind::BingFree
-                    | TranslateProviderKind::GoogleFree
-                    | TranslateProviderKind::YoudaoFree
-            );
-        let result = if is_free_race {
+        let race_profiles = if allow_race {
+            select_race_profiles(&cfg, selected)
+        } else {
+            Vec::new()
+        };
+        let result = if race_profiles.len() > 1 {
             let mut race_router = TranslateRouter::default();
-            let volc_profile = cfg
-                .translate_profiles
-                .iter()
-                .find(|p| p.provider == TranslateProviderKind::VolcengineFree)
-                .cloned()
-                .unwrap_or_else(|| TranslateProfile::new("volcengine", TranslateProviderKind::VolcengineFree));
-            let bing_profile = cfg
-                .translate_profiles
-                .iter()
-                .find(|p| p.provider == TranslateProviderKind::BingFree)
-                .cloned()
-                .unwrap_or_else(|| TranslateProfile::new("bing", TranslateProviderKind::BingFree));
-            let google_profile = cfg
-                .translate_profiles
-                .iter()
-                .find(|p| p.provider == TranslateProviderKind::GoogleFree)
-                .cloned()
-                .unwrap_or_else(|| TranslateProfile::new("google", TranslateProviderKind::GoogleFree));
-            for p in [volc_profile, bing_profile, google_profile] {
+            for p in &race_profiles {
                 let profile = p.clone();
                 match tokio::task::spawn_blocking(move || engine(&profile)).await? {
-                    Ok(c) => race_router.register(p, c),
+                    Ok(c) => race_router.register(p.clone(), c),
                     Err(e) => eprintln!("{e}"),
                 }
             }
@@ -899,13 +909,8 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, a
                 Err(race_err) => {
                     let mut fallback = TranslateRouter::default();
                     for p in cfg.translate_profiles.iter().filter(|p| {
-                        !matches!(
-                            p.provider,
-                            TranslateProviderKind::VolcengineFree
-                                | TranslateProviderKind::BingFree
-                                | TranslateProviderKind::GoogleFree
-                                | TranslateProviderKind::YoudaoFree
-                        )
+                        p.provider != TranslateProviderKind::YoudaoFree
+                            && !race_profiles.iter().any(|r| r.id == p.id)
                     }) {
                         let profile = p.clone();
                         match tokio::task::spawn_blocking(move || engine(&profile)).await? {
@@ -1003,4 +1008,35 @@ fn local_ocr_engine_reused_singleton() {
     assert!(Arc::ptr_eq(&a, &b));
     let profile = OcrProfile::new("local-oar", OcrProviderKind::LocalOar);
     assert!(ocr_engine(&profile).is_ok());
+}
+
+#[test]
+fn race_respects_enabled_profiles_only() {
+    let mut cfg = AppConfig::default();
+    // Default config enables volcengine + bing, NOT google.
+    let volc = cfg
+        .translate_profiles
+        .iter()
+        .find(|p| p.provider == TranslateProviderKind::VolcengineFree)
+        .unwrap()
+        .clone();
+    let ids: Vec<String> = select_race_profiles(&cfg, &volc)
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(ids, vec!["volcengine", "bing"]);
+
+    // Disabling bing leaves only volcengine (no extra providers synthesized).
+    cfg.translate_profiles
+        .retain(|p| p.provider != TranslateProviderKind::BingFree);
+    let ids: Vec<String> = select_race_profiles(&cfg, &volc)
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(ids, vec!["volcengine"]);
+
+    // Custom LLM selected never races free providers.
+    let llm = TranslateProfile::new("my-llm", TranslateProviderKind::OpenAiCompat);
+    cfg.translate_profiles.push(llm.clone());
+    assert!(select_race_profiles(&cfg, &llm).is_empty());
 }
