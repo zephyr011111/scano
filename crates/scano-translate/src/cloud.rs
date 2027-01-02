@@ -39,24 +39,83 @@ fn aliyun_body(id: &str, key: &str, q: &str, from: &str, to: &str) -> String {
     format!("{query}&Signature={}", url_encode(&aliyun_sign(key, &query)))
 }
 fn lang(code: &str, kind: Kind) -> String {
-    let code =
-        match google_lang(code) {
-            "zh-CN" | "zh" => "zh",
-            "zh-TW" => "zh-TW",
-            s => s,
-        };
-    match (kind, code) {
-        (Kind::DeepL, "zh-TW") => "ZH-HANT".into(),
-        (Kind::DeepL, _) => code.to_ascii_uppercase(),
+    let trimmed = code.trim();
+    let lower = trimmed.to_ascii_lowercase().replace('_', "-");
+    let norm = match lower.as_str() {
+        "zh-chs" | "zh-hans" | "zh-cn" | "zh" => "zh",
+        "zh-cht" | "zh-hant" | "zh-tw" => "zh-TW",
+        // Map zh-HK to Traditional Chinese per provider; keep Cantonese explicit as "yue".
+        "zh-hk" => "zh-HK",
+        "yue" => "yue",
+        _ => trimmed,
+    };
+    match (kind, norm) {
+        (Kind::DeepL, "zh") => "ZH-HANS".into(),
+        (Kind::DeepL, "zh-TW") | (Kind::DeepL, "zh-HK") => "ZH-HANT".into(),
+        (Kind::DeepL, c) if c.eq_ignore_ascii_case("en") => "EN-US".into(),
+        (Kind::DeepL, c) if c.eq_ignore_ascii_case("pt") => "PT-PT".into(),
+        (Kind::DeepL, c) => c.to_ascii_uppercase(),
         (Kind::YoudaoCloud, "zh") => "zh-CHS".into(),
-        (Kind::YoudaoCloud, "zh-TW") => "zh-CHT".into(),
-        (Kind::Baidu, "zh-TW") => "cht".into(),
+        (Kind::YoudaoCloud, "zh-TW") | (Kind::YoudaoCloud, "zh-HK") => "zh-CHT".into(),
+        (Kind::Baidu, "zh-TW") | (Kind::Baidu, "zh-HK") => "cht".into(),
+        (Kind::Baidu, "yue") => "yue".into(),
         (Kind::Baidu, "ja") => "jp".into(),
         (Kind::Baidu, "ko") => "kor".into(),
         (Kind::Baidu, "fr") => "fra".into(),
         (Kind::Baidu, "es") => "spa".into(),
-        _ => code.into(),
+        (Kind::Baidu, "ar") => "ara".into(),
+        (Kind::Baidu, "vi") => "vie".into(),
+        (Kind::Baidu, "ro") => "rom".into(),
+        (Kind::Baidu, "sv") => "swe".into(),
+        (Kind::Baidu, "bg") => "bul".into(),
+        (Kind::Baidu, "da") => "dan".into(),
+        (Kind::Baidu, "et") => "est".into(),
+        (Kind::Baidu, "fi") => "fin".into(),
+        (Kind::Aliyun, "zh-TW") | (Kind::Aliyun, "zh-HK") => "zh-tw".into(),
+        (Kind::Tencent, "zh-HK") => "zh-TW".into(),
+        (_, c) => c.into(),
     }
+}
+
+async fn send_cloud_json(req: reqwest::RequestBuilder, provider: &str) -> Result<Value, TranslateError> {
+    let resp = req.send().await.map_err(reqwest::Error::without_url)?;
+    let status = resp.status();
+    let body = resp.text().await.map_err(reqwest::Error::without_url)?;
+    let parsed = serde_json::from_str::<Value>(&body).ok();
+    if !status.is_success() {
+        if let Some(v) = parsed.as_ref() {
+            let detail = v
+                .get("message")
+                .or_else(|| v.get("Message"))
+                .or_else(|| v.get("error_msg"))
+                .and_then(Value::as_str);
+            let code = v
+                .get("Code")
+                .or_else(|| v.get("error_code"))
+                .and_then(|c| c.as_str().map(String::from).or_else(|| c.as_i64().map(|n| n.to_string())));
+            if detail.is_some() || code.is_some() {
+                return Err(TranslateError::Message(format!(
+                    "{provider} HTTP {status}{}: {}",
+                    code.map(|c| format!(" ({c})")).unwrap_or_default(),
+                    detail.unwrap_or("")
+                )));
+            }
+        }
+        let preview: String = body.trim().chars().take(200).collect();
+        return Err(TranslateError::Message(format!("{provider} HTTP {status}: {preview}")));
+    }
+    parsed.ok_or_else(|| {
+        let preview: String = body.trim().chars().take(200).collect();
+        TranslateError::Message(format!("{provider} 无效 JSON: {preview}"))
+    })
+}
+
+fn value_code_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
 }
 
 fn parse(kind: Kind, v: &Value, out: &mut TranslateResponse)
@@ -69,18 +128,32 @@ fn parse(kind: Kind, v: &Value, out: &mut TranslateResponse)
     let detected =
         match kind {
             Kind::DeepL => {
+                if let Some(msg) = v.get("message").and_then(Value::as_str) {
+                    return Err(TranslateError::Message(format!("DeepL 错误: {msg}")));
+                }
                 let rows =
                     v["translations"].as_array().filter(|a|
                                     !a.is_empty()).ok_or_else(err)?;
                 for row in rows { out.translations.push(text(&row["text"])?) }
                 rows[0]["detected_source_language"].as_str()
             }
-            Kind::YoudaoCloud if v["errorCode"] == "0" || v["errorCode"] == 0
-                => {
+            Kind::YoudaoCloud => {
+                if let Some(code) = value_code_str(&v["errorCode"])
+                    && code != "0"
+                {
+                    return Err(TranslateError::Message(format!("有道智云错误({code})")));
+                }
+                if v["errorCode"] != "0" && v["errorCode"] != 0 {
+                    return Err(err());
+                }
                 out.translations.push(text(&v["translation"][0])?);
                 v["l"].as_str().and_then(|s| s.split_once('2')).map(|p| p.0)
             }
             Kind::Baidu => {
+                if let Some(code) = value_code_str(&v["error_code"]) {
+                    let msg = v["error_msg"].as_str().unwrap_or("unknown error");
+                    return Err(TranslateError::Message(format!("百度翻译错误({code}): {msg}")));
+                }
                 let rows =
                     v["result"]["trans_result"].as_array().filter(|a|
                                     !a.is_empty()).ok_or_else(err)?;
@@ -91,10 +164,24 @@ fn parse(kind: Kind, v: &Value, out: &mut TranslateResponse)
                 v["result"]["from"].as_str()
             }
             Kind::Tencent => {
+                if let Some(e) = v.pointer("/Response/Error").and_then(Value::as_object) {
+                    let code = e.get("Code").and_then(value_code_str).unwrap_or_else(|| "unknown".into());
+                    let msg = e.get("Message").and_then(Value::as_str).unwrap_or("unknown error");
+                    return Err(TranslateError::Message(format!("腾讯云翻译错误({code}): {msg}")));
+                }
                 out.translations.push(text(&v["Response"]["TargetText"])?);
                 v["Response"]["Source"].as_str()
             }
-            Kind::Aliyun if v["Code"] == "200" || v["Code"] == 200 => {
+            Kind::Aliyun => {
+                if let Some(code) = value_code_str(&v["Code"])
+                    && code != "200"
+                {
+                    let msg = v["Message"].as_str().unwrap_or("unknown error");
+                    return Err(TranslateError::Message(format!("阿里云翻译错误({code}): {msg}")));
+                }
+                if v["Code"] != "200" && v["Code"] != 200 {
+                    return Err(err());
+                }
                 out.translations.push(text(&v["Data"]["Translated"])?);
                 v["Data"]["DetectedLanguage"].as_str()
             }
@@ -119,22 +206,43 @@ impl DeepLTranslator {
 impl Translator for DeepLTranslator {
     async fn translate(&self, r: &TranslateRequest) -> Response {
         let mut out = response("deepl", "DeepL");
-        for batch in r.texts.chunks(50) {
+        if r.texts.is_empty() {
+            return Ok(out);
+        }
+        let active: Vec<usize> = r
+            .texts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (!s.trim().is_empty()).then_some(i))
+            .collect();
+        if active.is_empty() {
+            out.translations = r.texts.clone();
+            return Ok(out);
+        }
+        let mut results = r.texts.clone();
+        for idx_batch in active.chunks(50) {
+            let texts: Vec<&str> = idx_batch.iter().map(|&i| r.texts[i].as_str()).collect();
             let mut body =
-                json!({"text":batch,"target_lang":lang(&r.to,Kind::DeepL)});
+                json!({"text": texts, "target_lang": lang(&r.to, Kind::DeepL)});
             if !r.from.is_empty() && r.from != "auto" {
                 body["source_lang"] =
-                    json!(lang(&r.from,Kind::DeepL).split('-').next())
+                    json!(lang(&r.from, Kind::DeepL).split('-').next())
             }
             let req =
                 self.http.post(endpoint(&self.key)).header("Authorization",
-                        format!("DeepL-Auth-Key {}",self.key)).json(&body);
+                        format!("DeepL-Auth-Key {}", self.key)).json(&body);
             let before = out.translations.len();
-            parse(Kind::DeepL, &auth::send(req).await?, &mut out)?;
-            if out.translations.len() != before + batch.len() {
+            let v = send_cloud_json(req, "DeepL").await?;
+            parse(Kind::DeepL, &v, &mut out)?;
+            if out.translations.len() != before + idx_batch.len() {
                 return Err(TranslateError::Invalid("DeepL"))
             }
+            let batch_out: Vec<String> = out.translations.drain(before..).collect();
+            for (&idx, text) in idx_batch.iter().zip(batch_out) {
+                results[idx] = text;
+            }
         }
+        out.translations = results;
         Ok(out)
     }
 }
@@ -148,32 +256,32 @@ struct Cloud {
 impl Cloud {
     async fn request(&self, kind: Kind, q: &str, from: &str, to: &str)
         -> Result<Value, TranslateError> {
-        let req =
+        let (req, provider) =
             match kind {
                 Kind::YoudaoCloud => {
                     let mut form = auth::youdao(&self.id, &self.key, q);
                     form.extend([("q", q.into()), ("from", from.into()),
                                 ("to", to.into())]);
-                    self.http.post("https://openapi.youdao.com/api").form(&form)
+                    (self.http.post("https://openapi.youdao.com/api").form(&form), "有道智云")
                 }
                 Kind::Baidu => {
                     let token =
                         self.cache.token(&self.http, &self.id,
                                             &self.key).await?.ok_or(TranslateError::Invalid("Baidu OAuth"))?;
-                    self.http.post("https://aip.baidubce.com/rpc/2.0/mt/texttrans/v1").query(&[("access_token",
-                                            token)]).json(&json!({"q":q,"from":from,"to":to}))
+                    (self.http.post("https://aip.baidubce.com/rpc/2.0/mt/texttrans/v1").query(&[("access_token",
+                                            token)]).json(&json!({"q":q,"from":from,"to":to})), "百度翻译")
                 }
                 Kind::Tencent =>
-                    auth::tencent(&self.http, &self.id, &self.key, "tmt",
+                    (auth::tencent(&self.http, &self.id, &self.key, "tmt",
                         "TextTranslate", "2018-03-21",
-                        json!({"SourceText":q,"Source":from,"Target":to,"ProjectId":0})),
+                        json!({"SourceText":q,"Source":from,"Target":to,"ProjectId":0})), "腾讯云翻译"),
                 Kind::Aliyun =>
-                    self.http.post("https://mt.cn-hangzhou.aliyuncs.com/").header("Content-Type",
+                    (self.http.post("https://mt.cn-hangzhou.aliyuncs.com/").header("Content-Type",
                             "application/x-www-form-urlencoded").body(aliyun_body(&self.id,
-                            &self.key, q, from, to)),
+                            &self.key, q, from, to)), "阿里云翻译"),
                 _ => return Err(TranslateError::Invalid("provider")),
             };
-        Ok(auth::send(req).await?)
+        send_cloud_json(req, provider).await
     }
     async fn translate(&self, kind: Kind, r: &TranslateRequest,
         mut out: TranslateResponse) -> Response {
@@ -316,6 +424,79 @@ mod tests {
             assert!(parse(kind,&json!({}),&mut out).is_err());
         }
     }
+    #[test]
+    fn cloud_lang_mappings() {
+        assert_eq!(lang("ar", Kind::Baidu), "ara");
+        assert_eq!(lang("vi", Kind::Baidu), "vie");
+        assert_eq!(lang("ja", Kind::Baidu), "jp");
+        assert_eq!(lang("ko", Kind::Baidu), "kor");
+        assert_eq!(lang("zh-CHT", Kind::Baidu), "cht");
+        assert_eq!(lang("zh-TW", Kind::Baidu), "cht");
+        assert_eq!(lang("zh-HK", Kind::Baidu), "cht");
+        assert_eq!(lang("yue", Kind::Baidu), "yue");
+        assert_eq!(lang("zh-CHT", Kind::Aliyun), "zh-tw");
+        assert_eq!(lang("zh-TW", Kind::Aliyun), "zh-tw");
+        assert_eq!(lang("zh-HK", Kind::Aliyun), "zh-tw");
+        assert_eq!(lang("zh-HK", Kind::YoudaoCloud), "zh-CHT");
+        assert_eq!(lang("zh-CHS", Kind::YoudaoCloud), "zh-CHS");
+        assert_eq!(lang("en", Kind::DeepL), "EN-US");
+        assert_eq!(lang("en-GB", Kind::DeepL), "EN-GB");
+        assert_eq!(lang("pt", Kind::DeepL), "PT-PT");
+        assert_eq!(lang("pt-BR", Kind::DeepL), "PT-BR");
+        assert_eq!(lang("zh-CHS", Kind::DeepL), "ZH-HANS");
+        assert_eq!(lang("zh-CHT", Kind::DeepL), "ZH-HANT");
+        assert_eq!(lang("zh-HK", Kind::DeepL), "ZH-HANT");
+    }
+
+    #[test]
+    fn cloud_error_passthrough() {
+        let mut out = TranslateResponse::default();
+        let err = parse(
+            Kind::Baidu,
+            &json!({"error_code": "58001", "error_msg": "INVALID_TO_PARAM"}),
+            &mut out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("58001") && err.contains("INVALID_TO_PARAM"), "{err}");
+
+        let err = parse(
+            Kind::Tencent,
+            &json!({"Response": {"Error": {"Code": "UnsupportedOperation.UnsupportedLanguage", "Message": "bad lang"}}}),
+            &mut out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("UnsupportedLanguage") && err.contains("bad lang"), "{err}");
+
+        let err = parse(
+            Kind::YoudaoCloud,
+            &json!({"errorCode": "108"}),
+            &mut out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("108"), "{err}");
+
+        let err = parse(
+            Kind::Aliyun,
+            &json!({"Code": "10003", "Message": "Invalid target"}),
+            &mut out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("10003") && err.contains("Invalid target"), "{err}");
+
+        let err = parse(
+            Kind::DeepL,
+            &json!({"message": "Value for 'target_lang' not supported."}),
+            &mut out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("target_lang"), "{err}");
+    }
+
     #[test]
     fn profiles() {
         for kind in

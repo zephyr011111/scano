@@ -71,22 +71,60 @@ pub(crate) fn target_short_label(code: &str) -> &'static str {
 
 impl TargetLang {
     fn from_code(code: Option<&str>) -> Self {
-        match code.map(str::trim).unwrap_or("") {
-            "zh-CHS" | "zh-Hans" | "zh-CN" | "zh" => Self::ZhHans,
-            "zh-CHT" | "zh-Hant" | "zh-TW" | "zh-HK" => Self::ZhHant,
-            "en" | "en-US" | "en-GB" => Self::En,
-            "ja" | "ja-JP" => Self::Ja,
-            "ko" | "ko-KR" => Self::Ko,
-            "fr" | "fr-FR" => Self::Fr,
-            "de" | "de-DE" => Self::De,
-            "es" | "es-ES" => Self::Es,
-            "ru" | "ru-RU" => Self::Ru,
-            "pt" | "pt-BR" | "pt-PT" => Self::Pt,
-            "it" | "it-IT" => Self::It,
-            other => LANG_SPECS
-                .iter()
-                .find_map(|&(lang, c, _)| (c == Some(other)).then_some(lang))
-                .unwrap_or(Self::Auto),
+        let normalized = code
+            .map(|s| s.trim().to_ascii_lowercase().replace('_', "-"))
+            .unwrap_or_default();
+        if normalized.is_empty() || normalized == "auto" {
+            return Self::Auto;
+        }
+        match normalized.as_str() {
+            "zh-chs" | "zh-hans" | "zh-cn" | "zh-sg" | "zh" | "chs" | "zhs" | "chi" | "cmn" => {
+                Self::ZhHans
+            }
+            "zh-cht" | "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo" | "cht" | "zht" | "yue" => {
+                Self::ZhHant
+            }
+            "en" | "eng" => Self::En,
+            "ja" | "jp" | "jpn" => Self::Ja,
+            "ko" | "kor" => Self::Ko,
+            "fr" | "fra" | "fre" => Self::Fr,
+            "de" | "deu" | "ger" => Self::De,
+            "es" | "spa" => Self::Es,
+            "ru" | "rus" => Self::Ru,
+            "pt" | "por" => Self::Pt,
+            "it" | "ita" => Self::It,
+            "ar" | "ara" => Self::Ar,
+            "th" | "tha" => Self::Th,
+            "vi" | "vie" => Self::Vi,
+            "id" | "ind" => Self::Id,
+            "nl" | "nld" | "dut" => Self::Nl,
+            "tr" | "tur" => Self::Tr,
+            "hi" | "hin" => Self::Hi,
+            other => match other.split('-').next().unwrap_or("") {
+                "en" => Self::En,
+                "ja" | "jp" => Self::Ja,
+                "ko" => Self::Ko,
+                "fr" => Self::Fr,
+                "de" => Self::De,
+                "es" => Self::Es,
+                "ru" => Self::Ru,
+                "pt" => Self::Pt,
+                "it" => Self::It,
+                "ar" => Self::Ar,
+                "th" => Self::Th,
+                "vi" => Self::Vi,
+                "id" => Self::Id,
+                "nl" => Self::Nl,
+                "tr" => Self::Tr,
+                "hi" => Self::Hi,
+                _ => LANG_SPECS
+                    .iter()
+                    .find_map(|&(lang, c, _)| {
+                        c.is_some_and(|spec| spec.eq_ignore_ascii_case(other))
+                            .then_some(lang)
+                    })
+                    .unwrap_or(Self::Auto),
+            },
         }
     }
 
@@ -334,11 +372,7 @@ fn next_dict_source(src: DictSource) -> DictSource {
 }
 
 fn source_lang(input: &str) -> &'static str {
-    if input.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)) { "ja" }
-    else if input.chars().any(|c| ('\u{ac00}'..='\u{d7af}').contains(&c)) { "ko" }
-    else if input.chars().any(|c| ('\u{0400}'..='\u{04ff}').contains(&c)) { "ru" }
-    else if smart_target_lang(input,None) == "en" { "zh-CHS" }
-    else { "en" }
+    scano_core::lang::detect_source_lang(input)
 }
 
 async fn speak(value: String, lang: String, url: Option<String>) {
@@ -366,6 +400,23 @@ async fn speak(value: String, lang: String, url: Option<String>) {
     if let Err(e) = tts::speak_text(&value, &lang).await {
         eprintln!("{e}")
     }
+}
+
+fn normalize_translation_input(raw_input: &str) -> String {
+    let normalized = raw_input.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_matches('\n');
+    if trimmed.trim().is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split('\n')
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn normalized_lang_code(code: Option<&str>) -> Option<String> {
+    TargetLang::from_code(code).code().map(str::to_owned)
 }
 
 impl PopupState {
@@ -442,12 +493,7 @@ impl PopupState {
         let t_seq = self.translation_seq;
         let d_seq = self.dictionary_seq;
         let raw_input = self.editor.text();
-        let input = raw_input
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let input = normalize_translation_input(&raw_input);
         if input.is_empty() { return Task::none() }
         let request = TranslateRequest {
             from: self.source.clone().unwrap_or_else(|| "auto".into()),
@@ -578,14 +624,9 @@ impl PopupState {
             Swap => {
                 if let Some(r) = self.primary() {
                     let value = r.translations.join("\n");
-                    let prev_target = self.target.clone();
-                    let detected = r
-                        .detected_source_lang
-                        .clone()
-                        .filter(|s| !s.is_empty() && s != "auto");
-                    let next_target = self
-                        .source
-                        .clone()
+                    let prev_target = normalized_lang_code(self.target.as_deref());
+                    let detected = normalized_lang_code(r.detected_source_lang.as_deref());
+                    let next_target = normalized_lang_code(self.source.as_deref())
                         .or(detected)
                         .unwrap_or_else(|| source_lang(&self.editor.text()).into());
                     self.source = prev_target;
@@ -1744,6 +1785,56 @@ mod tests {
         assert!(p.dict.is_none());
         let _ = p.update(Event::NextSource, &cfg, &mut None);
         assert!(matches!(p.dict, Some(Status::Loading)));
+    }
+
+    #[test]
+    fn target_lang_normalizes_vendor_and_region_codes() {
+        assert_eq!(TargetLang::from_code(Some("JA")), TargetLang::Ja);
+        assert_eq!(TargetLang::from_code(Some("jp")), TargetLang::Ja);
+        assert_eq!(TargetLang::from_code(Some("ja-JP")), TargetLang::Ja);
+        assert_eq!(TargetLang::from_code(Some("kor")), TargetLang::Ko);
+        assert_eq!(TargetLang::from_code(Some("ko_KR")), TargetLang::Ko);
+        assert_eq!(TargetLang::from_code(Some("fra")), TargetLang::Fr);
+        assert_eq!(TargetLang::from_code(Some("fr-CA")), TargetLang::Fr);
+        assert_eq!(TargetLang::from_code(Some("spa")), TargetLang::Es);
+        assert_eq!(TargetLang::from_code(Some("ara")), TargetLang::Ar);
+        assert_eq!(TargetLang::from_code(Some("ar-SA")), TargetLang::Ar);
+        assert_eq!(TargetLang::from_code(Some("vie")), TargetLang::Vi);
+        assert_eq!(TargetLang::from_code(Some("vi-VN")), TargetLang::Vi);
+        assert_eq!(TargetLang::from_code(Some("cht")), TargetLang::ZhHant);
+        assert_eq!(TargetLang::from_code(Some("zh-TW")), TargetLang::ZhHant);
+        assert_eq!(TargetLang::from_code(Some("zh-Hant")), TargetLang::ZhHant);
+        assert_eq!(TargetLang::from_code(Some("zh-HK")), TargetLang::ZhHant);
+        assert_eq!(TargetLang::from_code(Some("yue")), TargetLang::ZhHant);
+        assert_eq!(TargetLang::from_code(Some("zh_CN")), TargetLang::ZhHans);
+        assert_eq!(TargetLang::from_code(Some("de-AT")), TargetLang::De);
+        assert_eq!(TargetLang::from_code(Some("ru-RU")), TargetLang::Ru);
+        assert_eq!(TargetLang::from_code(Some("pt-BR")), TargetLang::Pt);
+        assert_eq!(TargetLang::from_code(Some("en-GB")), TargetLang::En);
+        assert_eq!(TargetLang::from_code(Some("auto")), TargetLang::Auto);
+    }
+
+    #[test]
+    fn swap_normalizes_vendor_detected_code() {
+        let mut p = PopupState::default();
+        let cfg = AppConfig::default();
+        let _ = p.update(Event::Prefill("こんにちは".into()), &cfg, &mut None);
+        p.cards[0].status = Status::Ready(Arc::new(TranslateResponse {
+            translations: vec!["你好".into()],
+            detected_source_lang: Some("JA".into()),
+            ..Default::default()
+        }));
+        let _ = p.update(Event::Swap, &cfg, &mut None);
+        assert_eq!(p.target.as_deref(), Some("ja"));
+    }
+
+    #[test]
+    fn normalize_translation_input_preserves_blank_lines() {
+        assert_eq!(
+            normalize_translation_input("Title  \r\n\r\nFirst para. \n\nSecond para.\n"),
+            "Title\n\nFirst para.\n\nSecond para."
+        );
+        assert_eq!(normalize_translation_input("   \n\n  "), "");
     }
 
     #[test]

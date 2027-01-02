@@ -98,7 +98,8 @@ pub(crate) fn url_encode(s: &str) -> String {
 }
 
 /// Runs per-paragraph translation concurrently for all non-empty items, preserving
-/// original indices and whitespace-only entries verbatim.
+/// original indices, whitespace-only entries verbatim, and selecting the first
+/// detected source language in input order (independent of completion order).
 pub(crate) async fn translate_concurrent<F, Fut>(
     texts: &[String],
     mut f: F,
@@ -119,12 +120,13 @@ where
         });
     }
     let mut results = texts.to_vec();
-    let mut detected = None;
+    let mut detected_by_idx: Vec<Option<String>> = vec![None; texts.len()];
     while let Some(res) = set.join_next().await {
         let (i, translated, lang) = res??;
         results[i] = translated;
-        detected = detected.or(lang);
+        detected_by_idx[i] = lang;
     }
+    let detected = detected_by_idx.into_iter().flatten().next();
     Ok((results, detected))
 }
 
@@ -161,13 +163,54 @@ fn google_result(v: &Value) -> Result<(String, Option<String>), TranslateError> 
     Ok((text, v[2].as_str().map(String::from)))
 }
 
+fn is_no_space_google_target(tl: &str) -> bool {
+    tl.starts_with("zh")
+        || tl.starts_with("ja")
+        || tl.starts_with("yue")
+        || tl.starts_with("th")
+        || tl.starts_with("lo")
+        || tl.starts_with("km")
+        || tl.starts_with("my")
+}
+
+fn push_google_piece(translated: &mut String, piece: &str, no_space_target: bool) {
+    if piece.is_empty() {
+        return;
+    }
+    if !translated.is_empty() {
+        let prev = translated.chars().last();
+        let next = piece.chars().next();
+        let need_space = match (prev, next) {
+            (Some(p), Some(n)) if p.is_whitespace() || n.is_whitespace() => false,
+            (Some(p), Some(n)) if no_space_target => {
+                // Keep spaces between adjacent ASCII alphanumeric tokens (e.g. "Visual Studio").
+                p.is_ascii_alphanumeric() && n.is_ascii_alphanumeric()
+            }
+            (Some(p), Some(n)) => {
+                let no_space_before = matches!(
+                    n,
+                    ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%' | '»' | '”' | '’'
+                        | '、' | '。' | '，' | '！' | '？' | '；' | '：' | '）' | '】' | '」' | '』'
+                );
+                let no_space_after = matches!(
+                    p,
+                    '(' | '[' | '{' | '«' | '“' | '’' | '\'' | '-' | '–'
+                        | '（' | '【' | '「' | '『'
+                );
+                !(no_space_before || no_space_after)
+            }
+            _ => false,
+        };
+        if need_space {
+            translated.push(' ');
+        }
+    }
+    translated.push_str(piece);
+}
+
 fn google_rpc_result(raw: &str, target_lang: &str) -> Result<(String, Option<String>), TranslateError> {
     let tl = target_lang.to_ascii_lowercase();
-    let sep = if tl.starts_with("zh") || tl.starts_with("ja") || tl.starts_with("yue") {
-        ""
-    } else {
-        " "
-    };
+    let no_space_target = is_no_space_google_target(&tl);
     for line in raw.lines() {
         let batch = line.trim();
         if !batch.starts_with("[[") {
@@ -198,16 +241,7 @@ fn google_rpc_result(raw: &str, target_lang: &str) -> Result<(String, Option<Str
                 let Some(piece) = seg.get(0).and_then(Value::as_str) else {
                     continue;
                 };
-                if piece.is_empty() {
-                    continue;
-                }
-                if !translated.is_empty()
-                    && !translated.chars().last().is_some_and(char::is_whitespace)
-                    && !piece.chars().next().is_some_and(char::is_whitespace)
-                {
-                    translated.push_str(sep);
-                }
-                translated.push_str(piece);
+                push_google_piece(&mut translated, piece, no_space_target);
             }
         } else if let Some(s) = result.get(0).and_then(Value::as_str) {
             translated.push_str(s);
@@ -276,16 +310,83 @@ pub struct OpenAiCompatTranslator {
     system_prompt: String,
 }
 
-fn content(v: &Value) -> Result<&str,TranslateError> {
-    v.pointer("/choices/0/message/content").and_then(Value::as_str)
-        .map(str::trim).filter(|s| !s.is_empty()).ok_or(TranslateError::Invalid("OpenAI"))
+pub(crate) fn llm_lang_name(code: &str) -> String {
+    let trimmed = code.trim();
+    match trimmed.to_ascii_lowercase().replace('_', "-").as_str() {
+        "" | "auto" | "detect" => "the automatically detected source language".into(),
+        "zh" | "zh-cn" | "zh-chs" | "zh-hans" => "Simplified Chinese".into(),
+        "zh-tw" | "zh-cht" | "zh-hant" => "Traditional Chinese (Taiwan)".into(),
+        "zh-hk" => "Traditional Chinese (Hong Kong)".into(),
+        "yue" => "Cantonese".into(),
+        "en" => "English".into(),
+        "en-us" => "American English".into(),
+        "en-gb" => "British English".into(),
+        "ja" | "ja-jp" => "Japanese".into(),
+        "ko" | "ko-kr" => "Korean".into(),
+        "fr" | "fr-fr" => "French".into(),
+        "de" | "de-de" => "German".into(),
+        "es" | "es-es" => "Spanish".into(),
+        "ru" | "ru-ru" => "Russian".into(),
+        "pt" => "Portuguese".into(),
+        "pt-pt" => "European Portuguese".into(),
+        "pt-br" => "Brazilian Portuguese".into(),
+        "it" | "it-it" => "Italian".into(),
+        "ar" | "ar-sa" => "Arabic".into(),
+        "th" | "th-th" => "Thai".into(),
+        "vi" | "vi-vn" => "Vietnamese".into(),
+        "id" | "id-id" => "Indonesian".into(),
+        "nl" | "nl-nl" => "Dutch".into(),
+        "tr" | "tr-tr" => "Turkish".into(),
+        "hi" | "hi-in" => "Hindi".into(),
+        "uk" | "uk-ua" => "Ukrainian".into(),
+        "pl" | "pl-pl" => "Polish".into(),
+        _ => trimmed.to_owned(),
+    }
+}
+
+pub(crate) fn render_llm_prompt(base: &str, from: &str, to: &str) -> String {
+    let from_name = llm_lang_name(from);
+    let to_name = llm_lang_name(to);
+    let has_from = base.contains("{from}");
+    let has_to = base.contains("{to}");
+    if has_from && has_to {
+        base.replace("{from}", &from_name).replace("{to}", &to_name)
+    } else if has_from {
+        format!(
+            "{}\nTranslate into {to_name}.",
+            base.replace("{from}", &from_name)
+        )
+    } else if has_to {
+        base.replace("{to}", &to_name)
+    } else {
+        format!("{base}\nTranslate from {from_name} to {to_name}.")
+    }
+}
+
+fn content(v: &Value) -> Result<&str, TranslateError> {
+    if v.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length") {
+        return Err(TranslateError::Message(
+            "OpenAI 响应被截断（finish_reason=length）".into(),
+        ));
+    }
+    v.pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(TranslateError::Invalid("OpenAI"))
 }
 
 fn array(text: &str, count: usize) -> Option<Vec<String>> {
-    let raw = text.strip_prefix("```json").or_else(||text.strip_prefix("```"))
-        .and_then(|s|s.trim().strip_suffix("```")).unwrap_or(text);
-    serde_json::from_str::<Vec<String>>(raw).ok()
-        .filter(|a|a.len()==count && a.iter().all(|s|!s.trim().is_empty()))
+    let text = text.trim();
+    let raw = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|s| s.trim().strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(text);
+    serde_json::from_str::<Vec<String>>(raw)
+        .ok()
+        .filter(|a| a.len() == count && a.iter().all(|s| !s.trim().is_empty()))
 }
 
 impl OpenAiCompatTranslator {
@@ -303,11 +404,7 @@ impl OpenAiCompatTranslator {
         } else {
             self.system_prompt.as_str()
         };
-        let rendered = if base.contains("{from}") || base.contains("{to}") {
-            base.replace("{from}", &r.from).replace("{to}", &r.to)
-        } else {
-            format!("{base}\nTranslate from {} to {}.", r.from, r.to)
-        };
+        let rendered = render_llm_prompt(base, &r.from, &r.to);
         let prompt = if format.is_empty() {
             rendered
         } else {

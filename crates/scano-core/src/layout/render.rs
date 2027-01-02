@@ -123,20 +123,19 @@ fn base_attrs(fonts: &FontSystem, p: &ParagraphBlock, size: f32, weight: Weight)
 /// Finds the byte end of a translated inline heading prefix:
 /// - Leading bracket tags (`【核心优势】`, `[提示]`, `「注意」`, with optional trailing `：`/`:`)
 /// - Colon prefixes (`即时止痒：`, `双倍价值包（2x20g）：`)
-fn translated_bold_prefix_end(text: &str) -> Option<usize> {
+pub(super) fn translated_bold_prefix_end(text: &str) -> Option<usize> {
     if let Some(end) = super::bracket_prefix_end(text)
         && text[end..].trim().chars().count() >= 3
     {
         return Some(end);
     }
-    let (idx, ch) = text.char_indices().find(|&(_, c)| c == '：' || c == ':')?;
+    let (idx, ch) = super::find_heading_colon(text)?;
     let prefix = text[..idx].trim();
     let end = idx + ch.len_utf8();
     let body = text[end..].trim();
     let p_len = prefix.chars().count();
     let b_len = body.chars().count();
-    let max_len = if prefix.chars().any(is_cjk_char) { 22 } else { 42 };
-    if !(1..=max_len).contains(&p_len) || b_len < 3 {
+    if p_len == 0 || b_len < 3 {
         return None;
     }
     if prefix.chars().any(|c| matches!(c, '。' | '！' | '？' | '.' | '!' | '?' | '\n')) {
@@ -178,6 +177,8 @@ fn split_breaks_cjk_word(left: &str, right: &str) -> bool {
 
 /// Balanced 2-line split for short display headings (CSS `text-wrap: balance` equivalent).
 /// Minimizes width imbalance while penalizing mid-word splits, orphan characters, and kinsoku errors.
+/// Returns `(display_text, disp_to_orig_byte_map)` so selection hitboxes map 1:1 back to `text`
+/// even when whitespace around the split point is replaced by `\n`.
 fn balance_heading_two_lines(
     fonts: &mut FontSystem,
     text: &str,
@@ -185,27 +186,29 @@ fn balance_heading_two_lines(
     attrs: &Attrs<'_>,
     size: f32,
     lh: f32,
-) -> Option<String> {
+) -> Option<(String, Vec<usize>)> {
     if text.contains('\n') || text.trim().chars().count() < 4 {
         return None;
     }
     let trimmed = text.trim();
+    let lead_ws = text.len() - text.trim_start().len();
     let full_w = measure_line_width(fonts, trimmed, attrs, size, lh);
     if full_w <= width + 0.5 || full_w > width * 2.05 {
         return None;
     }
     let has_cjk = trimmed.chars().any(is_no_space_script);
-    let mut best: Option<(f32, String)> = None;
+    let mut best: Option<(f32, String, Vec<usize>)> = None;
     for (byte_idx, _) in trimmed.char_indices().skip(1) {
-        let left = trimmed[..byte_idx].trim_end();
-        let right = trimmed[byte_idx..].trim_start();
+        let left_raw = &trimmed[..byte_idx];
+        let right_raw = &trimmed[byte_idx..];
+        let left = left_raw.trim_end();
+        let right = right_raw.trim_start();
         if left.is_empty() || right.is_empty() {
             continue;
         }
-        // For space-separated scripts, only split at whitespace or punctuation boundaries.
         if !has_cjk {
-            let prev_c = trimmed[..byte_idx].chars().last().unwrap_or(' ');
-            let next_c = trimmed[byte_idx..].chars().next().unwrap_or(' ');
+            let prev_c = left_raw.chars().last().unwrap_or(' ');
+            let next_c = right_raw.chars().next().unwrap_or(' ');
             if !prev_c.is_whitespace() && !next_c.is_whitespace() && !matches!(prev_c, '-' | '/' | '—' | '–' | ':' | ',') {
                 continue;
             }
@@ -235,11 +238,27 @@ fn balance_heading_two_lines(
         if matches!(rc, '和' | '与' | '及' | '或' | '在' | '为') {
             penalty -= width * 0.06;
         }
-        if best.as_ref().is_none_or(|(bp, _)| penalty < *bp) {
-            best = Some((penalty, format!("{left}\n{right}")));
+        if best.as_ref().is_none_or(|(bp, _, _)| penalty < *bp) {
+            let left_orig_start = lead_ws;
+            let right_orig_start = lead_ws + byte_idx + (right_raw.len() - right.len());
+            let mut disp = String::with_capacity(left.len() + 1 + right.len());
+            let mut map = Vec::with_capacity(left.len() + 2 + right.len());
+            disp.push_str(left);
+            for i in 0..left.len() {
+                map.push(left_orig_start + i);
+            }
+            // Synthetic `\n` maps to the start of the right segment in `text`.
+            disp.push('\n');
+            map.push(right_orig_start);
+            disp.push_str(right);
+            for i in 0..right.len() {
+                map.push(right_orig_start + i);
+            }
+            map.push(right_orig_start + right.len());
+            best = Some((penalty, disp, map));
         }
     }
-    best.map(|(_, s)| s)
+    best.map(|(_, s, m)| (s, m))
 }
 
 /// Applies lightweight CJK kinsoku shori (no leading `。，、` / no trailing `（《【`),
@@ -344,9 +363,16 @@ fn polish_cjk_body_breaks(
     Some(out)
 }
 
-/// Maps a byte index inside `display` (which may contain synthetic `\n` inserted for balanced
-/// heading wrap or CJK kinsoku) back to the matching byte index inside `orig`.
-fn map_display_to_orig_byte(display: &str, orig: &str, disp_byte: usize) -> usize {
+/// Maps a byte index inside `display` back to the exact byte index inside `orig`,
+/// preferring an explicit `byte_map` when whitespace was replaced by `\n`.
+fn map_display_to_orig_byte(display: &str, orig: &str, byte_map: &[usize], disp_byte: usize) -> usize {
+    if !byte_map.is_empty() {
+        return byte_map
+            .get(disp_byte)
+            .copied()
+            .unwrap_or(orig.len())
+            .min(orig.len());
+    }
     if display.len() == orig.len() && display == orig {
         return disp_byte.min(orig.len());
     }
@@ -367,7 +393,7 @@ fn map_display_to_orig_byte(display: &str, orig: &str, disp_byte: usize) -> usiz
     oi.min(orig.len())
 }
 
-fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,f32,String) {
+fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,f32,String,Vec<usize>) {
     let ratio = (size/p.style.orig_font_size-0.62)/0.13;
     let pitch = p.style.source_line_pitch;
     let follow_pitch = pitch > 0. && (p.source_lines.len() > 1 || p.source_bbox.h > pitch * 1.45);
@@ -421,16 +447,26 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
         }
     };
 
-    let display_text = if p.style.is_heading {
+    let (display_text, byte_map) = if p.style.is_heading {
         let h_attrs = base_attrs(fonts, p, size, Weight::SEMIBOLD);
-        balance_heading_two_lines(fonts, &p.translated_text, p.render_bbox.w, &h_attrs, size, height)
-            .unwrap_or_else(|| p.translated_text.clone())
-    } else if has_cjk && !p.style.bold_prefix {
+        if let Some((balanced, map)) =
+            balance_heading_two_lines(fonts, &p.translated_text, p.render_bbox.w, &h_attrs, size, height)
+        {
+            (balanced, map)
+        } else if has_cjk {
+            let s = polish_cjk_body_breaks(fonts, &p.translated_text, p.render_bbox.w, &h_attrs, size, height)
+                .unwrap_or_else(|| p.translated_text.clone());
+            (s, Vec::new())
+        } else {
+            (p.translated_text.clone(), Vec::new())
+        }
+    } else if has_cjk {
         let b_attrs = base_attrs(fonts, p, size, Weight::NORMAL);
-        polish_cjk_body_breaks(fonts, &p.translated_text, p.render_bbox.w, &b_attrs, size, height)
-            .unwrap_or_else(|| p.translated_text.clone())
+        let s = polish_cjk_body_breaks(fonts, &p.translated_text, p.render_bbox.w, &b_attrs, size, height)
+            .unwrap_or_else(|| p.translated_text.clone());
+        (s, Vec::new())
     } else {
-        p.translated_text.clone()
+        (p.translated_text.clone(), Vec::new())
     };
 
     apply_text(&mut buf, fonts, &display_text, p);
@@ -468,13 +504,14 @@ fn shape(fonts:&mut FontSystem, p:&ParagraphBlock, size:f32) -> (Buffer,f32,f32,
         }
     }
     let needed = buf.layout_runs().map(|run| run.line_top+run.line_height).fold(0.,f32::max);
-    let max_line_w = if !has_cjk && word_max_w > p.render_bbox.w + 1.0 { word_max_w } else { final_max_w };
+    // Use `final_max_w` after any WordOrGlyph fallback so `fit()` does not discard usable sizes.
+    let max_line_w = final_max_w;
     // Fractional run heights can accumulate a few ulps at the lower edge.
     let needed = if (needed - p.source_bbox.h).abs() < 0.001 { p.source_bbox.h } else { needed };
-    (buf,height,needed,max_line_w,display_text)
+    (buf,height,needed,max_line_w,display_text,byte_map)
 }
 
-fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> (Buffer, String) {
+fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> (Buffer, String, Vec<usize>) {
     let is_multiline = p.source_lines.len() > 1
         || (p.style.source_line_pitch > 0. && p.source_bbox.h > p.style.source_line_pitch * 1.45);
     let mut high = if !is_multiline {
@@ -487,18 +524,19 @@ fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> (Buffer, String
         (p.style.orig_font_size * 1.38).min(pitch_cap)
     }
     .min(p.render_bbox.w.max(p.style.orig_font_size));
-    let mut low = high.min(11_f32.max(p.style.orig_font_size*0.62));
+    // Never force small captions (e.g. 9px) upward to 11px.
+    let floor_base = 11_f32.min(p.style.orig_font_size).max(p.style.orig_font_size * 0.62);
+    let mut low = high.min(floor_base);
     let h = p.source_bbox.h;
     let fits_box = |needed_h:f32, max_line_w:f32, limit_h: f32| needed_h <= limit_h && max_line_w <= p.render_bbox.w + 1.;
     let mut best = shape(fonts,p,high);
     if fits_box(best.2,best.3, h) {
         low=high;
     } else if extra > 0. && fits_box(best.2, best.3, h + extra) {
-        // Borrow available vertical slack before shrinking font size (fixes B5).
         low = high;
     } else {
         best=shape(fonts,p,low);
-        let target_h = if fits_box(best.2, best.3, h) { h } else { h + extra };
+        let target_h = if fits_box(best.2, best.3, h + extra) { h + extra } else { h };
         if fits_box(best.2, best.3, target_h) {
             for _ in 0..10 {
                 if high-low<=0.5 { break; }
@@ -515,7 +553,7 @@ fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> (Buffer, String
     p.style.fitted_font_size=low;
     p.style.line_height=best.1;
     p.style.is_truncated=best.2>p.render_bbox.h;
-    (best.0, best.4)
+    (best.0, best.4, best.5)
 }
 
 /// Anti-aliased SDF rounded translucent scrim drawn once behind the whole paragraph
@@ -558,7 +596,7 @@ fn draw_paragraph_scrim(img: &mut RgbaImage, r: RectF, color: [u8; 4]) {
     }
 }
 
-fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,display_text:&str,
+fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,display_text:&str,byte_map:&[usize],
     fonts:&mut FontSystem,cache:&mut SwashCache) {
     let r = p.render_bbox;
     if let Some(scrim) = p.style.scrim_color {
@@ -598,7 +636,7 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,display_text:&str,
         0.
     };
     let clip_top = (r.y - top_trim).max(0.);
-    let stroke_shade = if p.style.needs_stroke {
+    let stroke_shade = if p.style.needs_stroke && p.style.scrim_color.is_none() {
         Some(if contrast_ratio(p.style.fg_color, [255; 4]) > 4.5 { 255u8 } else { 0u8 })
     } else {
         None
@@ -670,8 +708,8 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,display_text:&str,
                 let origin = x+g.x+slot as f32*width;
                 let disp_start = base+g.start+offset;
                 let disp_end = disp_start+part.len();
-                let orig_start = map_display_to_orig_byte(display_text, &p.translated_text, disp_start);
-                let orig_end = map_display_to_orig_byte(display_text, &p.translated_text, disp_end);
+                let orig_start = map_display_to_orig_byte(display_text, &p.translated_text, byte_map, disp_start);
+                let orig_end = map_display_to_orig_byte(display_text, &p.translated_text, byte_map, disp_end);
                 if orig_end <= orig_start { continue; }
                 let rect = RectF {
                     x:origin.max(r.x), y,
@@ -700,7 +738,7 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
     fonts:&mut FontSystem,cache:&mut SwashCache) -> RgbaImage {
     let mut out=base.clone();
     let boxes: Vec<_> = paragraphs.iter().map(|p| p.source_bbox).collect();
-    let mut buffers: Vec<Option<(Buffer, String)>> = Vec::with_capacity(paragraphs.len());
+    let mut buffers: Vec<Option<(Buffer, String, Vec<usize>)>> = Vec::with_capacity(paragraphs.len());
     let mut extras: Vec<f32> = Vec::with_capacity(paragraphs.len());
     for p in paragraphs.iter_mut() {
         let r=p.source_bbox;
@@ -772,33 +810,33 @@ pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
             if individual > preferred {
                 let target = preferred.max(individual * 0.92);
                 if individual > target {
-                    let (buf, line_height, needed, _, disp) = shape(fonts, &paragraphs[i], target);
+                    let (buf, line_height, needed, _, disp, map) = shape(fonts, &paragraphs[i], target);
                     let h = paragraphs[i].source_bbox.h;
                     paragraphs[i].render_bbox.h = h.max(needed.min(h + extras[i]));
                     paragraphs[i].style.fitted_font_size = target;
                     paragraphs[i].style.line_height = line_height;
                     paragraphs[i].style.is_truncated = needed > paragraphs[i].render_bbox.h;
-                    buffers[i] = Some((buf, disp));
+                    buffers[i] = Some((buf, disp, map));
                 }
             } else if individual < preferred {
                 // DBNet box-height jitter can slightly under-estimate `orig_font_size` on one
                 // peer paragraph; promote it to the peer median `preferred` whenever it fits cleanly.
-                let (buf, line_height, needed, max_w, disp) = shape(fonts, &paragraphs[i], preferred);
+                let (buf, line_height, needed, max_w, disp, map) = shape(fonts, &paragraphs[i], preferred);
                 let h = paragraphs[i].source_bbox.h;
                 if max_w <= paragraphs[i].render_bbox.w + 0.5 && needed <= h + extras[i] {
                     paragraphs[i].render_bbox.h = h.max(needed.min(h + extras[i]));
                     paragraphs[i].style.fitted_font_size = preferred;
                     paragraphs[i].style.line_height = line_height;
                     paragraphs[i].style.is_truncated = false;
-                    buffers[i] = Some((buf, disp));
+                    buffers[i] = Some((buf, disp, map));
                 }
             }
         }
     }
 
     for (p, buf) in paragraphs.iter_mut().zip(buffers) {
-        if let Some((buf, disp)) = buf {
-            draw(&mut out, p, &buf, &disp, fonts, cache);
+        if let Some((buf, disp, map)) = buf {
+            draw(&mut out, p, &buf, &disp, &map, fonts, cache);
         }
     }
     out

@@ -153,6 +153,80 @@ fn split_tts_chunks(text: &str, max_chars: usize) -> Vec<&str> {
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// Splits text into chunks of roughly `max_chars` Unicode scalars, preferring
+/// paragraph breaks, sentence punctuation, then whitespace so words and
+/// multi-codepoint clusters are not split mid-token when a boundary exists.
+fn split_bing_chunks(text: &str, max_chars: usize) -> Vec<&str> {
+    if max_chars == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    let mut last_para: Option<usize> = None;
+    let mut last_sent: Option<usize> = None;
+    let mut last_space: Option<usize> = None;
+    let min_break_count = max_chars / 2;
+
+    let mut iter = text.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        count += 1;
+        let next = idx + ch.len_utf8();
+        if count >= min_break_count {
+            if ch == '\n' {
+                last_para = Some(next);
+            } else if matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | ';' | '；') {
+                last_sent = Some(next);
+            } else if ch.is_whitespace() {
+                last_space = Some(next);
+            }
+        }
+        if count >= max_chars {
+            let cut = last_para
+                .or(last_sent)
+                .or(last_space)
+                .unwrap_or_else(|| {
+                    // Fallback hard cut: keep trailing combining marks / ZWJ emoji together.
+                    let mut end = next;
+                    let mut prev_was_zwj = ch == '\u{200d}';
+                    while let Some(&(pidx, pch)) = iter.peek() {
+                        let is_ext = prev_was_zwj
+                            || matches!(
+                                pch,
+                                '\u{0300}'..='\u{036f}'
+                                    | '\u{064b}'..='\u{065f}'
+                                    | '\u{0670}'
+                                    | '\u{200d}'
+                                    | '\u{fe0e}'
+                                    | '\u{fe0f}'
+                                    | '\u{1f3fb}'..='\u{1f3ff}'
+                            );
+                        if !is_ext {
+                            break;
+                        }
+                        prev_was_zwj = pch == '\u{200d}';
+                        end = pidx + pch.len_utf8();
+                        iter.next();
+                    }
+                    end
+                });
+            chunks.push(&text[start..cut]);
+            start = cut;
+            count = match iter.peek() {
+                Some(&(next_idx, _)) if cut < next_idx => text[start..next_idx].chars().count(),
+                _ => 0,
+            };
+            last_para = None;
+            last_sent = None;
+            last_space = None;
+        }
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
+}
+
 impl BingFreeTranslator {
     pub fn new() -> Result<Self,TranslateError> {
         Ok(Self {
@@ -300,11 +374,7 @@ impl BingFreeTranslator {
         -> Result<(String, Option<String>), TranslateError> {
         let mut result = String::new();
         let mut detected = None;
-        let mut rest = text;
-        while !rest.is_empty() {
-            let end = rest.char_indices().nth(4000).map_or(rest.len(), |(i, _)| i);
-            let (part, tail) = rest.split_at(end);
-            rest = tail;
+        for part in split_bing_chunks(text, 4000) {
             if part.trim().is_empty() {
                 result.push_str(part);
                 continue;
@@ -325,6 +395,7 @@ impl Translator for BingFreeTranslator {
             return Ok(out);
         }
         let mut results = r.texts.clone();
+        let mut detected_by_idx: Vec<Option<String>> = vec![None; r.texts.len()];
         let futs: Vec<_> = r
             .texts
             .iter()
@@ -339,8 +410,9 @@ impl Translator for BingFreeTranslator {
         while let Some(item) = pending.next().await {
             let (i, t, l) = item?;
             results[i] = t;
-            out.detected_source_lang = out.detected_source_lang.or(l);
+            detected_by_idx[i] = l;
         }
+        out.detected_source_lang = detected_by_idx.into_iter().flatten().next();
         out.translations = results;
         Ok(out)
     }
@@ -364,4 +436,19 @@ fn session_fields() {
 
     assert!(session(r#"IG:"ABC" data-iid="translator.5024""#).is_err());
     assert!(session(r#"params_AbusePreventionHelper=[1,"t",10] IG:"!bad""#).is_err());
+}
+
+#[test]
+fn bing_chunk_boundaries() {
+    let text = format!("{} {} {}", "alpha".repeat(12), "beta gamma.", "delta".repeat(10));
+    let chunks = split_bing_chunks(&text, 80);
+    assert_eq!(chunks.concat(), text);
+    assert!(chunks.len() >= 2);
+    assert!(chunks[0].ends_with("beta gamma.") || chunks[0].ends_with(' '));
+
+    // Combining accent & emoji at hard boundary must stay intact.
+    let no_space = format!("{}e\u{0301}x", "a".repeat(9));
+    let c2 = split_bing_chunks(&no_space, 10);
+    assert_eq!(c2.concat(), no_space);
+    assert!(c2[0].ends_with("e\u{0301}"));
 }

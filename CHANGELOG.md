@@ -2,6 +2,23 @@
 
 所有重要版本变更记录均按时间倒序整理于此。
 
+## [1.4.1] - 2027-01-02
+
+### 长小标题加粗与确定性排版修复
+- **放宽超长小标题与前缀加粗限制**：移除 `doc_title`/`paragraph_title` 晋升、相对字号标题兜底、显式标题规则、`【标签】`/`Title: body` 及译文前缀的全部行数/字符数/词数硬上限；相对字号基准改为优先采样非标题正文下中位数防止长标题自我稀释；补齐法语 `« ... ? »` 独立标题与 sentence-case 长冒号前缀支持。
+- **强化反误标护栏**：新增统一 `find_heading_colon` 跳过 URL `://` 与任意位置数字时间戳/比例（如 `12:30`、`16:9`）；忽略 `「...」` 后紧跟日/中句中助词的正文引用；标题晋升显式跳过竖排。
+- **多栏拓扑感知递归 XY-Cut 与全序排序**：在 `local.rs` 与 `layout.rs::cluster_lines_to_paragraphs` 双端落地确定性递归 XY-Cut（优先剥离跨栏顶标/脚注桥接件解锁最大剩余分栏），并彻底消除三处违反严格弱序的 pairwise 比较器（杜绝 driftsort panic）；`newspaper_3col` 三栏阅读序与 `ja_news_2col` 双栏均按栏完整阅读。
+- **Drop cap、代码块与背景擦除打磨**：`drop_cap_rect` 改挂 `LogicalLine` 元数据防丢失与多挂载覆盖，修 `A + new generation`/`I + believe` 空格拼接与跨段叠印，归并 DocLayout `unassigned` 单字首字下沉；像素级 `has_small_inline_bullet` 消除缩进代码块 `pub pub` 重影；修复 `smooth_edge` 跨行折返把横向渐变误判复杂背景的问题；2D 径向散光改走扩散修补、微渐变改走 4 角双线性、紧凑饱和胶囊直接纯色内填（彻底消除深灰 scrim 矩形与横纹/横带）；sRGB 真实混合求解最小 alpha 并与 `needs_stroke` halo 互斥；去 `0.40` 亮度魔数改用 WCAG 对比度。
+- **字体分类与选区/截断提示修复**：修复 `FontClass` 的 `Mono` 12.5px 拦截、Latin 衬线列过滤及 CJK 横画误判，改用 Rayleigh 圆周相位集中度（Mono）、衬线脚检测（Latin Serif）与连续笔画宽比（CJK Serif）；修复 `balance_heading_two_lines` 空格断点破坏划词字节映射/UTF-8 边界的缺陷；`WordOrGlyph` 回退后重算词宽，小图注不再强抬至 11px；截图悬浮工具栏新增 `截断 N` 琥珀色提示角标（点击对照原文）。
+
+### 多语言翻译与识别链路修复
+- **修复日文含汉字误判为英文**：`detect_source_lang` 改为假名/谚文/西里尔/阿/泰/天城文优先，汉字占比 ≥ 20% 的日文不再错切 `en` 目标语。
+- **修复 `YoudaoWebFree` 静默乱码与错语种**：`infer_youdao_lang` 改为全文脚本扫描并增加纯 ASCII 德/法/西/葡/意/荷停用词护栏；强制语种对白名单 `zh-CHS <-> {en,ja,ko,fr,de,es,ru,pt}`，校验 `fanyi.type` 方向并拒绝 `★`/`■`/`<s:N>` 乱码或残留标记（日文汉字开头不再返回星号）。
+- **云厂商与免费源映射/错误修复**：百度补 `ar->ara`/`vi->vie`/`cht`/`yue`；阿里繁体改小写 `zh-tw`；DeepL 更新 `EN-US`/`PT-PT`/`ZH-HANS`/`ZH-HANT` 并跳过空白项；5 家云厂商真实错误码与消息全透传；`YandexFree` 拒绝繁体目标不再静默降级简体；`VolcengineFree` 透传 `detected_language` 并拒绝 `zh-HK` 原样回吐。
+- **LLM / Google / Bing 与路由缓存修复**：LLM Prompt 内部码转自然语言语种名、`finish_reason == "length"` 检测、`array()` 先 `.trim()`；Google RPC 分段拼接补 `th`/`lo`/`km`/`my` 并修正拉丁空格；并发检测语种确定性；Bing 按语义边界安全分块；修复竞速缓存串源污染、`router.recognize`/`process_stream` 硬编码 `TARGET`、本地 OCR 空结果未回退云端与 `skip_local` 漏防、`select_race_profiles` 语种过滤；双端 `join_ocr_lines`/`join_lines_smart` 修正连字符/撇号/全角标点；主窗规范化厂商检测码并保留空行；RTL 原文选区命中方向修正。
+
+---
+
 ## [1.4.0] - 2026-12-30
 
 ### 原位排版与可读性全面升级

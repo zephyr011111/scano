@@ -177,6 +177,81 @@ fn rescale_ocr_output(out: &mut scano_ocr::OcrOutput, sx: f32, sy: f32) {
     }
 }
 
+fn promote_doclayout_title(region: &scano_ocr::OcrRegionResult, p: &mut ParagraphBlock) {
+    if p.style.is_vertical {
+        return;
+    }
+    // Whole-paragraph heading bold via DocLayout: accept confident title boxes
+    // regardless of line count or character length, while still guarding against
+    // misclassified body prose containing sentence-ending/internal periods.
+    let is_confident_title = matches!(
+        region.layout_kind.as_deref(),
+        Some("doc_title" | "paragraph_title")
+    ) && region.layout_score.unwrap_or(0.0) >= 0.55;
+    if is_confident_title && !scano_core::layout::has_body_sentence_period(&p.source_text) {
+        p.style.is_heading = true;
+    }
+}
+
+fn promote_relative_size_headings(paragraphs: &mut [ParagraphBlock]) {
+    // Secondary heading heuristic (works for both local & cloud OCR): when a page
+    // has multiple paragraphs, any non-sentence block whose font size is clearly
+    // larger (>= 1.18x) than the page's body font size is a heading, regardless of
+    // line count or character length.
+    if paragraphs.len() < 2 {
+        return;
+    }
+    let collect_sizes = |pred: &dyn Fn(&ParagraphBlock) -> bool| -> Vec<f32> {
+        paragraphs
+            .iter()
+            .filter(|p| pred(p) && p.style.orig_font_size > 0.0)
+            .map(|p| p.style.orig_font_size)
+            .collect()
+    };
+    let mut body_sizes = collect_sizes(&|p| {
+        !p.style.is_heading
+            && !p.style.bold_prefix
+            && !p.style.is_vertical
+            && scano_core::layout::has_body_sentence_period(&p.source_text)
+    });
+    if body_sizes.is_empty() {
+        body_sizes = collect_sizes(&|p| {
+            !p.style.is_heading
+                && !p.style.bold_prefix
+                && !p.style.is_vertical
+                && (p.source_lines.len() >= 2 || p.source_text.chars().count() > 40)
+        });
+    }
+    if body_sizes.is_empty() {
+        body_sizes = collect_sizes(&|p| !p.style.is_heading && !p.style.is_vertical);
+    }
+    if body_sizes.is_empty() {
+        body_sizes = collect_sizes(&|_| true);
+    }
+    if body_sizes.is_empty() {
+        return;
+    }
+    body_sizes.sort_by(f32::total_cmp);
+    // Lower median ensures a single tall multi-line heading paired with one body
+    // paragraph does not become the body baseline itself.
+    let median_body = body_sizes[(body_sizes.len() - 1) / 2];
+    if median_body <= 0.0 {
+        return;
+    }
+    for p in paragraphs {
+        if p.style.is_heading || p.style.bold_prefix || p.style.is_vertical {
+            continue;
+        }
+        let trimmed = p.source_text.trim();
+        if trimmed.chars().count() >= 2
+            && !scano_core::layout::has_body_sentence_period(trimmed)
+            && p.style.orig_font_size >= median_body * 1.18
+        {
+            p.style.is_heading = true;
+        }
+    }
+}
+
 fn build_document_from_ocr(
     out: scano_ocr::OcrOutput,
     original: Arc<RgbaImage>,
@@ -204,25 +279,7 @@ fn build_document_from_ocr(
                     region.line_height,
                     &original,
                 ) {
-                    // Whole-paragraph heading bold via DocLayout: accept title boxes with
-                    // moderate-to-high confidence (>= 0.55), 1-2 short lines (<= 80 chars),
-                    // and no sentence-ending punctuation.
-                    let is_confident_title = matches!(
-                        region.layout_kind.as_deref(),
-                        Some("doc_title" | "paragraph_title")
-                    ) && region.layout_score.unwrap_or(0.0) >= 0.55;
-                    let trimmed_src = p.source_text.trim();
-                    let ends_punct = trimmed_src
-                        .chars()
-                        .last()
-                        .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
-                    if is_confident_title
-                        && p.source_lines.len() <= 2
-                        && trimmed_src.chars().count() <= 80
-                        && !ends_punct
-                    {
-                        p.style.is_heading = true;
-                    }
+                    promote_doclayout_title(region, &mut p);
                     p.id = paragraphs.len() as u32;
                     paragraphs.push(p);
                     integrated.push(region_tr);
@@ -246,40 +303,7 @@ fn build_document_from_ocr(
         (paragraphs, integrated)
     };
     let mut paragraphs = paragraphs;
-    // Secondary heading heuristic (works for both local & cloud OCR): when a page
-    // has multiple paragraphs, a standalone short 1..=2 line block whose font size is
-    // clearly larger (>= 1.18x) than the page's median body font size is a heading.
-    if paragraphs.len() >= 2 {
-        let mut body_sizes: Vec<f32> = paragraphs
-            .iter()
-            .filter(|p| p.source_lines.len() >= 2 || p.source_text.chars().count() > 40)
-            .map(|p| p.style.orig_font_size)
-            .collect();
-        if body_sizes.is_empty() {
-            body_sizes = paragraphs.iter().map(|p| p.style.orig_font_size).collect();
-        }
-        body_sizes.sort_by(f32::total_cmp);
-        let median_body = body_sizes[body_sizes.len() / 2];
-        if median_body > 0.0 {
-            for p in &mut paragraphs {
-                if p.style.is_heading || p.style.bold_prefix || p.style.is_vertical || p.source_lines.len() > 2 {
-                    continue;
-                }
-                let trimmed = p.source_text.trim();
-                let chars = trimmed.chars().count();
-                let ends_punct = trimmed
-                    .chars()
-                    .last()
-                    .is_some_and(|c| matches!(c, '.' | '。' | '?' | '？'));
-                if (2..=72).contains(&chars)
-                    && !ends_punct
-                    && p.style.orig_font_size >= median_body * 1.18
-                {
-                    p.style.is_heading = true;
-                }
-            }
-        }
-    }
+    promote_relative_size_headings(&mut paragraphs);
     // Keep original pixels untouched until translations actually arrive (avoids erasing
     // failed/empty paragraphs or leaving blank holes on partial streaming frames).
     let base = original.clone();
@@ -313,10 +337,27 @@ pub fn process_stream(
     index: usize,
     allow_race: bool,
 ) -> tokio::sync::mpsc::UnboundedReceiver<StreamEvent> {
+    process_stream_to(screen, region, ocr_only, cfg, index, TARGET, allow_race)
+}
+
+pub fn process_stream_to(
+    screen: Arc<RgbaImage>,
+    region: [u32; 4],
+    ocr_only: bool,
+    cfg: Arc<AppConfig>,
+    index: usize,
+    target: &str,
+    allow_race: bool,
+) -> tokio::sync::mpsc::UnboundedReceiver<StreamEvent> {
+    let target = if target.trim().is_empty() {
+        TARGET.to_string()
+    } else {
+        target.trim().to_string()
+    };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         if ocr_only || !prefer_local_ocr(&cfg) {
-            let res = process_with_race(screen, region, ocr_only, cfg, index, allow_race)
+            let res = process_with_race_to(screen, region, ocr_only, cfg, index, &target, allow_race)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(StreamEvent::Done(res));
@@ -352,6 +393,7 @@ pub fn process_stream(
             let tx = tx.clone();
             let original = original.clone();
             let cfg = cfg.clone();
+            let target = target.clone();
             let final_sent = final_sent.clone();
             tokio::spawn(async move {
                 if let Some(mut partial_out) = prx.recv().await {
@@ -370,7 +412,7 @@ pub fn process_stream(
                         _ => return,
                     };
                     if let Ok((Output::Image(rendered), _, _, _)) =
-                        translate_timed(doc, cfg, index, TARGET, allow_race).await
+                        translate_timed(doc, cfg, index, &target, allow_race).await
                     {
                         if !final_sent.load(std::sync::atomic::Ordering::Acquire) {
                             eprintln!(
@@ -396,14 +438,13 @@ pub fn process_stream(
                 eprintln!("OCR local-oar: {e}");
                 final_sent.store(true, std::sync::atomic::Ordering::Release);
                 partial_task.abort();
-                // Fall back directly to cloud OCR (skip retrying the just-failed local OCR).
                 let res = process_with_race_inner(
                     original,
                     [0, 0, w, h],
                     ocr_only,
                     cfg,
                     index,
-                    TARGET,
+                    &target,
                     allow_race,
                     true,
                 )
@@ -417,11 +458,23 @@ pub fn process_stream(
         out.lines.retain(|l| !l.text.trim().is_empty());
         if out.lines.is_empty() {
             final_sent.store(true, std::sync::atomic::Ordering::Release);
-            let _ = tx.send(StreamEvent::Done(Err("未识别到文字".into())));
+            partial_task.abort();
+            // Fall back to cloud OCR on empty local result (e.g. Korean/Russian/Arabic scripts).
+            let res = process_with_race_inner(
+                original,
+                [0, 0, w, h],
+                ocr_only,
+                cfg,
+                index,
+                &target,
+                allow_race,
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(StreamEvent::Done(res));
             return;
         }
-        // Let the first-batch translation finish populating the cache if it's almost done
-        // (up to 40ms wait is negligible, otherwise proceed immediately).
         let inpaint_start = Instant::now();
         let doc = match tokio::task::spawn_blocking(move || {
             build_document_from_ocr(out, original, w, h, true)
@@ -441,7 +494,7 @@ pub fn process_stream(
             let _ = tx.send(StreamEvent::Done(Err("未找到有效文字区域".into())));
             return;
         }
-        let res = translate_timed(doc, cfg, index, TARGET, allow_race).await;
+        let res = translate_timed(doc, cfg, index, &target, allow_race).await;
         final_sent.store(true, std::sync::atomic::Ordering::Release);
         match res {
             Ok((output, tr_id, translate_ms, raster_ms)) => {
@@ -458,12 +511,6 @@ pub fn process_stream(
         }
     });
     rx
-}
-
-pub async fn process_with_race(screen: Arc<RgbaImage>, region: [u32; 4],
-    ocr_only: bool, cfg: Arc<AppConfig>, index: usize, allow_race: bool)
-    -> Result<Output, Error> {
-    process_with_race_to(screen, region, ocr_only, cfg, index, TARGET, allow_race).await
 }
 
 pub async fn process_with_race_to(screen: Arc<RgbaImage>, region: [u32; 4],
@@ -491,7 +538,14 @@ async fn process_with_race_inner(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
         let src = original.clone();
         let rgb = tokio::task::spawn_blocking(move || rgba_to_rgb(&src)).await?;
         match recognize_local_rgb(rgb).await {
-            Ok(out) => local_out = Some(out),
+            Ok(mut out) => {
+                out.lines.retain(|l| !l.text.trim().is_empty());
+                if !out.lines.is_empty() {
+                    local_out = Some(out);
+                } else {
+                    eprintln!("OCR local-oar returned empty lines; falling back to cloud OCR");
+                }
+            }
             Err(e) => eprintln!("OCR local-oar: {e}"),
         }
     }
@@ -514,12 +568,12 @@ async fn process_with_race_inner(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
                 Err(e) => eprintln!("OCR {}: {e}", p.id),
             }
         }
-        match router.recognize(&jpeg, "auto", TARGET).await {
+        match router.recognize(&jpeg, "auto", target).await {
             Ok(mut out) => {
                 rescale_ocr_output(&mut out, sx, sy);
                 out
             }
-            Err(cloud_err) if !prefer_local => {
+            Err(cloud_err) if !prefer_local && !skip_local => {
                 // Fall back to lossless RGB local OCR directly (never feed compressed JPEG).
                 let ready = tokio::task::spawn_blocking(|| {
                     scano_ocr::inspect_local_ocr(&scano_ocr::default_ocr_models_dir()).ready
@@ -543,16 +597,7 @@ async fn process_with_race_inner(screen: Arc<RgbaImage>, [x, y, w, h]: [u32; 4],
     out.lines.retain(|l| !l.text.trim().is_empty());
     if out.lines.is_empty() { return Err("未识别到文字".into()) }
     if ocr_only {
-        // Group lines with >50% vertical overlap as the same row and sort left-to-right.
-        out.lines.sort_by(|a, b| {
-            let overlap_y = (a.bbox.bottom().min(b.bbox.bottom()) - a.bbox.y.max(b.bbox.y)).max(0.0);
-            let min_h = a.bbox.h.min(b.bbox.h).max(1.0);
-            if overlap_y / min_h > 0.5 {
-                a.bbox.x.total_cmp(&b.bbox.x)
-            } else {
-                a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x))
-            }
-        });
+        scano_core::layout::sort_lines_reading_order(&mut out.lines);
         eprintln!("[scano] ocr({ocr_id})={ocr_ms}ms total={}ms", t0.elapsed().as_millis());
         return Ok(Output::Text(out.lines.into_iter().map(|l|
                                     l.text).collect::<Vec<_>>().join("\n")))
@@ -865,9 +910,19 @@ fn is_race_free_provider(kind: TranslateProviderKind) -> bool {
     )
 }
 
-/// Select enabled free providers eligible for concurrent racing.
+fn supports_target_lang(kind: TranslateProviderKind, target: &str) -> bool {
+    let t = target.trim();
+    match kind {
+        TranslateProviderKind::YoudaoFree => t == TARGET,
+        TranslateProviderKind::YandexFree => !matches!(t, "zh-CHT" | "zh-TW" | "zh-HK"),
+        TranslateProviderKind::VolcengineFree => t != "zh-HK",
+        _ => true,
+    }
+}
+
+/// Select enabled free providers eligible for concurrent racing for `target`.
 /// Strictly respects `cfg.translate_profiles` — never synthesizes disabled or unconfigured providers.
-fn select_race_profiles(cfg: &AppConfig, selected: &TranslateProfile) -> Vec<TranslateProfile> {
+fn select_race_profiles(cfg: &AppConfig, selected: &TranslateProfile, target: &str) -> Vec<TranslateProfile> {
     let eligible = is_race_free_provider(selected.provider)
         || selected.provider == TranslateProviderKind::YoudaoFree;
     if !eligible {
@@ -875,12 +930,16 @@ fn select_race_profiles(cfg: &AppConfig, selected: &TranslateProfile) -> Vec<Tra
     }
     let mut out = Vec::new();
     if is_race_free_provider(selected.provider)
+        && supports_target_lang(selected.provider, target)
         && cfg.translate_profiles.iter().any(|p| p.id == selected.id)
     {
         out.push(selected.clone());
     }
     for p in &cfg.translate_profiles {
-        if is_race_free_provider(p.provider) && !out.iter().any(|e| e.id == p.id) {
+        if is_race_free_provider(p.provider)
+            && supports_target_lang(p.provider, target)
+            && !out.iter().any(|e| e.id == p.id)
+        {
             out.push(p.clone());
         }
     }
@@ -894,12 +953,13 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, t
     let initial_selected =
         cfg.translate_profiles.get(index).ok_or("没有翻译源")?;
     // YoudaoFree only supplies integrated Chinese OCR translations; when the user
-    // selects another target language, transparently route to the first enabled text engine.
+    // selects another target language, transparently route to the first enabled text engine
+    // that supports `target`.
     let selected = if initial_selected.provider == TranslateProviderKind::YoudaoFree && target != TARGET {
         cfg.translate_profiles
             .iter()
-            .find(|p| p.provider != TranslateProviderKind::YoudaoFree)
-            .ok_or("有道截图一体化仅支持译成中文，请先启用其他翻译源")?
+            .find(|p| p.provider != TranslateProviderKind::YoudaoFree && supports_target_lang(p.provider, target))
+            .ok_or("有道截图一体化仅支持译成中文，请先启用支持该目标语种的翻译源")?
     } else {
         initial_selected
     };
@@ -926,7 +986,7 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, t
             to: target.into(),
         };
         let race_profiles = if allow_race {
-            select_race_profiles(&cfg, selected)
+            select_race_profiles(&cfg, selected, target)
         } else {
             Vec::new()
         };
@@ -984,7 +1044,7 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, t
         };
         doc.actual_source = result.provider_id;
         for (i, t) in pending.into_iter().zip(result.translations) {
-            cache_put(&selected.id, target, &s.paragraphs[i].source_text, &t);
+            // Only cache under the actual winning provider to avoid cross-source cache poisoning.
             cache_put(&doc.actual_source, target, &s.paragraphs[i].source_text, &t);
             s.paragraphs[i].translated_text = t
         }
@@ -1065,16 +1125,23 @@ fn race_respects_enabled_profiles_only() {
         .find(|p| p.provider == TranslateProviderKind::VolcengineFree)
         .unwrap()
         .clone();
-    let ids: Vec<String> = select_race_profiles(&cfg, &volc)
+    let ids: Vec<String> = select_race_profiles(&cfg, &volc, TARGET)
         .into_iter()
         .map(|p| p.id)
         .collect();
     assert_eq!(ids, vec!["volcengine", "bing"]);
 
+    // Non-zh-HK target skips Volcengine when targeting zh-HK.
+    let ids_hk: Vec<String> = select_race_profiles(&cfg, &volc, "zh-HK")
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(ids_hk, vec!["bing"]);
+
     // Disabling bing leaves only volcengine (no extra providers synthesized).
     cfg.translate_profiles
         .retain(|p| p.provider != TranslateProviderKind::BingFree);
-    let ids: Vec<String> = select_race_profiles(&cfg, &volc)
+    let ids: Vec<String> = select_race_profiles(&cfg, &volc, TARGET)
         .into_iter()
         .map(|p| p.id)
         .collect();
@@ -1083,5 +1150,118 @@ fn race_respects_enabled_profiles_only() {
     // Custom LLM selected never races free providers.
     let llm = TranslateProfile::new("my-llm", TranslateProviderKind::OpenAiCompat);
     cfg.translate_profiles.push(llm.clone());
-    assert!(select_race_profiles(&cfg, &llm).is_empty());
+    assert!(select_race_profiles(&cfg, &llm, TARGET).is_empty());
+}
+
+#[test]
+fn doclayout_and_relative_size_promote_long_multiline_headings() {
+    let mk_line = |y: f32, h: f32, text: &str| OcrLine {
+        bbox: RectF { x: 20., y, w: 360., h },
+        text: text.into(),
+        confidence: 1.,
+    };
+    let mk_para = |id: u32, orig_size: f32, text: &str, lines: Vec<OcrLine>| ParagraphBlock {
+        id,
+        source_bbox: RectF { x: 20., y: 20., w: 360., h: 120. },
+        render_bbox: RectF { x: 20., y: 20., w: 360., h: 120. },
+        source_text: text.into(),
+        source_lines: lines,
+        translated_text: String::new(),
+        glyph_hitboxes: vec![],
+        style: ParagraphStyle {
+            orig_font_size: orig_size,
+            ..Default::default()
+        },
+    };
+
+    // DocLayout paragraph_title / doc_title with 3+ lines and >80 chars
+    let long_en = "Comprehensive Engineering Architecture for High-Throughput Multilingual Screenshot Translation Across Desktop Platforms";
+    let mut doc_p = mk_para(
+        0,
+        22.,
+        long_en,
+        vec![
+            mk_line(20., 28., "Comprehensive Engineering Architecture for"),
+            mk_line(54., 28., "High-Throughput Multilingual Screenshot"),
+            mk_line(88., 28., "Translation Across Desktop Platforms"),
+        ],
+    );
+    let region_ok = scano_ocr::OcrRegionResult {
+        bbox: RectF::default(),
+        source_text: long_en.into(),
+        translated_text: None,
+        lines: doc_p.source_lines.clone(),
+        line_height: None,
+        layout_kind: Some("paragraph_title".into()),
+        layout_score: Some(0.82),
+    };
+    promote_doclayout_title(&region_ok, &mut doc_p);
+    assert!(doc_p.style.is_heading, "DocLayout long paragraph_title should be bold");
+
+    let mut doc_title_p = mk_para(
+        1,
+        26.,
+        "面向跨平台超长截图识别场景的高精度自适应排版引擎设计与性能优化全面回顾与展望报告！",
+        vec![
+            mk_line(20., 30., "面向跨平台超长截图识别场景的高精度"),
+            mk_line(56., 30., "自适应排版引擎设计与性能优化"),
+            mk_line(92., 30., "全面回顾与展望报告！"),
+        ],
+    );
+    let region_doc = scano_ocr::OcrRegionResult {
+        layout_kind: Some("doc_title".into()),
+        layout_score: Some(0.75),
+        ..region_ok.clone()
+    };
+    promote_doclayout_title(&region_doc, &mut doc_title_p);
+    assert!(doc_title_p.style.is_heading, "DocLayout long doc_title should be bold");
+
+    // DocLayout misclassified body prose with sentence period must remain non-heading
+    let mut mis_p = mk_para(
+        2,
+        14.,
+        "This is a regular body paragraph mistakenly tagged as a paragraph title.",
+        vec![mk_line(20., 18., "This is a regular body paragraph mistakenly tagged as a paragraph title.")],
+    );
+    promote_doclayout_title(&region_ok, &mut mis_p);
+    assert!(!mis_p.style.is_heading);
+
+    // Relative-size fallback: 1 tall 3-line heading (>50 CJK chars) + 1 normal 3-line body paragraph
+    // must still pick the body paragraph as baseline and promote the heading!
+    let mut paras = vec![
+        mk_para(
+            0,
+            20.,
+            "面向超长中文副标题且没有任何显式章节编号但字号明显大于正文的完整三行小标题内容示例用于回归测试验证",
+            vec![
+                mk_line(20., 28., "面向超长中文副标题且没有任何显式"),
+                mk_line(54., 28., "章节编号但字号明显大于正文的完整"),
+                mk_line(88., 28., "三行小标题内容示例用于回归测试验证"),
+            ],
+        ),
+        mk_para(
+            1,
+            13.,
+            "这是一段正常的普通多行正文内容，包含完整的中文句号，用来充当页面正文字号基准。",
+            vec![
+                mk_line(140., 18., "这是一段正常的普通多行正文内容，"),
+                mk_line(164., 18., "包含完整的中文句号，用来充当"),
+                mk_line(188., 18., "页面正文字号基准。"),
+            ],
+        ),
+        mk_para(
+            2,
+            21.,
+            "This is a very long large-font paragraph that still ends with a normal sentence period and must stay body text.",
+            vec![
+                mk_line(230., 28., "This is a very long large-font paragraph"),
+                mk_line(264., 28., "that still ends with a normal sentence"),
+                mk_line(298., 28., "period and must stay body text."),
+            ],
+        ),
+    ];
+    promote_relative_size_headings(&mut paras);
+    assert!(paras[0].style.is_heading, "3-line long heading with >=1.18x font size must be promoted");
+    assert!(!paras[1].style.is_heading, "body paragraph must remain non-heading");
+    assert!(!paras[2].style.is_heading, "large-font prose ending with period must remain non-heading");
 }

@@ -77,6 +77,115 @@ pub struct Sheet {
     source_hitboxes: Vec<Vec<CharHitBox>>,
 }
 
+fn is_rtl_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0700..=0x074F
+            | 0x0750..=0x077F
+            | 0x0780..=0x07BF
+            | 0x07C0..=0x07FF
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+    )
+}
+
+fn is_rtl_line(text: &str) -> bool {
+    let mut rtl = 0usize;
+    let mut ltr = 0usize;
+    for c in text.chars() {
+        if is_rtl_char(c) {
+            rtl += 1;
+        } else if c.is_alphabetic() {
+            ltr += 1;
+        }
+    }
+    rtl > 0 && rtl >= ltr
+}
+
+/// Maps each logical char index to its visual left-to-right slot index on a single line.
+/// On RTL lines (Arabic/Hebrew), runs are ordered right-to-left while embedded LTR/digit
+/// runs (e.g. `123 USD`) remain left-to-right inside their visual slot.
+fn visual_slot_indices(text: &str) -> Vec<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 || !is_rtl_line(text) {
+        return (0..n).collect();
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Dir {
+        Rtl,
+        Ltr,
+        Neutral,
+    }
+    let mut dirs: Vec<Dir> = chars
+        .iter()
+        .map(|&c| {
+            if is_rtl_char(c) {
+                Dir::Rtl
+            } else if c.is_ascii_alphanumeric() || c.is_alphabetic() {
+                Dir::Ltr
+            } else {
+                Dir::Neutral
+            }
+        })
+        .collect();
+    // Resolve neutral runs: neutrals bounded by LTR on both sides stay LTR (keeping
+    // `123 USD` as a single LTR run); all other neutrals inherit the RTL base direction.
+    let mut i = 0;
+    while i < n {
+        if dirs[i] == Dir::Neutral {
+            let start = i;
+            while i < n && dirs[i] == Dir::Neutral {
+                i += 1;
+            }
+            let prev_ltr = start > 0 && dirs[start - 1] == Dir::Ltr;
+            let next_ltr = i < n && dirs[i] == Dir::Ltr;
+            let resolved = if prev_ltr && next_ltr {
+                Dir::Ltr
+            } else {
+                Dir::Rtl
+            };
+            for d in &mut dirs[start..i] {
+                *d = resolved;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // Group into contiguous resolved runs.
+    let mut runs: Vec<(Dir, std::ops::Range<usize>)> = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let dir = dirs[start];
+        let mut end = start + 1;
+        while end < n && dirs[end] == dir {
+            end += 1;
+        }
+        runs.push((dir, start..end));
+        start = end;
+    }
+    // Lay out runs right-to-left (base direction RTL): reverse run order for visual L->R slots.
+    let mut slots = vec![0usize; n];
+    let mut cursor = 0usize;
+    for (dir, range) in runs.into_iter().rev() {
+        let len = range.len();
+        if dir == Dir::Rtl {
+            for (k, ci) in range.rev().enumerate() {
+                slots[ci] = cursor + k;
+            }
+        } else {
+            for (k, ci) in range.enumerate() {
+                slots[ci] = cursor + k;
+            }
+        }
+        cursor += len;
+    }
+    slots
+}
+
 fn build_source_hitboxes(paragraphs: &[ParagraphBlock]) -> Vec<Vec<CharHitBox>> {
     paragraphs
         .iter()
@@ -100,14 +209,16 @@ fn build_source_hitboxes(paragraphs: &[ParagraphBlock]) -> Vec<Vec<CharHitBox>> 
                     continue;
                 }
                 let cw = line.bbox.w / count as f32;
+                let slots = visual_slot_indices(text);
                 for (ci, (byte_off, ch)) in text.char_indices().enumerate() {
                     let start = line_start + byte_off;
                     let end = (start + ch.len_utf8()).min(p.source_text.len());
                     if start < end {
+                        let vis = slots.get(ci).copied().unwrap_or(ci);
                         hits.push(CharHitBox {
                             byte_range: start..end,
                             rect: RectF {
-                                x: line.bbox.x + ci as f32 * cw,
+                                x: line.bbox.x + vis as f32 * cw,
                                 y: line.bbox.y,
                                 w: cw,
                                 h: line.bbox.h,
@@ -634,22 +745,49 @@ impl Pane {
                 } else {
                     "查看原文"
                 };
-                let content = row![
-                    tb(Icon::Eye, compare_label, Compare, sheet.original()),
+                let truncated_count = if sheet.original() {
+                    0
+                } else {
+                    sheet
+                        .doc
+                        .session
+                        .paragraphs
+                        .iter()
+                        .filter(|p| p.style.is_truncated)
+                        .count()
+                };
+                let mut content_items: Vec<Element<'_, Msg>> = vec![
+                    tb(Icon::Eye, compare_label, Compare, sheet.original()).into(),
                     switch_btn,
                     lang_btn,
+                ];
+                if truncated_count > 0 {
+                    let warn_fg = theme::scale_alpha(Color::from_rgb8(0xD9, 0x77, 0x06), alpha);
+                    let tip_msg = format!("有 {truncated_count} 段译文超出原框，点击对照原文");
+                    content_items.push(theme::tip(
+                        button(text(format!("截断 {truncated_count}")).size(text_sz).color(warn_fg))
+                            .padding(Padding::from([pad_v, pad_h]))
+                            .style(theme::btn_icon_capsule_alpha(false, alpha))
+                            .on_press(Msg::Do(self.id, Compare)),
+                        tip_msg,
+                        tooltip::Position::Top,
+                        6.0,
+                    ));
+                }
+                content_items.extend([
                     toolbar_sep_alpha(alpha, sc),
-                    tb(Icon::Copy, "复制译文", CopyText, false),
-                    tb(Icon::FileText, "复制原文", CopySource, false),
-                    tb(Icon::Save, "保存图片", Save, false),
+                    tb(Icon::Copy, "复制译文", CopyText, false).into(),
+                    tb(Icon::FileText, "复制原文", CopySource, false).into(),
+                    tb(Icon::Save, "保存图片", Save, false).into(),
                     toolbar_sep_alpha(alpha, sc),
-                    tb(Icon::Pin, "贴图", Pin, false),
-                    tb(Icon::ExternalLink, "窗口", ToPopup, false),
+                    tb(Icon::Pin, "贴图", Pin, false).into(),
+                    tb(Icon::ExternalLink, "窗口", ToPopup, false).into(),
                     toolbar_sep_alpha(alpha, sc),
                     close_btn,
-                ]
-                .spacing((4.0 * sc).round())
-                .align_y(Center);
+                ]);
+                let content = row(content_items)
+                    .spacing((4.0 * sc).round())
+                    .align_y(Center);
                 container(content)
                     .padding(Padding::from([pad_v, (8.0 * sc).round()]))
                     .style(theme::floating_capsule_alpha(alpha))
@@ -1185,5 +1323,49 @@ mod tests {
         assert_eq!(anim.opacity, 1.0);
         assert_eq!(anim.offset_y, 0.0);
         assert!(anim.last_tick.is_none());
+    }
+
+    #[test]
+    fn rtl_source_hitboxes_map_right_to_left_and_preserve_embedded_ltr() {
+        let img = image::RgbaImage::new(400, 100);
+        let ar_text = "مرحبا بالعالم";
+        let ar_para = scano_core::layout::paragraph_from_region(
+            vec![OcrLine {
+                bbox: RectF { x: 10., y: 10., w: 260., h: 24. },
+                text: ar_text.into(),
+                confidence: 0.99,
+            }],
+            &img,
+        )
+        .unwrap();
+        let boxes = &build_source_hitboxes(&[ar_para])[0];
+        assert_eq!(boxes.len(), ar_text.chars().count());
+        assert!(
+            boxes.first().unwrap().rect.x > boxes.last().unwrap().rect.x,
+            "first logical Arabic char must sit right of the last char"
+        );
+
+        let mixed = "السعر 123 USD";
+        let mixed_para = scano_core::layout::paragraph_from_region(
+            vec![OcrLine {
+                bbox: RectF { x: 10., y: 40., w: 260., h: 24. },
+                text: mixed.into(),
+                confidence: 0.99,
+            }],
+            &img,
+        )
+        .unwrap();
+        let mboxes = &build_source_hitboxes(std::slice::from_ref(&mixed_para))[0];
+        let idx_first_ar = 0;
+        let idx_1 = mixed.chars().position(|c| c == '1').unwrap();
+        let idx_3 = mixed.chars().position(|c| c == '3').unwrap();
+        let idx_u = mixed.chars().position(|c| c == 'U').unwrap();
+        let idx_d = mixed.chars().position(|c| c == 'D').unwrap();
+        // Arabic prefix sits to the right of the embedded LTR run "123 USD".
+        assert!(mboxes[idx_first_ar].rect.x > mboxes[idx_d].rect.x);
+        // Inside "123 USD", left-to-right order is preserved.
+        assert!(mboxes[idx_1].rect.x < mboxes[idx_3].rect.x);
+        assert!(mboxes[idx_3].rect.x < mboxes[idx_u].rect.x);
+        assert!(mboxes[idx_u].rect.x < mboxes[idx_d].rect.x);
     }
 }

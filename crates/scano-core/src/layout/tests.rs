@@ -866,3 +866,444 @@ fn doclayout_coherence_rejects_multi_bullet_and_size_jump() {
     ];
     assert!(is_region_structurally_coherent(&clean));
 }
+
+#[test]
+fn long_headings_and_long_bold_prefixes_are_not_truncated() {
+    let img = RgbaImage::from_pixel(640, 240, Rgba([255; 4]));
+
+    // 1. Very long Chinese explicit headings (>50 chars, 3 lines, no sentence period)
+    let zh_heading_lines = vec![
+        line(20., 20., 360., "一、面向超长跨语言文档截图识别场景的高"),
+        line(20., 46., 360., "精度版面还原与自适应字号排版引擎设计"),
+        line(20., 72., 340., "以及多核并行调度性能优化实践"),
+    ];
+    let zh_ps = cluster_lines_to_paragraphs(zh_heading_lines, &img);
+    assert_eq!(zh_ps.len(), 1);
+    assert!(zh_ps[0].source_text.chars().count() > 48);
+    assert_eq!(zh_ps[0].source_lines.len(), 3);
+    assert!(zh_ps[0].style.is_heading, "long 3-line CJK heading must be bold: {}", zh_ps[0].source_text);
+
+    // 2. Very long English ALL-CAPS & Chapter headings (>80 chars, 10+ words, 3 lines)
+    let en_allcaps = vec![
+        line(20., 20., 360., "HIGH-THROUGHPUT MULTILINGUAL DOCUMENT"),
+        line(20., 46., 360., "LAYOUT RECONSTRUCTION AND ADAPTIVE"),
+        line(20., 72., 360., "TYPOGRAPHY FOR REAL-TIME SCREENSHOT TRANSLATION"),
+    ];
+    let en_ps = cluster_lines_to_paragraphs(en_allcaps, &img);
+    assert_eq!(en_ps.len(), 1);
+    assert!(en_ps[0].source_text.chars().count() > 80);
+    assert!(en_ps[0].source_text.split_whitespace().count() >= 10);
+    assert!(en_ps[0].style.is_heading, "long 3-line ALL-CAPS heading must be bold: {}", en_ps[0].source_text);
+
+    // 3. Long bracketed heading without comma/period, long exclamatory/question headings
+    for h in [
+        "【核心架构升级】全面重构本地推理流水线并显著提升多语言超长小标题的识别与排版一致性体验",
+        "【Very Long Product Architecture Highlight Label】 Built for High-Throughput Multilingual Document Translation Without Latency",
+        "（二）关于在超长多栏网页截图中保持标题加粗层级一致并且消除孤字换行的系统性工程方案说明",
+        "1.2.3 How to Architect Reliable High-Throughput OCR Pipelines With v1.4.0 and Node.js Support Without Losing Layout Precision?",
+        "FINALLY HERE! A COMPLETE OVERHAUL OF OUR REAL-TIME MULTILINGUAL SCREENSHOT TRANSLATION ENGINE!",
+    ] {
+        assert!(is_explicit_heading_line(h), "expected long heading: {h}");
+    }
+
+    // 4. Long inline bracketed & colon bold prefixes (both source and translated)
+    let long_zh_prefix = "【面向高并发场景的超长中文自定义标签与说明前缀标题】这里紧跟一段完整的正文内容，用于验证超长标签不会被长度上限截断。";
+    assert!(has_strong_bold_prefix(long_zh_prefix));
+    assert!(render::translated_bold_prefix_end(long_zh_prefix).is_some());
+
+    let long_zh_colon = "面向跨平台多语言高并发截图识别场景的全新自适应排版与智能字号归一化引擎：这里是一段完整的中文正文说明。";
+    assert!(has_strong_bold_prefix(long_zh_colon));
+    assert!(render::translated_bold_prefix_end(long_zh_colon).is_some());
+
+    let long_en_colon = "Ultra-Quiet Energy-Saving LED Night Light With Dusk to Dawn Sensor & Adjustable Warm Brightness: Provides gentle illumination throughout the entire night without disturbing sleep.";
+    assert!(has_heading_prefix(long_en_colon));
+    assert!(has_strong_bold_prefix(long_en_colon));
+    assert!(render::translated_bold_prefix_end(long_en_colon).is_some());
+
+    // French guillemet headings and long sentence-case descriptive colon prefixes
+    assert!(is_explicit_heading_line("« Architecture de mise en page moderne : comment préserver la hiérarchie visuelle des sous-titres sur trois lignes ? »"));
+    assert!(has_heading_prefix("Long descriptive configuration title for offline multi-language verification: When a colon prefix exceeds forty characters, the renderer should still keep it bold."));
+    assert!(has_heading_prefix("Configuración avanzada para documentación técnica multilingüe: Cuando un título secundario supera los ochenta caracteres."));
+
+    // 5. has_body_sentence_period guards vs abbreviations/versions/numbering
+    for ok in [
+        "1. Introduction to Distributed Systems",
+        "1.2. Architecture Overview",
+        "Release v1.4.0 With Node.js Performance Boost",
+        "Dr. Smith Presents High-Speed OCR Tuning",
+        "A. Executive Summary",
+    ] {
+        assert!(!has_body_sentence_period(ok), "should not be sentence period: {ok}");
+    }
+    for body in [
+        "This is a normal long paragraph ending with a period.",
+        "First sentence ends here. Second sentence has no trailing period",
+        "这是一段带句号的普通长正文，用于验证不会被误判成整段加粗标题。",
+        "第一句已经结束了。第二句哪怕没有句末句号也不该整段加粗",
+        "普通长正文段落以分号结束；",
+    ] {
+        assert!(has_body_sentence_period(body), "expected sentence period guard: {body}");
+        assert!(!is_explicit_heading_line(body), "body prose must not be heading: {body}");
+    }
+
+    // 6. False-positive guards: URLs, timestamps, lowercase sentences, plain multi-line body
+    for non in [
+        "https://example.com/very/long/path/that/must/never/be/bold",
+        "12:30 meeting starts in conference room B with everyone",
+        "this is a very long lowercase sentence with a colon: and it must never become bold",
+        "When the user presses the save button in this application: the document is written to disk.",
+        "这是一段普通的没有标题特征的多行正文内容，即便没有句号也绝不应该仅因为字数较多就被误判成整段加粗标题",
+    ] {
+        assert!(!is_explicit_heading_line(non), "should not be heading: {non}");
+        assert!(!has_strong_bold_prefix(non), "should not be bold_prefix: {non}");
+    }
+}
+
+#[test]
+fn three_line_long_heading_renders_and_maps_selection_cleanly() {
+    let img = RgbaImage::from_pixel(460, 220, Rgba([255; 4]));
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![
+            OcrLine { bbox: RectF { x: 20., y: 20., w: 380., h: 28. }, text: "一、面向超长跨语言文档截图识别".into(), confidence: 1. },
+            OcrLine { bbox: RectF { x: 20., y: 54., w: 380., h: 28. }, text: "场景的高精度版面还原与自适应".into(), confidence: 1. },
+            OcrLine { bbox: RectF { x: 20., y: 88., w: 380., h: 28. }, text: "字号排版引擎设计及实践总结".into(), confidence: 1. },
+        ],
+        &img,
+    );
+    assert_eq!(ps.len(), 1);
+    assert!(ps[0].style.is_heading);
+    let tr = "面向超长跨语言文档截图识别场景的高精度版面还原与自适应字号排版引擎设计以及多核并行调度性能优化实践总结";
+    ps[0].translated_text = tr.into();
+
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+
+    let line_count = ps[0]
+        .glyph_hitboxes
+        .iter()
+        .map(|h| h.line_index)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert!(line_count >= 2, "expected multi-line wrap for long heading, got {line_count}");
+
+    let full = slice_selected_text(
+        &ps[0],
+        &TextSelection {
+            start_para_id: ps[0].id,
+            start_char_idx: 0,
+            end_para_id: ps[0].id,
+            end_char_idx: ps[0].glyph_hitboxes.len() - 1,
+        },
+    );
+    assert_eq!(full, Some(tr));
+}
+
+#[test]
+fn timestamp_quote_and_url_do_not_trigger_bold_prefix() {
+    for bad in [
+        "2026年12月30日12:30在测试环境完成全链路压测",
+        "Meeting starts at 12:30 in room B today",
+        "https://example.com/docs/layout",
+        "「読みやすさ」とは、行間と余白の調和を指します。",
+        "「核心概念」是指在分布式系统中保证一致性的机制。",
+    ] {
+        assert!(!has_strong_bold_prefix(bad), "should not be bold_prefix: {bad}");
+        assert!(render::translated_bold_prefix_end(bad).is_none(), "translated_bold_prefix_end must reject: {bad}");
+    }
+    // Timestamp followed by a real heading colon still matches the real colon after `12:30`.
+    let with_real = "2026年12月30日12:30 会议纪要：请所有研发成员准时参加评审。";
+    assert!(has_strong_bold_prefix(with_real));
+    let end = render::translated_bold_prefix_end(with_real).expect("should match second colon");
+    assert!(with_real[..end].ends_with('：'));
+}
+
+#[test]
+fn drop_cap_spacing_clamping_and_flags() {
+    let img = RgbaImage::from_pixel(520, 260, Rgba([255; 4]));
+    // Standalone Latin single-letter drop caps insert space.
+    let mut a_lines = vec![
+        OcrLine { bbox: RectF { x: 20., y: 20., w: 36., h: 60. }, text: "A".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 64., y: 22., w: 300., h: 18. }, text: "new generation of desktop tools".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 64., y: 46., w: 290., h: 18. }, text: "arrived without heavy overhead.".into(), confidence: 1. },
+    ];
+    let _ = absorb_drop_caps(&mut a_lines);
+    assert!(a_lines[0].text.starts_with("A new generation"), "got: {}", a_lines[0].text);
+
+    let mut i_lines = vec![
+        OcrLine { bbox: RectF { x: 20., y: 20., w: 22., h: 60. }, text: "I".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 50., y: 22., w: 300., h: 18. }, text: "believe clear typography matters".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 50., y: 46., w: 290., h: 18. }, text: "for every single reader today.".into(), confidence: 1. },
+    ];
+    let _ = absorb_drop_caps(&mut i_lines);
+    assert!(i_lines[0].text.starts_with("I believe clear"), "got: {}", i_lines[0].text);
+
+    // Tall drop cap whose bottom extends past a following paragraph must be clamped.
+    let split_lines = vec![
+        OcrLine { bbox: RectF { x: 20., y: 20., w: 40., h: 90. }, text: "W".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 68., y: 22., w: 320., h: 18. }, text: "hen paragraphs end early.".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 68., y: 46., w: 310., h: 18. }, text: "Next section begins cleanly.".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 20., y: 78., w: 360., h: 18. }, text: "Independent paragraph starts right here.".into(), confidence: 1. },
+    ];
+    let ps = cluster_lines_to_paragraphs(split_lines, &img);
+    assert!(ps.len() >= 2);
+    let dc_p = ps.iter().find(|p| p.style.drop_cap_rect.is_some()).expect("drop cap para");
+    assert_eq!(dc_p.style.align, TextAlign::Left);
+    assert!(!dc_p.style.align_explicit_center);
+    assert!(!dc_p.style.keep_top);
+    for other in &ps {
+        if other.id == dc_p.id {
+            continue;
+        }
+        assert!(
+            dc_p.source_bbox.bottom() <= other.source_bbox.y + 0.01,
+            "drop cap para overlapped next para: dc={:?}, other={:?}",
+            dc_p.source_bbox,
+            other.source_bbox
+        );
+    }
+}
+
+#[test]
+fn sort_lines_reading_order_handles_transitive_overlap_cycle() {
+    let mut lines = vec![
+        OcrLine { bbox: RectF { x: 300., y: 10., w: 80., h: 20. }, text: "C".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 10., y: 19., w: 80., h: 20. }, text: "B".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 150., y: 28., w: 80., h: 20. }, text: "A".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 10., y: 70., w: 80., h: 20. }, text: "D".into(), confidence: 1. },
+    ];
+    sort_lines_reading_order(&mut lines);
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts.last(), Some(&"D"));
+    assert_eq!(texts.len(), 4);
+}
+
+#[test]
+fn indented_code_block_does_not_preserve_fake_bullet_gutter() {
+    let mut img = white();
+    // Draw full-height glyphs simulating `pub` in `[20..44, 10..26]`.
+    for x in [22u32, 26, 30, 36, 40] {
+        for y in 11..25 {
+            img[(x, y)] = Rgba([20, 20, 20, 255]);
+        }
+    }
+    let code_lines = vec![
+        OcrLine { bbox: RectF { x: 20., y: 10., w: 240., h: 16. }, text: "pub fn translate_target() {".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 44., y: 32., w: 160., h: 16. }, text: "match lang {".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 44., y: 54., w: 180., h: 16. }, text: "_ => unreachable!()".into(), confidence: 1. },
+    ];
+    let p = make_paragraph(0, code_lines, &img);
+    assert!(!p.style.keep_top, "indented code must not set keep_top");
+    assert!(preserved_gutter(&p).is_none(), "indented code must not preserve `pub` gutter");
+    assert!(!has_preserved_hanging_bullet(&p));
+}
+
+#[test]
+fn effective_height_has_no_cliff_at_155_pitch_ratio() {
+    let img = RgbaImage::from_pixel(400, 140, Rgba([255; 4]));
+    let mk = |pitch: f32| {
+        make_paragraph(
+            0,
+            vec![
+                OcrLine { bbox: RectF { x: 20., y: 10., w: 260., h: 20. }, text: "Line one sample text".into(), confidence: 1. },
+                OcrLine { bbox: RectF { x: 20., y: 10. + pitch, w: 260., h: 20. }, text: "Line two sample text".into(), confidence: 1. },
+            ],
+            &img,
+        )
+        .style
+        .orig_font_size
+    };
+    let s_310 = mk(31.0);
+    let s_311 = mk(31.1);
+    assert!(
+        (s_310 - s_311).abs() < 0.25,
+        "font size jumped at pitch 31.0 vs 31.1: {s_310} vs {s_311}"
+    );
+}
+
+#[test]
+fn join_lines_smart_handles_hyphens_apostrophes_and_punct() {
+    let mk = |t: &str| OcrLine { bbox: RectF::default(), text: t.into(), confidence: 1. };
+    assert_eq!(join_lines_smart(&[mk("inter-"), mk("national")]), "international");
+    assert_eq!(join_lines_smart(&[mk("Self-"), mk("Hosted")]), "Self-Hosted");
+    assert_eq!(join_lines_smart(&[mk("l’"), mk("économie")]), "l’économie");
+    assert_eq!(join_lines_smart(&[mk("Hello"), mk(", world")]), "Hello, world");
+    assert_eq!(join_lines_smart(&[mk("你好，"), mk("世界")]), "你好，世界");
+    assert_eq!(join_lines_smart(&[mk("مرحبا"), mk("، بالعالم")]), "مرحبا، بالعالم");
+}
+
+#[test]
+fn list_prefixes_and_two_row_column_gutter() {
+    for marker in ["① 第一项", "・ 項目", "– dash item", "— emdash item", "✓ done"] {
+        assert!(is_hard_list_prefix(marker), "expected hard list prefix: {marker}");
+    }
+    let two_row_two_col = vec![
+        OcrLine { bbox: RectF { x: 10., y: 10., w: 120., h: 18. }, text: "Left col one".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 180., y: 10., w: 120., h: 18. }, text: "Right col one".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 10., y: 36., w: 120., h: 18. }, text: "Left col two".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 180., y: 36., w: 120., h: 18. }, text: "Right col two".into(), confidence: 1. },
+    ];
+    assert!(has_internal_column_gutter(&two_row_two_col));
+}
+
+#[test]
+fn balanced_english_heading_maps_space_split_selection_exactly() {
+    let img = RgbaImage::from_pixel(280, 140, Rgba([30, 30, 30, 255]));
+    let mut ps = cluster_lines_to_paragraphs(
+        vec![
+            OcrLine { bbox: RectF { x: 20., y: 20., w: 220., h: 30. }, text: "HELLO WORLD".into(), confidence: 1. },
+            OcrLine { bbox: RectF { x: 20., y: 56., w: 220., h: 30. }, text: "SYSTEM DESIGN".into(), confidence: 1. },
+        ],
+        &img,
+    );
+    let tr = "Hello World System Design";
+    ps[0].style.is_heading = true;
+    ps[0].translated_text = tr.into();
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    assert!(!ps[0].glyph_hitboxes.is_empty());
+    let first_idx = 0;
+    let last_idx = ps[0].glyph_hitboxes.len() - 1;
+    let sel_last = slice_selected_text(
+        &ps[0],
+        &TextSelection {
+            start_para_id: ps[0].id,
+            start_char_idx: last_idx,
+            end_para_id: ps[0].id,
+            end_char_idx: last_idx,
+        },
+    );
+    assert_eq!(sel_last, Some("n"), "last character byte offset drifted");
+    let sel_first = slice_selected_text(
+        &ps[0],
+        &TextSelection {
+            start_para_id: ps[0].id,
+            start_char_idx: first_idx,
+            end_para_id: ps[0].id,
+            end_char_idx: first_idx,
+        },
+    );
+    assert_eq!(sel_first, Some("H"));
+    let full = slice_selected_text(
+        &ps[0],
+        &TextSelection {
+            start_para_id: ps[0].id,
+            start_char_idx: first_idx,
+            end_para_id: ps[0].id,
+            end_char_idx: last_idx,
+        },
+    );
+    assert_eq!(full, Some(tr));
+}
+
+#[test]
+fn small_caption_is_not_inflated_above_orig_font_size() {
+    let img = RgbaImage::from_pixel(300, 80, Rgba([255; 4]));
+    let mut ps = vec![ParagraphBlock {
+        id: 0,
+        source_bbox: RectF { x: 10., y: 10., w: 120., h: 12. },
+        render_bbox: RectF { x: 10., y: 10., w: 120., h: 12. },
+        source_lines: vec![OcrLine { bbox: RectF { x: 10., y: 10., w: 120., h: 12. }, text: "small caption text here".into(), confidence: 1. }],
+        source_text: "small caption text here".into(),
+        translated_text: "这是一段非常非常长的图注文字说明".into(),
+        glyph_hitboxes: vec![],
+        style: ParagraphStyle {
+            orig_font_size: 8.5,
+            ..Default::default()
+        },
+    }];
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    assert!(ps[0].style.fitted_font_size <= 10.5, "caption inflated to {}", ps[0].style.fitted_font_size);
+}
+
+#[test]
+fn pill_buttons_with_border_gap_do_not_merge() {
+    let mut img = RgbaImage::from_pixel(400, 80, Rgba([255; 4]));
+    // Draw two separate dark bordered pills with white gap between them.
+    for x in 10..110 {
+        for y in 20..56 {
+            img[(x, y)] = Rgba([220, 60, 145, 255]);
+        }
+    }
+    for x in 126..226 {
+        for y in 20..56 {
+            img[(x, y)] = Rgba([30, 120, 220, 255]);
+        }
+    }
+    let lines = vec![
+        OcrLine { bbox: RectF { x: 20., y: 28., w: 80., h: 20. }, text: "Button A".into(), confidence: 1. },
+        OcrLine { bbox: RectF { x: 136., y: 28., w: 80., h: 20. }, text: "Button B".into(), confidence: 1. },
+    ];
+    let ps = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(ps.len(), 2, "distinct bordered pills must not merge");
+}
+
+#[test]
+fn xy_cut_sorts_three_column_paragraphs_with_banner() {
+    let img = RgbaImage::from_pixel(900, 320, Rgba([255; 4]));
+    let mk = |x: f32, y: f32, w: f32, h: f32, t: &str| OcrLine {
+        bbox: RectF { x, y, w, h },
+        text: t.into(),
+        confidence: 1.,
+    };
+    // Feed banner + 3 columns (each with heading + body paragraph) out of order.
+    let lines = vec![
+        mk(20., 20., 840., 36., "GLOBAL THREE-COLUMN BANNER TITLE"),
+        mk(320., 88., 220., 20., "Col 2 Heading"),
+        mk(620., 88., 220., 20., "Col 3 Heading"),
+        mk(20., 88., 220., 20., "Col 1 Heading"),
+        mk(20., 140., 220., 16., "First paragraph in column one."),
+        mk(320., 140., 220., 16., "First paragraph in column two."),
+        mk(620., 140., 220., 16., "First paragraph in column three."),
+        mk(20., 190., 220., 16., "Second paragraph in column one."),
+        mk(320., 190., 220., 16., "Second paragraph in column two."),
+        mk(620., 190., 220., 16., "Second paragraph in column three."),
+    ];
+    let ps = cluster_lines_to_paragraphs(lines, &img);
+    let texts: Vec<&str> = ps.iter().map(|p| p.source_text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "GLOBAL THREE-COLUMN BANNER TITLE",
+            "Col 1 Heading",
+            "First paragraph in column one.",
+            "Second paragraph in column one.",
+            "Col 2 Heading",
+            "First paragraph in column two.",
+            "Second paragraph in column two.",
+            "Col 3 Heading",
+            "First paragraph in column three.",
+            "Second paragraph in column three.",
+        ]
+    );
+
+    // Also verify a bottom footnote bridging col 1 + col 2 (not col 3) still keeps col 1 before col 2.
+    let mut bridged = vec![
+        mk(20., 20., 840., 36., "GLOBAL THREE-COLUMN BANNER TITLE"),
+        mk(320., 88., 220., 20., "Col 2 Heading"),
+        mk(620., 88., 220., 20., "Col 3 Heading"),
+        mk(20., 88., 220., 20., "Col 1 Heading"),
+        mk(20., 140., 220., 16., "First paragraph in column one."),
+        mk(320., 140., 220., 16., "First paragraph in column two."),
+        mk(620., 140., 220., 16., "First paragraph in column three."),
+        mk(20., 200., 520., 16., "Footnote bridging columns one and two."),
+    ];
+    let ps2 = cluster_lines_to_paragraphs(std::mem::take(&mut bridged), &img);
+    let texts2: Vec<&str> = ps2.iter().map(|p| p.source_text.as_str()).collect();
+    assert_eq!(
+        texts2,
+        vec![
+            "GLOBAL THREE-COLUMN BANNER TITLE",
+            "Col 1 Heading",
+            "First paragraph in column one.",
+            "Col 2 Heading",
+            "First paragraph in column two.",
+            "Footnote bridging columns one and two.",
+            "Col 3 Heading",
+            "First paragraph in column three.",
+        ]
+    );
+}

@@ -1024,51 +1024,352 @@ fn is_leaf_text_kind(kind: &str) -> bool {
     )
 }
 
-/// Recursively partitions regions across non-overlapping vertical column gutters (supports 2, 3, or N columns)
-/// so multi-column newspapers/magazines read left-column top-to-bottom, then middle, then right.
-fn sort_regions_reading_order(regions: &mut [OcrRegionResult]) {
+fn find_vertical_cut(regions: &[OcrRegionResult]) -> Option<f32> {
     if regions.len() <= 1 {
-        return;
+        return None;
     }
-    // Collect candidate vertical split lines between sorted right/left edges.
-    let mut intervals: Vec<(f32, f32)> = regions.iter().map(|r| (r.bbox.x, r.bbox.right())).collect();
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut split_x: Option<f32> = None;
+    let mut intervals: Vec<(f32, f32)> = regions
+        .iter()
+        .map(|r| (r.bbox.x, r.bbox.right()))
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     let mut best_gap = 0.0_f32;
+    let mut split_x: Option<f32> = None;
     let mut cur_max_r = intervals[0].1;
-    for iv in &intervals[1..] {
-        if iv.0 > cur_max_r {
-            let gap = iv.0 - cur_max_r;
-            let mid = (cur_max_r + iv.0) * 0.5;
+    for &(left, right) in &intervals[1..] {
+        if left > cur_max_r {
+            let gap = left - cur_max_r;
+            let mid = (cur_max_r + left) * 0.5;
             let left_cnt = regions.iter().filter(|r| r.bbox.right() <= mid).count();
             let right_cnt = regions.iter().filter(|r| r.bbox.x >= mid).count();
-            if left_cnt >= 2 && right_cnt >= 2 && gap > best_gap {
+            if left_cnt >= 1
+                && right_cnt >= 1
+                && left_cnt + right_cnt == regions.len()
+                && gap > best_gap
+            {
                 best_gap = gap;
                 split_x = Some(mid);
             }
         }
-        cur_max_r = cur_max_r.max(iv.1);
+        cur_max_r = cur_max_r.max(right);
     }
-    if let Some(mid) = split_x {
+    split_x
+}
+
+fn find_horizontal_cut(regions: &[OcrRegionResult]) -> Option<f32> {
+    if regions.len() <= 1 {
+        return None;
+    }
+    let mut intervals: Vec<(f32, f32)> = regions
+        .iter()
+        .map(|r| (r.bbox.y, r.bbox.bottom()))
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    // Prefer the horizontal cut that peels off a small cross-column bridge (top banner
+    // or bottom footnote) so the largest remaining partition unlocks a vertical column cut.
+    let mut cur_max_b = intervals[0].1;
+    let mut first_cut: Option<f32> = None;
+    let mut best_unlock: Option<(usize, f32)> = None;
+    for &(top, bottom) in &intervals[1..] {
+        if top > cur_max_b {
+            let mid = (cur_max_b + top) * 0.5;
+            let (upper, lower): (Vec<_>, Vec<_>) = regions
+                .iter()
+                .cloned()
+                .partition(|r| r.bbox.bottom() <= mid);
+            if !upper.is_empty()
+                && !lower.is_empty()
+                && upper.len() + lower.len() == regions.len()
+            {
+                if first_cut.is_none() {
+                    first_cut = Some(mid);
+                }
+                let mut unlocked = 0usize;
+                if find_vertical_cut(&upper).is_some() {
+                    unlocked = unlocked.max(upper.len());
+                }
+                if find_vertical_cut(&lower).is_some() {
+                    unlocked = unlocked.max(lower.len());
+                }
+                if unlocked > 0 && best_unlock.is_none_or(|(bl, _)| unlocked > bl) {
+                    best_unlock = Some((unlocked, mid));
+                }
+            }
+        }
+        cur_max_b = cur_max_b.max(bottom);
+    }
+    best_unlock.map(|(_, m)| m).or(first_cut)
+}
+
+/// Assigns deterministic integer horizontal band indices via a vertical sweep,
+/// guaranteeing a strict weak ordering for Rust's driftsort.
+fn assign_band_indices(rects: &[RectF]) -> Vec<usize> {
+    if rects.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..rects.len()).collect();
+    order.sort_by(|&a, &b| {
+        let cy_a = rects[a].y + rects[a].h * 0.5;
+        let cy_b = rects[b].y + rects[b].h * 0.5;
+        cy_a.total_cmp(&cy_b)
+            .then_with(|| rects[a].y.total_cmp(&rects[b].y))
+            .then_with(|| rects[a].x.total_cmp(&rects[b].x))
+    });
+    let mut bands = vec![0usize; rects.len()];
+    let mut band_idx = 0usize;
+    let first = rects[order[0]];
+    let mut band_top = first.y;
+    let mut band_bottom = first.bottom();
+    let mut band_min_h = first.h.max(1.0);
+    bands[order[0]] = 0;
+    for &idx in &order[1..] {
+        let b = rects[idx];
+        let ov_y = (band_bottom.min(b.bottom()) - band_top.max(b.y)).max(0.0);
+        let min_h = band_min_h.min(b.h.max(1.0));
+        if ov_y >= 0.45 * min_h {
+            bands[idx] = band_idx;
+            band_top = band_top.min(b.y);
+            band_bottom = band_bottom.max(b.bottom());
+            band_min_h = band_min_h.min(b.h.max(1.0));
+        } else {
+            band_idx += 1;
+            bands[idx] = band_idx;
+            band_top = b.y;
+            band_bottom = b.bottom();
+            band_min_h = b.h.max(1.0);
+        }
+    }
+    bands
+}
+
+fn is_rtl_script_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+    )
+}
+
+fn sort_ocr_lines_reading_order(lines: &mut [OcrLine]) {
+    if lines.len() <= 1 {
+        return;
+    }
+    let rects: Vec<RectF> = lines.iter().map(|l| l.bbox).collect();
+    let bands = assign_band_indices(&rects);
+    let max_band = bands.iter().copied().max().unwrap_or(0);
+    let mut band_rtl = vec![false; max_band + 1];
+    for b in 0..=max_band {
+        let mut rtl = 0usize;
+        let mut ltr = 0usize;
+        for (i, l) in lines.iter().enumerate() {
+            if bands[i] != b {
+                continue;
+            }
+            for c in l.text.chars() {
+                if is_rtl_script_char(c) {
+                    rtl += 1;
+                } else if c.is_alphabetic() {
+                    ltr += 1;
+                }
+            }
+        }
+        band_rtl[b] = rtl > 0 && rtl >= ltr;
+    }
+    let mut keyed: Vec<(usize, OcrLine)> = lines
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, l)| (bands[i], l))
+        .collect();
+    keyed.sort_by(|(ba, a), (bb, b)| {
+        ba.cmp(bb).then_with(|| {
+            if band_rtl[*ba] {
+                b.bbox
+                    .x
+                    .total_cmp(&a.bbox.x)
+                    .then_with(|| a.bbox.y.total_cmp(&b.bbox.y))
+            } else {
+                a.bbox
+                    .x
+                    .total_cmp(&b.bbox.x)
+                    .then_with(|| a.bbox.y.total_cmp(&b.bbox.y))
+            }
+        })
+    });
+    for (dst, (_, src)) in lines.iter_mut().zip(keyed) {
+        *dst = src;
+    }
+}
+
+/// Deterministic recursive XY-Cut supporting full-width banners/titles above or below
+/// 2/3/N columns (including single-region columns), falling back to a band-indexed
+/// strict total order when overlapping boxes prevent a clean cut.
+fn sort_regions_reading_order(regions: &mut [OcrRegionResult]) {
+    if regions.len() <= 1 {
+        return;
+    }
+    // Check vertical column gutters first: full-width headers/footers span the gutter
+    // so they prevent a vertical cut and automatically trigger the horizontal cut below;
+    // once peeled off, column bodies split cleanly into vertical columns (even when
+    // paragraph vertical gaps exceed the column gutter).
+    if let Some(mid_x) = find_vertical_cut(regions) {
         let (mut left, mut right): (Vec<_>, Vec<_>) = regions
             .iter()
             .cloned()
-            .partition(|r| r.bbox.right() <= mid);
+            .partition(|r| r.bbox.right() <= mid_x);
         sort_regions_reading_order(&mut left);
         sort_regions_reading_order(&mut right);
         left.extend(right);
         regions.clone_from_slice(&left);
+    } else if let Some(mid_y) = find_horizontal_cut(regions) {
+        let (mut top, mut bottom): (Vec<_>, Vec<_>) = regions
+            .iter()
+            .cloned()
+            .partition(|r| r.bbox.bottom() <= mid_y);
+        sort_regions_reading_order(&mut top);
+        sort_regions_reading_order(&mut bottom);
+        top.extend(bottom);
+        regions.clone_from_slice(&top);
     } else {
-        regions.sort_by(|a, b| {
-            let ov_y = (a.bbox.bottom().min(b.bbox.bottom()) - a.bbox.y.max(b.bbox.y)).max(0.0);
-            let min_h = a.bbox.h.min(b.bbox.h).max(1.0);
-            if ov_y >= 0.45 * min_h {
-                a.bbox.x.total_cmp(&b.bbox.x)
-            } else {
-                a.bbox.y.total_cmp(&b.bbox.y).then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
-            }
+        let rects: Vec<RectF> = regions.iter().map(|r| r.bbox).collect();
+        let bands = assign_band_indices(&rects);
+        let mut keyed: Vec<(usize, OcrRegionResult)> = regions
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, r)| (bands[i], r))
+            .collect();
+        keyed.sort_by(|(ba, a), (bb, b)| {
+            ba.cmp(bb)
+                .then_with(|| a.bbox.x.total_cmp(&b.bbox.x))
+                .then_with(|| a.bbox.y.total_cmp(&b.bbox.y))
         });
+        for (dst, (_, src)) in regions.iter_mut().zip(keyed) {
+            *dst = src;
+        }
     }
+}
+
+fn is_drop_cap_candidate_line(line: &OcrLine) -> bool {
+    let trimmed = line.text.trim();
+    let mut chars = trimmed.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none() && ch.is_alphanumeric() && line.bbox.w <= line.bbox.h.max(1.0) * 1.6
+}
+
+fn is_body_leaf_kind(kind: &str) -> bool {
+    matches!(kind, "text" | "abstract" | "aside_text" | "footnote")
+}
+
+fn bucket_body_metrics(lines: &[OcrLine]) -> Option<(f32, RectF)> {
+    let multi_hs: Vec<f32> = lines
+        .iter()
+        .filter(|l| l.text.trim().chars().count() >= 2 && l.bbox.h > 0.0)
+        .map(|l| l.bbox.h)
+        .collect();
+    if multi_hs.len() < 2 {
+        return None;
+    }
+    let mut hs = multi_hs;
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let med_h = hs[hs.len() / 2].max(1.0);
+    let top_line = lines
+        .iter()
+        .filter(|l| l.text.trim().chars().count() >= 2)
+        .min_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then_with(|| a.bbox.x.total_cmp(&b.bbox.x)))?;
+    Some((med_h, top_line.bbox))
+}
+
+fn find_drop_cap_target_bucket(
+    dc: RectF,
+    buckets: &[(&LayoutCandidate, Vec<OcrLine>)],
+    skip_idx: Option<usize>,
+    min_height_ratio: f32,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, (cand, rlines)) in buckets.iter().enumerate() {
+        if skip_idx == Some(i) || !is_body_leaf_kind(&cand.kind) {
+            continue;
+        }
+        let Some((med_h, top_bbox)) = bucket_body_metrics(rlines) else {
+            continue;
+        };
+        if dc.h < med_h * min_height_ratio {
+            continue;
+        }
+        let gap_x = top_bbox.x - dc.right();
+        let dy_top = (dc.y - top_bbox.y).abs();
+        if gap_x < -med_h * 0.6 || gap_x > med_h * 1.5 {
+            continue;
+        }
+        if dy_top > med_h * 1.2 || dc.bottom() < top_bbox.y + med_h * 0.5 || dc.y > top_bbox.bottom() {
+            continue;
+        }
+        let dist = gap_x.max(0.0) + dy_top;
+        if best.is_none_or(|(_, bd)| dist < bd) {
+            best = Some((i, dist));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn union_rect(a: RectF, b: RectF) -> RectF {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    RectF {
+        x,
+        y,
+        w: a.right().max(b.right()) - x,
+        h: a.bottom().max(b.bottom()) - y,
+    }
+}
+
+/// Clusters unassigned lines by local proximity so opposite-corner unassigned lines
+/// never fuse into a single page-spanning bbox that blocks XY-Cut.
+fn cluster_unassigned_lines(lines: Vec<OcrLine>) -> Vec<Vec<OcrLine>> {
+    if lines.len() <= 1 {
+        return if lines.is_empty() { vec![] } else { vec![lines] };
+    }
+    let mut hs: Vec<f32> = lines.iter().map(|l| l.bbox.h.max(1.0)).collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let med_h = hs[hs.len() / 2];
+    let tol_x = (med_h * 2.5).max(36.0);
+    let tol_y = (med_h * 2.0).max(28.0);
+    let n = lines.len();
+    let mut visited = vec![false; n];
+    let mut groups = Vec::new();
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![start];
+        let mut group = Vec::new();
+        while let Some(u) = stack.pop() {
+            group.push(lines[u].clone());
+            let a = lines[u].bbox;
+            for v in 0..n {
+                if visited[v] {
+                    continue;
+                }
+                let b = lines[v].bbox;
+                let gx = (b.x - a.right()).max(a.x - b.right()).max(0.0);
+                let gy = (b.y - a.bottom()).max(a.y - b.bottom()).max(0.0);
+                if gx <= tol_x && gy <= tol_y {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        groups.push(group);
+    }
+    groups
 }
 
 fn build_layout_regions(
@@ -1082,7 +1383,8 @@ fn build_layout_regions(
         .iter()
         .map(|c| (c, Vec::new()))
         .collect();
-    let mut assigned = 0usize;
+    let mut leaf_assigned = 0usize;
+    let mut total_assigned = 0usize;
     let mut unassigned = Vec::new();
     for line in lines {
         // Prefer compact leaf text boxes over enclosing container boxes (e.g. `table`).
@@ -1092,10 +1394,11 @@ fn build_layout_regions(
                 .enumerate()
                 .filter(|(_, (c, _))| !leaf_only || is_leaf_text_kind(&c.kind))
                 .map(|(i, (c, _))| (i, overlap_ratio(line.bbox, c.bbox), (c.bbox.w * c.bbox.h).max(1.0), c.score))
-                .filter(|&(_, ratio, _, _)| ratio >= 0.45)
+                .filter(|&(_, ratio, _, _)| ratio >= 0.50)
                 .max_by(|a, b| {
-                    // Within 0.08 coverage, prefer tighter (smaller area) box, then higher score.
-                    if (a.1 - b.1).abs() <= 0.08 {
+                    // Within 0.15 coverage, prefer tighter (smaller area) box to avoid
+                    // wide cross-column boxes absorbing neighboring column lines.
+                    if (a.1 - b.1).abs() <= 0.15 {
                         b.2.total_cmp(&a.2).then_with(|| a.3.total_cmp(&b.3))
                     } else {
                         a.1.total_cmp(&b.1)
@@ -1103,9 +1406,13 @@ fn build_layout_regions(
                 })
                 .map(|(i, _, _, _)| i)
         };
-        if let Some(idx) = pick(true).or_else(|| pick(false)) {
+        if let Some(idx) = pick(true) {
             buckets[idx].1.push(line.clone());
-            assigned += 1;
+            leaf_assigned += 1;
+            total_assigned += 1;
+        } else if let Some(idx) = pick(false) {
+            buckets[idx].1.push(line.clone());
+            total_assigned += 1;
         } else {
             unassigned.push(line.clone());
         }
@@ -1113,28 +1420,64 @@ fn build_layout_regions(
     let leaf_cnt = candidates.iter().filter(|c| is_leaf_text_kind(&c.kind)).count();
     let container_cnt = candidates.len() - leaf_cnt;
     eprintln!(
-        "[scano-ocr] layout=ok elements={} (leaf={} container={}) assigned={}/{} unassigned={}",
+        "[scano-ocr] layout=ok elements={} (leaf={} container={}) leaf_assigned={}/{} total_assigned={} unassigned={}",
         candidates.len(),
         leaf_cnt,
         container_cnt,
-        assigned,
+        leaf_assigned,
         lines.len(),
+        total_assigned,
         unassigned.len()
     );
-    // Require layout regions to cover at least 70% of detected lines; otherwise fall back
-    // to geometric clustering so screenshots of non-document UI are never fragmented.
-    if assigned * 10 < lines.len() * 7 {
+    // Require LEAF text regions (excluding containers like `table`) to cover at least
+    // 70% of detected lines; otherwise fall back to geometric clustering.
+    if leaf_assigned * 10 < lines.len() * 7 {
         return Vec::new();
     }
+    // Re-attach isolated oversized drop-cap initials from `unassigned` into their
+    // adjacent multi-line body text bucket so DocLayout never splits them apart.
+    let mut still_unassigned = Vec::with_capacity(unassigned.len());
+    for line in unassigned {
+        if is_drop_cap_candidate_line(&line)
+            && let Some(target_idx) = find_drop_cap_target_bucket(line.bbox, &buckets, None, 1.45)
+        {
+            buckets[target_idx].1.push(line);
+        } else {
+            still_unassigned.push(line);
+        }
+    }
+    // Also merge standalone 1-char tall drop-cap buckets into adjacent body buckets.
+    let mut moves: Vec<(usize, usize)> = Vec::new();
+    for (i, (_, rlines)) in buckets.iter().enumerate() {
+        if rlines.len() == 1 && is_drop_cap_candidate_line(&rlines[0]) {
+            if let Some(target_idx) =
+                find_drop_cap_target_bucket(rlines[0].bbox, &buckets, Some(i), 1.55)
+            {
+                moves.push((i, target_idx));
+            }
+        }
+    }
+    for (src, dst) in moves {
+        if src == dst || buckets[src].1.len() != 1 {
+            continue;
+        }
+        let dc_line = buckets[src].1.pop().unwrap();
+        buckets[dst].1.push(dc_line);
+    }
+
     let mut regions: Vec<OcrRegionResult> = Vec::new();
     for (cand, mut rlines) in buckets {
         if rlines.is_empty() {
             continue;
         }
-        rlines.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
+        sort_ocr_lines_reading_order(&mut rlines);
+        let bbox = rlines
+            .iter()
+            .map(|l| l.bbox)
+            .fold(cand.bbox, union_rect);
         let source_text = join_ocr_lines(&rlines);
         regions.push(OcrRegionResult {
-            bbox: cand.bbox,
+            bbox,
             source_text,
             translated_text: None,
             lines: rlines,
@@ -1143,30 +1486,21 @@ fn build_layout_regions(
             layout_score: Some(cand.score),
         });
     }
-    // Group all uncovered lines into a single "unassigned" bucket so the caller
-    // clusters continuous uncovered lines together instead of shattering them.
-    if !unassigned.is_empty() {
-        unassigned.sort_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y).then(a.bbox.x.total_cmp(&b.bbox.x)));
-        let bbox = unassigned
+    // Group continuous uncovered lines locally so distant uncovered lines never form
+    // a page-spanning bbox that breaks XY-Cut reading order.
+    for mut group in cluster_unassigned_lines(still_unassigned) {
+        sort_ocr_lines_reading_order(&mut group);
+        let bbox = group
             .iter()
             .map(|l| l.bbox)
-            .reduce(|a, b| {
-                let x = a.x.min(b.x);
-                let y = a.y.min(b.y);
-                RectF {
-                    x,
-                    y,
-                    w: a.right().max(b.right()) - x,
-                    h: a.bottom().max(b.bottom()) - y,
-                }
-            })
+            .reduce(union_rect)
             .unwrap_or_default();
-        let source_text = join_ocr_lines(&unassigned);
+        let source_text = join_ocr_lines(&group);
         regions.push(OcrRegionResult {
             bbox,
             source_text,
             translated_text: None,
-            lines: unassigned,
+            lines: group,
             line_height: None,
             layout_kind: Some("unassigned".into()),
             layout_score: None,
@@ -1182,10 +1516,60 @@ fn is_no_space_ocr_char(c: char) -> bool {
         0x4E00..=0x9FFF
             | 0x3400..=0x4DBF
             | 0xF900..=0xFAFF
+            | 0x20000..=0x2EBEF
             | 0x3040..=0x30FF
             | 0x31F0..=0x31FF
+            | 0xFF66..=0xFF9F
             | 0x0E00..=0x0EFF
+            | 0x1000..=0x109F
             | 0x1780..=0x17FF
+    )
+}
+
+fn is_cjk_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '！' | '？' | '；' | '：' | '、' | '”' | '“' | '）' | '（' | '】' | '【'
+            | '》' | '《' | '」' | '「' | '』' | '『' | '—' | '…' | '·' | '・' | '～' | '〜'
+    )
+}
+
+fn is_no_space_before_char(c: char) -> bool {
+    matches!(
+        c,
+        ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%' | '،' | '؛' | '؟'
+            | '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】' | '》' | '」' | '』'
+    )
+}
+
+fn is_no_space_after_char(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | '（' | '【' | '《' | '「' | '『' | '“' | '‘')
+}
+
+fn is_compound_hyphen_prefix(prefix_lower: &str) -> bool {
+    matches!(
+        prefix_lower,
+        "well"
+            | "self"
+            | "non"
+            | "co"
+            | "ex"
+            | "all"
+            | "half"
+            | "high"
+            | "low"
+            | "long"
+            | "short"
+            | "full"
+            | "part"
+            | "real"
+            | "open"
+            | "cross"
+            | "up"
+            | "e"
+            | "t"
+            | "u"
+            | "x"
     )
 }
 
@@ -1197,8 +1581,66 @@ fn join_ocr_lines(lines: &[OcrLine]) -> String {
             continue;
         }
         if !out.is_empty() {
-            let no_space = out.chars().last().is_some_and(is_no_space_ocr_char)
-                && seg.chars().next().is_some_and(is_no_space_ocr_char);
+            let next_first = seg.chars().next();
+            let last = out.chars().last();
+            // Soft hyphen at end of line always joins directly without the hyphen.
+            if last == Some('\u{00AD}') {
+                out.pop();
+                out.push_str(seg);
+                continue;
+            }
+            // Hard hyphen line break: `inter-\nnational` -> `international`,
+            // while preserving compounds (`well-known`, `self-driving`, `E-Mail`, `10-20`).
+            if matches!(last, Some('-' | '\u{2010}' | '\u{2011}'))
+                && let Some(nc) = next_first
+            {
+                let before_hyphen = out[..out.len() - last.unwrap().len_utf8()].chars().last();
+                if before_hyphen.is_some_and(|c| c.is_ascii_digit()) && nc.is_ascii_digit() {
+                    out.push_str(seg);
+                    continue;
+                }
+                if before_hyphen.is_some_and(|c| c.is_alphabetic() && !is_no_space_ocr_char(c))
+                    && nc.is_alphabetic()
+                    && !is_no_space_ocr_char(nc)
+                {
+                    let without_h = &out[..out.len() - last.unwrap().len_utf8()];
+                    let prev_word = without_h
+                        .rsplit(|c: char| !c.is_alphabetic())
+                        .next()
+                        .unwrap_or("");
+                    let keep_hyphen = nc.is_uppercase()
+                        || prev_word.chars().count() <= 1
+                        || is_compound_hyphen_prefix(&prev_word.to_ascii_lowercase());
+                    if !keep_hyphen {
+                        out.pop();
+                    }
+                    out.push_str(seg);
+                    continue;
+                }
+            }
+            // French/Italian/English apostrophe elision: `l’\néconomie` -> `l’économie`.
+            if matches!(last, Some('\'' | '\u{2019}'))
+                && let Some(nc) = next_first
+            {
+                let before_ap = out[..out.len() - last.unwrap().len_utf8()].chars().last();
+                if before_ap.is_some_and(|c| c.is_alphabetic() && !is_no_space_ocr_char(c))
+                    && nc.is_alphabetic()
+                    && !is_no_space_ocr_char(nc)
+                {
+                    out.push_str(seg);
+                    continue;
+                }
+            }
+            let no_space = match (last, next_first) {
+                (Some(l), Some(n)) => {
+                    is_no_space_after_char(l)
+                        || is_no_space_before_char(n)
+                        || is_cjk_punct(l)
+                        || is_cjk_punct(n)
+                        || (is_no_space_ocr_char(l) && is_no_space_ocr_char(n))
+                }
+                _ => false,
+            };
             if !no_space {
                 out.push(' ');
             }
@@ -1933,5 +2375,141 @@ mod tests {
         assert_eq!(pe_machine_from_bytes(&pe), Some(0x8664));
         pe[0x44..0x46].copy_from_slice(&0xAA64u16.to_le_bytes());
         assert_eq!(pe_machine_from_bytes(&pe), Some(0xAA64));
+    }
+
+    fn make_region(label: &str, x: f32, y: f32, w: f32, h: f32) -> OcrRegionResult {
+        OcrRegionResult {
+            bbox: RectF { x, y, w, h },
+            source_text: label.into(),
+            translated_text: None,
+            lines: Vec::new(),
+            line_height: None,
+            layout_kind: Some("text".into()),
+            layout_score: Some(0.9),
+        }
+    }
+
+    fn make_line(text: &str, x: f32, y: f32, w: f32, h: f32) -> OcrLine {
+        OcrLine {
+            bbox: RectF { x, y, w, h },
+            text: text.into(),
+            confidence: 0.99,
+        }
+    }
+
+    #[test]
+    fn xy_cut_banner_three_cols_and_single_region_col() {
+        // Full-width title + 3 columns where col2 has only ONE tall region, plus aligned row gaps.
+        let mut regions = vec![
+            make_region("c3p2", 420., 160., 180., 80.),
+            make_region("c1p1", 0., 60., 180., 80.),
+            make_region("footer", 0., 260., 600., 30.),
+            make_region("c2p1", 210., 60., 180., 180.),
+            make_region("title", 0., 0., 600., 40.),
+            make_region("c3p1", 420., 60., 180., 80.),
+            make_region("c1p2", 0., 160., 180., 80.),
+        ];
+        sort_regions_reading_order(&mut regions);
+        let order: Vec<&str> = regions.iter().map(|r| r.source_text.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["title", "c1p1", "c1p2", "c2p1", "c3p1", "c3p2", "footer"]
+        );
+    }
+
+    #[test]
+    fn band_sort_is_total_order_on_overlapping_cycle() {
+        // Classic cyclic overlap pattern that panics pairwise overlap comparators.
+        let mut regions = vec![
+            make_region("A", 100., 0., 50., 20.),
+            make_region("B", 50., 10., 50., 20.),
+            make_region("C", 0., 20., 50., 20.),
+            make_region("D", 150., 5., 50., 20.),
+            make_region("E", 20., 15., 50., 20.),
+        ];
+        // Duplicate several times to exercise driftsort paths with overlapping boxes.
+        let base = regions.clone();
+        for _ in 0..8 {
+            regions.extend(base.clone());
+        }
+        sort_regions_reading_order(&mut regions);
+        assert_eq!(regions.len(), 45);
+        // Same-band RTL lines sort right-to-left while preserving strict weak order.
+        let mut rtl_lines = vec![
+            make_line("بالعالم", 10., 10., 80., 20.),
+            make_line("مرحبا", 110., 12., 70., 20.),
+        ];
+        sort_ocr_lines_reading_order(&mut rtl_lines);
+        assert_eq!(rtl_lines[0].text, "مرحبا");
+        assert_eq!(rtl_lines[1].text, "بالعالم");
+    }
+
+    #[test]
+    fn build_layout_regions_counts_only_leaf_coverage() {
+        let lines = vec![
+            make_line("r1", 10., 10., 100., 20.),
+            make_line("r2", 10., 40., 100., 20.),
+            make_line("r3", 10., 70., 100., 20.),
+            make_line("r4", 10., 100., 100., 20.),
+        ];
+        // Only a giant container `table` box covers lines -> leaf coverage is 0% -> fallback.
+        let table_only = vec![LayoutCandidate {
+            bbox: RectF { x: 0., y: 0., w: 200., h: 200. },
+            kind: "table".into(),
+            score: 0.95,
+        }];
+        assert!(build_layout_regions(&lines, &table_only).is_empty());
+
+        // Leaf `text` covers 3/4 (75% >= 70%) -> accepted.
+        let leaf_ok = vec![LayoutCandidate {
+            bbox: RectF { x: 0., y: 0., w: 150., h: 95. },
+            kind: "text".into(),
+            score: 0.90,
+        }];
+        assert!(!build_layout_regions(&lines, &leaf_ok).is_empty());
+    }
+
+    #[test]
+    fn build_layout_regions_attaches_unassigned_drop_cap() {
+        let lines = vec![
+            make_line("T", 10., 10., 36., 48.), // unassigned drop cap
+            make_line("he quick brown", 52., 12., 180., 18.),
+            make_line("fox jumps over", 52., 34., 180., 18.),
+            make_line("the lazy dog.", 10., 56., 222., 18.),
+        ];
+        let cands = vec![LayoutCandidate {
+            bbox: RectF { x: 50., y: 10., w: 190., h: 68. },
+            kind: "text".into(),
+            score: 0.92,
+        }];
+        let regions = build_layout_regions(&lines, &cands);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].lines.len(), 4);
+        assert_eq!(regions[0].lines[0].text, "T");
+    }
+
+    #[test]
+    fn join_ocr_lines_multilingual_hyphen_and_punct() {
+        let j = |parts: &[&str]| {
+            let ls: Vec<OcrLine> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| make_line(t, 0., i as f32 * 20., 100., 18.))
+                .collect();
+            join_ocr_lines(&ls)
+        };
+        assert_eq!(j(&["inter-", "national"]), "international");
+        assert_eq!(j(&["soft\u{00AD}", "hyphen"]), "softhyphen");
+        assert_eq!(j(&["well-", "known"]), "well-known");
+        assert_eq!(j(&["self-", "driving"]), "self-driving");
+        assert_eq!(j(&["E-", "Mail"]), "E-Mail");
+        assert_eq!(j(&["10-", "20"]), "10-20");
+        assert_eq!(j(&["l’", "économie"]), "l’économie");
+        assert_eq!(j(&["d'", "accord"]), "d'accord");
+        assert_eq!(j(&["你好，", "世界"]), "你好，世界");
+        assert_eq!(j(&["Hello", ", world"]), "Hello, world");
+        assert_eq!(j(&["مرحبا", "، بالعالم"]), "مرحبا، بالعالم");
+        assert_eq!(j(&["Hello", "world"]), "Hello world");
+        assert_eq!(j(&["你好", "世界"]), "你好世界");
     }
 }
