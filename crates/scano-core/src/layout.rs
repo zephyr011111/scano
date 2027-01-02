@@ -1383,11 +1383,129 @@ pub fn cluster_lines_to_paragraphs(mut lines: Vec<OcrLine>, img: &RgbaImage) -> 
         let id = paragraphs.len() as u32;
         paragraphs.push(make_paragraph(id, vec![vl], img));
     }
+    for p in &mut paragraphs {
+        detect_missed_drop_cap(p, img);
+    }
     sort_paragraphs_xy_cut(&mut paragraphs);
     for (id, p) in paragraphs.iter_mut().enumerate() {
         p.id = id as u32;
     }
     paragraphs
+}
+
+/// Detects an editorial drop cap that DBNet missed completely by inspecting the
+/// rectangular left-side notch created when lines 0..k (k in 2..=4) are indented
+/// relative to the following full-width body lines k..n.
+fn detect_missed_drop_cap(p: &mut ParagraphBlock, img: &RgbaImage) {
+    if p.style.drop_cap_rect.is_some() || p.style.is_vertical || p.source_lines.len() < 3 {
+        return;
+    }
+    let lines = &p.source_lines;
+    let body_h = median_value(lines.iter().map(|l| l.bbox.h).collect()).max(6.0);
+    // Find the first transition where lines 0..k share an indented left margin and
+    // lines k..n return cleanly to a left-aligned body margin.
+    let mut best: Option<(usize, f32, f32)> = None;
+    for k in 2..=4.min(lines.len() - 1) {
+        let top_min_x = lines[..k].iter().map(|l| l.bbox.x).fold(f32::INFINITY, f32::min);
+        let top_max_x = lines[..k].iter().map(|l| l.bbox.x).fold(f32::NEG_INFINITY, f32::max);
+        if top_max_x - top_min_x > 0.75 * body_h {
+            continue;
+        }
+        let body_xs: Vec<f32> = lines[k..].iter().map(|l| l.bbox.x).collect();
+        let body_x = median_value(body_xs.clone());
+        let body_spread = body_xs.iter().map(|&x| (x - body_x).abs()).fold(0.0_f32, f32::max);
+        if body_spread > 0.65 * body_h {
+            continue;
+        }
+        let gap_w = top_min_x - body_x;
+        if (0.9 * body_h..=4.5 * body_h).contains(&gap_w) {
+            best = Some((k, body_x, top_min_x));
+            break;
+        }
+    }
+    let Some((k, body_x, top_x)) = best else {
+        return;
+    };
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let nx0 = (body_x - 0.30 * body_h).floor().max(0.0) as u32;
+    let ny0 = (lines[0].bbox.y - 0.30 * body_h).floor().max(0.0) as u32;
+    let nx1 = ((top_x - 2.0).ceil().max(0.0) as u32).min(w);
+    let ny1 = ((lines[k - 1].bbox.bottom() + 0.30 * body_h).ceil().max(0.0) as u32).min(h);
+    if nx1 <= nx0 + 4 || ny1 <= ny0 + 8 {
+        return;
+    }
+    // Sample notch border pixels to estimate local paper/surface background color.
+    let mut ring = Vec::new();
+    for x in nx0..nx1 {
+        ring.push(img[(x, ny0)].0);
+        ring.push(img[(x, ny1 - 1)].0);
+    }
+    for y in ny0..ny1 {
+        ring.push(img[(nx0, y)].0);
+    }
+    if ring.is_empty() {
+        return;
+    }
+    let mut rs: Vec<u8> = ring.iter().map(|c| c[0]).collect();
+    let mut gs: Vec<u8> = ring.iter().map(|c| c[1]).collect();
+    let mut bs: Vec<u8> = ring.iter().map(|c| c[2]).collect();
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = ring.len() / 2;
+    let bg = [rs[mid], gs[mid], bs[mid]];
+
+    let mut min_ix = u32::MAX;
+    let mut max_ix = 0u32;
+    let mut min_iy = u32::MAX;
+    let mut max_iy = 0u32;
+    let mut ink_cnt = 0usize;
+    for y in ny0..ny1 {
+        for x in nx0..nx1 {
+            let c = img[(x, y)].0;
+            let dr = c[0].abs_diff(bg[0]) as u32;
+            let dg = c[1].abs_diff(bg[1]) as u32;
+            let db = c[2].abs_diff(bg[2]) as u32;
+            if dr + dg + db > 90 {
+                min_ix = min_ix.min(x);
+                max_ix = max_ix.max(x);
+                min_iy = min_iy.min(y);
+                max_iy = max_iy.max(y);
+                ink_cnt += 1;
+            }
+        }
+    }
+    if ink_cnt == 0 {
+        return;
+    }
+    let ink_w = (max_ix - min_ix + 1) as f32;
+    let ink_h = (max_iy - min_iy + 1) as f32;
+    let min_ink = ((body_h * body_h) * 0.12).max(24.0) as usize;
+    if ink_h < 1.55 * body_h || ink_w < 0.35 * body_h || ink_w > 3.8 * body_h || ink_cnt < min_ink {
+        return;
+    }
+    let pad = 2.0;
+    let dc_x = (min_ix as f32 - pad).max(0.0);
+    let dc_y = (min_iy as f32 - pad).max(0.0);
+    let dc_r = (max_ix as f32 + 1.0 + pad).min(top_x - 1.0).min(w as f32);
+    let dc_b = (max_iy as f32 + 1.0 + pad).min(lines[k].bbox.y - 1.0).min(h as f32);
+    if dc_r <= dc_x || dc_b <= dc_y {
+        return;
+    }
+    let dc_rect = RectF { x: dc_x, y: dc_y, w: dc_r - dc_x, h: dc_b - dc_y };
+    let ux = p.source_bbox.x.min(dc_rect.x);
+    let uy = p.source_bbox.y.min(dc_rect.y);
+    let ur = p.source_bbox.right().max(dc_rect.right());
+    let ub = p.source_bbox.bottom().max(dc_rect.bottom());
+    p.source_bbox = RectF { x: ux, y: uy, w: ur - ux, h: ub - uy };
+    p.render_bbox = p.source_bbox;
+    p.style.drop_cap_rect = Some(dc_rect);
+    p.style.align = TextAlign::Left;
+    p.style.align_explicit_center = false;
+    p.style.keep_top = false;
 }
 
 fn find_para_vertical_cut(items: &[ParagraphBlock]) -> Option<f32> {
@@ -1598,6 +1716,8 @@ pub fn paragraph_from_region_with_line_height(
         block.style.align = TextAlign::Left;
         block.style.align_explicit_center = false;
         block.style.keep_top = false;
+    } else {
+        detect_missed_drop_cap(&mut block, img);
     }
     Some(block)
 }

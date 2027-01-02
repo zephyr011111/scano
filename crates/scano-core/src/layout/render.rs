@@ -15,7 +15,7 @@ const CJK_KEEP_TOGETHER: &[&str] = &[
     "空间", "结构", "习惯", "中断", "硬件", "加速", "缩放", "历史", "记录", "默认",
     "保存", "目录", "按钮", "弹窗", "窗口", "截图", "贴图", "文字", "语言", "字体",
     "背景", "对比", "清晰", "柔和", "舒适", "宁静", "便携", "拆卸", "防水", "节能",
-    "照明", "暗角", "调光", "触摸", "颜色", "环境", "自动", "手动", "局部", "全局",
+    "照明", "暗角", "调光", "无级", "定制", "发光", "可调", "夜奶", "喂奶", "触摸", "颜色", "环境", "自动", "手动", "局部", "全局",
     "内容", "范围", "规则", "问题", "方案", "效果", "优化", "测试", "验证", "报告",
     "数据", "用户", "隐私", "声明", "法律", "规范", "原则", "标准", "体验", "界面",
 ];
@@ -515,7 +515,8 @@ fn fit(fonts:&mut FontSystem,p:&mut ParagraphBlock,extra:f32) -> (Buffer, String
     let is_multiline = p.source_lines.len() > 1
         || (p.style.source_line_pitch > 0. && p.source_bbox.h > p.style.source_line_pitch * 1.45);
     let mut high = if !is_multiline {
-        (p.source_bbox.h / 1.15)
+        let h_div = if p.style.is_heading { 1.04 } else { 1.15 };
+        (p.source_bbox.h / h_div)
             .min(p.style.orig_font_size * 1.45)
             .max(p.style.orig_font_size)
     } else {
@@ -636,7 +637,8 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,display_text:&str,b
         0.
     };
     let clip_top = (r.y - top_trim).max(0.);
-    let stroke_shade = if p.style.needs_stroke && p.style.scrim_color.is_none() {
+    let already_high_contrast = contrast_ratio(p.style.fg_color, p.style.bg_color) >= 6.0;
+    let stroke_shade = if p.style.needs_stroke && p.style.scrim_color.is_none() && !already_high_contrast {
         Some(if contrast_ratio(p.style.fg_color, [255; 4]) > 4.5 { 255u8 } else { 0u8 })
     } else {
         None
@@ -734,8 +736,74 @@ fn draw(img:&mut RgbaImage,p:&mut ParagraphBlock,buf:&Buffer,display_text:&str,b
     });
 }
 
+/// Propagates right/center alignment from neighboring multiline blocks or peer
+/// single-line headings sharing a tight right edge or vertical centerline (e.g. when
+/// DocLayout splits a 2-line right-aligned display heading into separate single-line regions).
+fn propagate_peer_alignment(paragraphs: &mut [ParagraphBlock]) {
+    let n = paragraphs.len();
+    if n < 2 {
+        return;
+    }
+    let snapshot: Vec<(RectF, TextAlign, usize, f32, bool)> = paragraphs
+        .iter()
+        .map(|p| {
+            (
+                p.source_bbox,
+                p.style.align,
+                p.source_lines.len(),
+                p.style.orig_font_size.max(p.source_bbox.h * 0.65).max(8.0),
+                p.style.align_explicit_center,
+            )
+        })
+        .collect();
+    for i in 0..n {
+        let (ri, ai, li, hi, exp_ci) = snapshot[i];
+        if li != 1 || ai != TextAlign::Left || exp_ci {
+            continue;
+        }
+        let mut right_aligned_peer = false;
+        let mut center_aligned_peer = false;
+        let ci = (ri.x + ri.right()) * 0.5;
+        for (j, &(rj, aj, lj, hj, _)) in snapshot.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let ov_x = ri.right().min(rj.right()) - ri.x.max(rj.x);
+            if ov_x <= 0.0 {
+                continue;
+            }
+            let v_gap = if rj.y >= ri.bottom() {
+                rj.y - ri.bottom()
+            } else if ri.y >= rj.bottom() {
+                ri.y - rj.bottom()
+            } else {
+                0.0
+            };
+            let h_ref = hi.max(hj);
+            if v_gap > h_ref * 3.0 {
+                continue;
+            }
+            let r_diff = (ri.right() - rj.right()).abs();
+            let l_diff = (ri.x - rj.x).abs();
+            let cj = (rj.x + rj.right()) * 0.5;
+            let c_diff = (ci - cj).abs();
+            if r_diff <= h_ref * 0.45 && (aj == TextAlign::Right || (lj == 1 && l_diff > h_ref * 0.6)) {
+                right_aligned_peer = true;
+            } else if c_diff <= h_ref * 0.40 && l_diff > h_ref * 0.5 && r_diff > h_ref * 0.5 && (aj == TextAlign::Center || lj == 1) {
+                center_aligned_peer = true;
+            }
+        }
+        if right_aligned_peer {
+            paragraphs[i].style.align = TextAlign::Right;
+        } else if center_aligned_peer {
+            paragraphs[i].style.align = TextAlign::Center;
+        }
+    }
+}
+
 pub fn layout_and_rasterize(base:&RgbaImage, paragraphs:&mut [ParagraphBlock],
     fonts:&mut FontSystem,cache:&mut SwashCache) -> RgbaImage {
+    propagate_peer_alignment(paragraphs);
     let mut out=base.clone();
     let boxes: Vec<_> = paragraphs.iter().map(|p| p.source_bbox).collect();
     let mut buffers: Vec<Option<(Buffer, String, Vec<usize>)>> = Vec::with_capacity(paragraphs.len());

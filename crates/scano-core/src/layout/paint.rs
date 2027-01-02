@@ -338,30 +338,80 @@ fn erase_with_neighbors(
             }
         }
     } else if complex {
-        // Double-buffered boundary-only diffusion inpainting (fixes C2 black ghost residue):
-        // Never stamp the global ring median `bg` inside the stroke mask!
-        // Instead, diffuse inward strictly from known unmasked neighbor pixels.
-        let bw = (right - left) as usize;
-        let bh = (bottom - top) as usize;
+        // Two-stage Harmonic (Laplace) inpainting:
+        // 1) Dilate mask by 2-3px (scaled by line height) so anti-aliased fringes and
+        //    JPEG ringing rings around thick display glyphs are excluded from `known`.
+        // 2) Boundary diffusion initializes the interior (no empty holes), followed by
+        //    f32 4-neighbor Laplace Jacobi relaxation with original boundary pixels fixed.
+        //    This eliminates sharp 0/45/90-degree faceted Voronoi creases inside thick glyphs.
+        // Use 2-3px mask dilation on smooth/noisy photo backgrounds so JPEG ringing rings
+        // (e.g. a 10-luma dark halo 2px outside thick white display glyphs) are excluded from
+        // `known` boundaries; keep 1px on high-contrast checker/stripes textures (high step energy).
+        let is_high_freq_texture = {
+            let mut max_adj = 0u8;
+            let sx0 = x0.saturating_sub(2);
+            let sy0 = y0.saturating_sub(2);
+            let sx1 = (x1 + 2).min(w);
+            let sy1 = (y1 + 2).min(h);
+            let mut big_jumps = 0usize;
+            let mut total_pairs = 0usize;
+            for y in sy0..sy1 {
+                for x in sx0..sx1.saturating_sub(1) {
+                    if (x0..x1).contains(&x) && (y0..y1).contains(&y) { continue; }
+                    let a = img[(x, y)].0;
+                    let b = img[(x + 1, y)].0;
+                    let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]));
+                    max_adj = max_adj.max(d);
+                    if d >= 28 { big_jumps += 1; }
+                    total_pairs += 1;
+                }
+            }
+            max_adj >= 40 && total_pairs > 0 && big_jumps * 4 >= total_pairs
+        };
+        let dilate = if is_high_freq_texture {
+            1u32
+        } else if r.h >= 24.0 {
+            3u32
+        } else {
+            2u32
+        };
+        let work_pad = dilate + 1;
+        let c_left = x0.saturating_sub(work_pad).max(limit);
+        let c_top = y0.saturating_sub(work_pad);
+        let c_right = x1.saturating_add(work_pad).min(w);
+        let c_bottom = y1.saturating_add(work_pad).min(h);
+        let bw = (c_right - c_left) as usize;
+        let bh = (c_bottom - c_top) as usize;
         let mut mask = vec![false; bw * bh];
-        for (_,_,x,y,_) in pixels {
-            for j in y.saturating_sub(1)..=(y+1).min(h-1) {
-                for i in x.saturating_sub(1).max(limit)..=(x+1).min(w-1) {
-                    if i >= left && i < right && j >= top && j < bottom {
-                        mask[(j - top) as usize * bw + (i - left) as usize] = true;
+        let d_i = dilate as i32;
+        for &(_, _, x, y, _) in &pixels {
+            let jy0 = y.saturating_sub(dilate).max(c_top);
+            let jy1 = (y + dilate).min(c_bottom.saturating_sub(1));
+            let ix0 = x.saturating_sub(dilate).max(c_left);
+            let ix1 = (x + dilate).min(c_right.saturating_sub(1));
+            for j in jy0..=jy1 {
+                let dy = j as i32 - y as i32;
+                for i in ix0..=ix1 {
+                    let dx = i as i32 - x as i32;
+                    if dx * dx + dy * dy <= d_i * d_i + 1 {
+                        mask[(j - c_top) as usize * bw + (i - c_left) as usize] = true;
                     }
                 }
             }
         }
         let mut known = vec![true; bw * bh];
         let mut buf: Vec<Color> = Vec::with_capacity(bw * bh);
-        for j in top..bottom {
-            for i in left..right {
+        for j in c_top..c_bottom {
+            for i in c_left..c_right {
                 buf.push(out[(i, j)].0);
             }
         }
+        let mut mask_indices = Vec::new();
         for (k, &m) in mask.iter().enumerate() {
-            if m { known[k] = false; }
+            if m {
+                known[k] = false;
+                mask_indices.push(k);
+            }
         }
         let mut next_buf = buf.clone();
         let mut next_known = known.clone();
@@ -408,13 +458,57 @@ fn erase_with_neighbors(
             std::mem::swap(&mut known, &mut next_known);
             if changed == 0 { break; }
         }
-        // Fallback only for pixels that remained completely enclosed after diffusion passes.
-        for (k, &m) in mask.iter().enumerate() {
-            if !m { continue; }
-            let c = if known[k] { buf[k] } else { bg };
-            let px = left + (k % bw) as u32;
-            let py = top + (k / bw) as u32;
-            out[(px, py)] = Rgba(c);
+        // Stage 2: f32 Laplace Jacobi relaxation strictly inside `mask_indices`.
+        let mut fbuf: Vec<[f32; 3]> = buf
+            .iter()
+            .enumerate()
+            .map(|(k, c)| {
+                let s = if known[k] { *c } else { bg };
+                [s[0] as f32, s[1] as f32, s[2] as f32]
+            })
+            .collect();
+        let mut fnext = fbuf.clone();
+        let smooth_iters = 48usize;
+        for _ in 0..smooth_iters {
+            for &k in &mask_indices {
+                let lx = k % bw;
+                let ly = k / bw;
+                let mut acc = [0.0_f32; 3];
+                let mut w_cnt = 0.0_f32;
+                if lx > 0 {
+                    let c = fbuf[k - 1];
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; w_cnt += 1.0;
+                }
+                if lx + 1 < bw {
+                    let c = fbuf[k + 1];
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; w_cnt += 1.0;
+                }
+                if ly > 0 {
+                    let c = fbuf[k - bw];
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; w_cnt += 1.0;
+                }
+                if ly + 1 < bh {
+                    let c = fbuf[k + bw];
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; w_cnt += 1.0;
+                }
+                if w_cnt > 0.0 {
+                    fnext[k] = [acc[0] / w_cnt, acc[1] / w_cnt, acc[2] / w_cnt];
+                }
+            }
+            for &k in &mask_indices {
+                fbuf[k] = fnext[k];
+            }
+        }
+        for &k in &mask_indices {
+            let c = fbuf[k];
+            let px = c_left + (k % bw) as u32;
+            let py = c_top + (k / bw) as u32;
+            out[(px, py)] = Rgba([
+                c[0].round().clamp(0.0, 255.0) as u8,
+                c[1].round().clamp(0.0, 255.0) as u8,
+                c[2].round().clamp(0.0, 255.0) as u8,
+                255,
+            ]);
         }
     } else {
         // Directional 1D gradient interpolation along the true smooth axis (fixes C1 & preserves exact vertical gradients).
@@ -462,14 +556,14 @@ fn compute_paragraph_scrim(
     bg: Color,
     is_single_line: bool,
     target_contrast: f32,
-) -> Option<Color> {
+) -> (Option<Color>, bool) {
     let (w, h) = inpainted.dimensions();
     let x0 = (bbox.x.floor().max(0.) as u32).min(w);
     let y0 = (bbox.y.floor().max(0.) as u32).min(h);
     let x1 = (bbox.right().ceil().max(0.) as u32).min(w);
     let y1 = (bbox.bottom().ceil().max(0.) as u32).min(h);
     if x1 <= x0 + 1 || y1 <= y0 + 1 {
-        return None;
+        return (None, false);
     }
     let step_x = ((x1 - x0) / 32).max(1);
     let step_y = ((y1 - y0) / 24).max(1);
@@ -484,7 +578,7 @@ fn compute_paragraph_scrim(
         y += step_y;
     }
     if samples.len() < 4 {
-        return None;
+        return (None, false);
     }
     // Single-line saturated UI pills/badges (e.g. bright blue toggle or pink/purple CTA)
     // often clip a few rounded background corner pixels inside the OCR bbox; avoid
@@ -496,7 +590,7 @@ fn compute_paragraph_scrim(
             .filter(|&&c| distance(c, bg) <= 9 * 36 * 36 || distance(c, fg) <= 9 * 48 * 48)
             .count();
         if near_pill * 10 >= samples.len() * 6 {
-            return None;
+            return (None, true);
         }
     }
     samples.sort_by(|&a, &b| luminance(a).total_cmp(&luminance(b)));
@@ -507,7 +601,7 @@ fn compute_paragraph_scrim(
         samples[samples.len() / 10]
     };
     if contrast_ratio(fg, worst_color) >= target_contrast {
-        return None;
+        return (None, true);
     }
     let scrim_rgb: [u8; 3] = if fg_lum >= 0.5 { [18, 20, 26] } else { [248, 249, 252] };
     let (mut lo, mut hi) = (0.05_f32, 0.92_f32);
@@ -520,7 +614,7 @@ fn compute_paragraph_scrim(
             lo = mid;
         }
     }
-    Some([scrim_rgb[0], scrim_rgb[1], scrim_rgb[2], (hi * 255.0).round() as u8])
+    (Some([scrim_rgb[0], scrim_rgb[1], scrim_rgb[2], (hi * 255.0).round() as u8]), false)
 }
 
 /// Zero-dependency heuristic font-class detector (Sans / Serif / Mono).
@@ -954,7 +1048,7 @@ pub(super) fn paint_blocks(img: &RgbaImage, paragraphs: &mut [ParagraphBlock], t
             } else {
                 4.5
             };
-            p.style.scrim_color = compute_paragraph_scrim(
+            let (scrim, _) = compute_paragraph_scrim(
                 &out,
                 p.source_bbox,
                 p.style.fg_color,
@@ -962,6 +1056,7 @@ pub(super) fn paint_blocks(img: &RgbaImage, paragraphs: &mut [ParagraphBlock], t
                 p.source_lines.len() == 1,
                 target_cr,
             );
+            p.style.scrim_color = scrim;
             // Keep scrim and stroke halo mutually exclusive to avoid blurry double outlines.
             if p.style.scrim_color.is_some() {
                 p.style.needs_stroke = false;
@@ -1333,5 +1428,63 @@ mod tests {
         assert_eq!(bg, [37, 99, 235, 255]);
         // Text strokes inside the pill must be restored cleanly to the blue pill color.
         assert!(distance(out[(36, 28)].0, bg) <= 9 * 10 * 10, "residual white text pixel: {:?}", out[(36, 28)]);
+    }
+
+    #[test]
+    fn harmonic_inpaint_eliminates_faceted_ringing_and_redundant_halo() {
+        // Dark brown smooth backdrop with a thick white block letter + dark JPEG ringing edge.
+        let (w, h) = (120u32, 72u32);
+        let mut img = RgbaImage::from_fn(w, h, |x, y| {
+            let r = (70.0 - x as f32 * 0.25 - y as f32 * 0.1).clamp(0.0, 255.0) as u8;
+            let g = (52.0 - x as f32 * 0.22 - y as f32 * 0.08).clamp(0.0, 255.0) as u8;
+            let b = (40.0 - x as f32 * 0.18 - y as f32 * 0.05).clamp(0.0, 255.0) as u8;
+            Rgba([r, g, b, 255])
+        });
+        // Add subtle noise so it classifies as complex background (like a real photo).
+        for y in 0..h {
+            for x in 0..w {
+                if (x * 7 + y * 13) % 11 == 0 {
+                    let p = &mut img[(x, y)].0;
+                    p[0] = p[0].saturating_add(14);
+                    p[1] = p[1].saturating_add(10);
+                    p[2] = p[2].saturating_add(8);
+                }
+            }
+        }
+        // Thick white bar surrounded by a 1px dark JPEG ringing halo.
+        for y in 16..54 {
+            for x in 42..76 {
+                let on_ring = x == 42 || x == 75 || y == 16 || y == 53;
+                img[(x, y)] = if on_ring {
+                    Rgba([14, 6, 2, 255])
+                } else {
+                    Rgba([248, 246, 244, 255])
+                };
+            }
+        }
+        let mut ps = vec![ParagraphBlock {
+            id: 0,
+            source_bbox: RectF { x: 40., y: 15., w: 38., h: 40. },
+            render_bbox: RectF { x: 40., y: 15., w: 38., h: 40. },
+            source_lines: vec![OcrLine {
+                bbox: RectF { x: 40., y: 15., w: 38., h: 40. },
+                text: "DESIGNED".into(),
+                confidence: 1.,
+            }],
+            source_text: "DESIGNED".into(),
+            translated_text: "设计".into(),
+            glyph_hitboxes: vec![],
+            style: ParagraphStyle {
+                orig_font_size: 28.,
+                is_heading: true,
+                ..Default::default()
+            },
+        }];
+        let out = analyze_and_inpaint(&img, &mut ps);
+        // Interior must be smoothly reconstructed near dark brown (no ringing dark pit or bright ridge).
+        let center = out[(58, 35)].0;
+        assert!(center[0] >= 35 && center[0] <= 75, "center got ringing/pit: {center:?}");
+        // Scrim must stay off because white text on dark brown already exceeds WCAG 3.0.
+        assert!(ps[0].style.scrim_color.is_none(), "high-contrast white heading must not get scrim");
     }
 }

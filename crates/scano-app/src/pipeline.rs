@@ -252,6 +252,70 @@ fn promote_relative_size_headings(paragraphs: &mut [ParagraphBlock]) {
     }
 }
 
+/// Merges adjacent paragraphs when DocLayout accidentally clips the opening
+/// `【Label】...,` line or a continuation line off the top/bottom of a single prose rectangle.
+fn merge_split_continuation_paragraphs(
+    paragraphs: &mut Vec<ParagraphBlock>,
+    integrated: &mut Vec<Option<String>>,
+    img: &RgbaImage,
+) {
+    let mut i = 0usize;
+    while i + 1 < paragraphs.len() {
+        let can_merge = integrated.get(i).is_some_and(Option::is_none)
+            && integrated.get(i + 1).is_some_and(Option::is_none)
+            && !paragraphs[i].style.is_vertical
+            && !paragraphs[i + 1].style.is_vertical
+            && !paragraphs[i].style.is_heading
+            && !paragraphs[i + 1].style.is_heading
+            && {
+                let a = &paragraphs[i];
+                let b = &paragraphs[i + 1];
+                if let (Some(a_last), Some(b_first)) = (a.source_lines.last(), b.source_lines.first()) {
+                    let h = ((a_last.bbox.h + b_first.bbox.h) * 0.5).max(6.0);
+                    let gap = b_first.bbox.y - a_last.bbox.bottom();
+                    let ov_x = a.source_bbox.right().min(b.source_bbox.right())
+                        - a.source_bbox.x.max(b.source_bbox.x);
+                    let min_w = a.source_bbox.w.min(b.source_bbox.w).max(1.0);
+                    let a_text = a_last.text.trim_end();
+                    let b_text = b_first.text.trim_start();
+                    let last_ch = a_text.chars().last();
+                    let open_tail = last_ch.is_some_and(|c| {
+                        matches!(c, ',' | '，' | '、' | ';' | '；' | ':' | '：' | '-' | '–' | '—')
+                    });
+                    let b_lower = b_text.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+                    let b_is_new_item = b_text
+                        .chars()
+                        .next()
+                        .is_some_and(|c| matches!(c, '【' | '[' | '•' | '·' | '●' | '▪' | '■'));
+                    (-0.25 * h..=1.15 * h).contains(&gap)
+                        && (a_last.bbox.h - b_first.bbox.h).abs() <= 0.35 * h
+                        && (a_last.bbox.x - b_first.bbox.x).abs() <= 1.25 * h
+                        && ov_x >= 0.40 * min_w
+                        && !b_is_new_item
+                        && (open_tail
+                            || (!last_ch.is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'))
+                                && b_lower))
+                } else {
+                    false
+                }
+            };
+        if can_merge {
+            let mut merged_lines = paragraphs[i].source_lines.clone();
+            merged_lines.extend(paragraphs[i + 1].source_lines.clone());
+            if let Some(merged) = scano_core::layout::paragraph_from_region(merged_lines, img) {
+                paragraphs[i] = merged;
+                paragraphs.remove(i + 1);
+                integrated.remove(i + 1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for (idx, p) in paragraphs.iter_mut().enumerate() {
+        p.id = idx as u32;
+    }
+}
+
 fn build_document_from_ocr(
     out: scano_ocr::OcrOutput,
     original: Arc<RgbaImage>,
@@ -303,6 +367,8 @@ fn build_document_from_ocr(
         (paragraphs, integrated)
     };
     let mut paragraphs = paragraphs;
+    let mut integrated = integrated;
+    merge_split_continuation_paragraphs(&mut paragraphs, &mut integrated, &original);
     promote_relative_size_headings(&mut paragraphs);
     // Keep original pixels untouched until translations actually arrive (avoids erasing
     // failed/empty paragraphs or leaving blank holes on partial streaming frames).
@@ -1050,6 +1116,18 @@ async fn translate_timed(mut doc: Document, cfg: Arc<AppConfig>, index: usize, t
         }
     }
     for p in &mut s.paragraphs {
+        if p.translated_text.contains(['\n', '\r']) {
+            // Treat each paragraph as a single reflowable rectangle; never honor accidental
+            // mid-paragraph line breaks returned by translation APIs.
+            let flattened: Vec<&str> = p
+                .translated_text
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let sep = if p.translated_text.chars().any(is_cjk) { "" } else { " " };
+            p.translated_text = flattened.join(sep);
+        }
         if target.starts_with("zh") {
             p.translated_text = normalize_cjk_punctuation(&p.translated_text);
         }

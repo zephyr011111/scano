@@ -1307,3 +1307,89 @@ fn xy_cut_sorts_three_column_paragraphs_with_banner() {
         ]
     );
 }
+
+#[test]
+fn single_line_headings_inherit_right_alignment_from_peer_body() {
+    let img = RgbaImage::from_pixel(560, 340, Rgba([40, 30, 24, 255]));
+    let mk_line = |x: f32, y: f32, w: f32, h: f32, t: &str| OcrLine {
+        bbox: RectF { x, y, w, h },
+        text: t.into(),
+        confidence: 1.,
+    };
+    let mut p0 = paragraph_from_region(vec![mk_line(140., 58., 381., 38., "DESIGNED FOR")], &img).unwrap();
+    p0.id = 0;
+    p0.style.is_heading = true;
+    p0.translated_text = "设计用于".into();
+
+    let mut p1 = paragraph_from_region(vec![mk_line(54., 118., 465., 38., "PEACEFUL NIGHTS")], &img).unwrap();
+    p1.id = 1;
+    p1.style.is_heading = true;
+    p1.translated_text = "宁静的夜晚".into();
+
+    let mut p2 = paragraph_from_region(
+        vec![
+            mk_line(48., 177., 470., 22., "A soft, adjustable glow with 3 customisable"),
+            mk_line(33., 208., 485., 22., "colour settings. Stepless dimming and touch"),
+            mk_line(42., 238., 477., 22., "control for reading, feeds, and dark corners"),
+            mk_line(313., 268., 205., 24., "without eye strain."),
+        ],
+        &img,
+    )
+    .unwrap();
+    p2.id = 2;
+    p2.translated_text = "具有3种可定制颜色设置的柔和可调发光。无级调光和触摸控制可用于阅读、夜奶和暗角，无需眼睛疲劳。".into();
+
+    let mut ps = vec![p0, p1, p2];
+    let mut fonts = FontSystem::new();
+    let mut cache = SwashCache::new();
+    layout_and_rasterize(&img, &mut ps, &mut fonts, &mut cache);
+    assert_eq!(ps[0].style.align, TextAlign::Right);
+    assert_eq!(ps[1].style.align, TextAlign::Right);
+    assert_eq!(ps[2].style.align, TextAlign::Right);
+    // Right edge of rendered heading glyphs must hug right edge ~520, not drift left.
+    let p0_max_r = ps[0].glyph_hitboxes.iter().map(|h| h.rect.right()).fold(0.0_f32, f32::max);
+    let p1_max_r = ps[1].glyph_hitboxes.iter().map(|h| h.rect.right()).fold(0.0_f32, f32::max);
+    assert!(p0_max_r >= 505.0, "heading 0 drifted left: max_r={p0_max_r}");
+    assert!(p1_max_r >= 505.0, "heading 1 drifted left: max_r={p1_max_r}");
+}
+
+#[test]
+fn detects_and_erases_missed_drop_cap_in_notch() {
+    let mut img = RgbaImage::from_pixel(820, 220, Rgba([255, 255, 255, 255]));
+    // Draw a tall black drop cap 'A' inside the left notch [x=30..68, y=14..68] missed by DBNet.
+    for y in 14..68u32 {
+        for x in 32..66u32 {
+            let diag_l = (x as i32 - (49 - (y - 14) as i32 * 16 / 54)).abs() <= 2;
+            let diag_r = (x as i32 - (49 + (y - 14) as i32 * 16 / 54)).abs() <= 2;
+            let bar = (y >= 46 && y <= 50) && x >= 38 && x <= 60;
+            if diag_l || diag_r || bar {
+                img[(x, y)] = Rgba([18, 18, 18, 255]);
+            }
+        }
+    }
+    let mk = |x: f32, y: f32, w: f32, h: f32, t: &str| OcrLine {
+        bbox: RectF { x, y, w, h },
+        text: t.into(),
+        confidence: 0.99,
+    };
+    let lines = vec![
+        mk(77., 13., 701., 22., "ROUND 8,000 METRES above the Mediterranean Sea"),
+        mk(74., 45., 682., 26., "are gathered expectantly around a curious-looking"),
+        mk(29., 81., 757., 24., "huge, translucent rose with copper-orange petals."),
+        mk(28., 112., 692., 25., "in excitement. All of them are suddenly floating"),
+        mk(30., 148., 737., 22., "meanwhile, has instantly unfurled into a flat sheet."),
+        mk(28., 180., 523., 27., "array and has successfully deployed in zero gravity."),
+    ];
+    let mut ps = cluster_lines_to_paragraphs(lines, &img);
+    assert_eq!(ps.len(), 1);
+    let dc = ps[0].style.drop_cap_rect.expect("missed drop cap in left notch must be detected");
+    assert!(dc.x <= 34.0 && dc.y <= 16.0 && dc.right() >= 64.0 && dc.bottom() >= 66.0, "unexpected dc rect: {dc:?}");
+    let inpainted = analyze_and_inpaint(&img, &mut ps);
+    // The tall black 'A' must be completely erased to white paper.
+    for y in 14..68u32 {
+        for x in 32..66u32 {
+            let p = inpainted[(x, y)].0;
+            assert!(p[0] >= 245 && p[1] >= 245 && p[2] >= 245, "residual ink at ({x},{y}): {p:?}");
+        }
+    }
+}

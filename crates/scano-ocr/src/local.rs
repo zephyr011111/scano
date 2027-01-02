@@ -1465,6 +1465,11 @@ fn build_layout_regions(
         buckets[dst].1.push(dc_line);
     }
 
+    // Re-attach isolated continuation lines from `still_unassigned` that sit tightly
+    // above or below a `text` bucket (e.g. PP-DocLayout-M clipping line 1 `【Label】...,`
+    // off the top of a 5-line bullet paragraph or clipping the final tail line off the bottom).
+    let still_unassigned = reattach_unassigned_continuation_lines(still_unassigned, &mut buckets);
+
     let mut regions: Vec<OcrRegionResult> = Vec::new();
     for (cand, mut rlines) in buckets {
         if rlines.is_empty() {
@@ -1508,6 +1513,110 @@ fn build_layout_regions(
     }
     sort_regions_reading_order(&mut regions);
     regions
+}
+
+/// Re-attaches uncovered lines that belong directly above or below an adjacent `text`
+/// bucket at normal intra-paragraph line spacing (prevents DocLayout clipping the first
+/// `【Label】...,` line or final tail line into a separate orphan `unassigned` region).
+fn reattach_unassigned_continuation_lines(
+    unassigned: Vec<OcrLine>,
+    buckets: &mut [(&LayoutCandidate, Vec<OcrLine>)],
+) -> Vec<OcrLine> {
+    let mut remaining = Vec::new();
+    for line in unassigned {
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        let mut best: Option<(f32, usize)> = None;
+        for (idx, (cand, rlines)) in buckets.iter().enumerate() {
+            if cand.kind != "text" || rlines.is_empty() {
+                continue;
+            }
+            let mut sorted = rlines.clone();
+            sort_ocr_lines_reading_order(&mut sorted);
+            let top = &sorted[0];
+            let bot = &sorted[sorted.len() - 1];
+            let med_h = sorted.iter().map(|l| l.bbox.h).fold(0.0_f32, f32::max).max(6.0);
+            let mut intra_gaps: Vec<f32> = sorted
+                .windows(2)
+                .map(|w| (w[1].bbox.y - w[0].bbox.bottom()).max(0.0))
+                .collect();
+            intra_gaps.sort_by(f32::total_cmp);
+            let intra_gap = if intra_gaps.is_empty() {
+                med_h * 0.65
+            } else {
+                intra_gaps[intra_gaps.len() / 2].max(med_h * 0.35)
+            };
+            let max_gap = intra_gap * 1.45 + 3.0;
+            let ov_x = (line.bbox.right().min(top.bbox.right()) - line.bbox.x.max(top.bbox.x))
+                .max(line.bbox.right().min(bot.bbox.right()) - line.bbox.x.max(bot.bbox.x));
+            let min_w = line.bbox.w.min(top.bbox.w.max(bot.bbox.w)).max(1.0);
+            if ov_x < 0.35 * min_w {
+                continue;
+            }
+
+            // Case 1: directly above the top line of a `text` bucket.
+            let above_gap = top.bbox.y - line.bbox.bottom();
+            let h_ref_top = (line.bbox.h + top.bbox.h) * 0.5;
+            let above_ok = above_gap >= -0.25 * h_ref_top
+                && above_gap <= max_gap
+                && (line.bbox.h - top.bbox.h).abs() <= 0.40 * h_ref_top
+                && (line.bbox.x - top.bbox.x).abs() <= 1.25 * h_ref_top
+                && (line_continues_into(&line.text, &top.text)
+                    || (starts_with_bracket_label(&line.text) && !starts_with_bracket_label(&top.text)));
+            if above_ok {
+                let score = above_gap.abs();
+                if best.is_none_or(|(bs, _)| score < bs) {
+                    best = Some((score, idx));
+                }
+                continue;
+            }
+
+            // Case 2: directly below the bottom line of a `text` bucket.
+            let below_gap = line.bbox.y - bot.bbox.bottom();
+            let h_ref_bot = (line.bbox.h + bot.bbox.h) * 0.5;
+            let below_ok = below_gap >= -0.25 * h_ref_bot
+                && below_gap <= max_gap
+                && (line.bbox.h - bot.bbox.h).abs() <= 0.40 * h_ref_bot
+                && (line.bbox.x - bot.bbox.x).abs() <= 1.25 * h_ref_bot
+                && line_continues_into(&bot.text, &line.text);
+            if below_ok {
+                let score = below_gap.abs();
+                if best.is_none_or(|(bs, _)| score < bs) {
+                    best = Some((score, idx));
+                }
+            }
+        }
+        if let Some((_, idx)) = best {
+            buckets[idx].1.push(line);
+        } else {
+            remaining.push(line);
+        }
+    }
+    remaining
+}
+
+fn starts_with_bracket_label(text: &str) -> bool {
+    let t = text.trim_start();
+    matches!(t.chars().next(), Some('【' | '[' | '•' | '·' | '●' | '▪' | '■'))
+}
+
+fn line_continues_into(prev: &str, next: &str) -> bool {
+    let p = prev.trim_end();
+    let n = next.trim_start();
+    if p.is_empty() || n.is_empty() {
+        return false;
+    }
+    if starts_with_bracket_label(n) {
+        return false;
+    }
+    let last = p.chars().last().unwrap();
+    if matches!(last, ',' | '，' | '、' | ';' | '；' | ':' | '：' | '-' | '–' | '—') {
+        return true;
+    }
+    let ends_terminal = matches!(last, '.' | '。' | '!' | '！' | '?' | '？');
+    let next_lower = n.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+    !ends_terminal && next_lower
 }
 
 fn is_no_space_ocr_char(c: char) -> bool {
@@ -2467,6 +2576,27 @@ mod tests {
             score: 0.90,
         }];
         assert!(!build_layout_regions(&lines, &leaf_ok).is_empty());
+    }
+
+    #[test]
+    fn build_layout_regions_reattaches_clipped_first_line_to_body_bucket() {
+        // Exact geometry from real Amazon bullet 5 where PP-DocLayout-M missed line 1.
+        let lines = vec![
+            make_line("【Versatile Indoor Application】Eliminate dangerous dark corners and create a safer,", 27., 553., 638., 18.),
+            make_line("comfortable environment for your entire family with a dedicated night light. Whether used for", 21., 579., 720., 15.),
+            make_line("bedside reading or nursing a baby, this reliable touch light provides soft, glare-free illumination", 19., 602., 730., 17.),
+            make_line("that won't disturb others. Built for everyday convenience, these versatile puck lights are the ideal", 19., 625., 741., 18.),
+            make_line("rechargeable night lights for under-counter, stair, nursery, or general cupboard lighting solutions", 19., 650., 740., 18.),
+        ];
+        let elements = vec![LayoutCandidate {
+            bbox: RectF { x: 0., y: 572., w: 760., h: 97. },
+            kind: "text".into(),
+            score: 0.78,
+        }];
+        let regions = build_layout_regions(&lines, &elements);
+        assert_eq!(regions.len(), 1, "clipped first line must merge back into its paragraph bucket");
+        assert_eq!(regions[0].lines.len(), 5);
+        assert!(regions[0].source_text.starts_with("【Versatile Indoor Application】"));
     }
 
     #[test]
